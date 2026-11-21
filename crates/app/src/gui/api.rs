@@ -516,6 +516,12 @@ fn state(app: &App) -> Value {
         "map": map,
         "clean": clean,
         "log_chars": app.log_text.len(),
+        "perf": {
+            "renderer": app.perf.renderer,
+            "ui_ms": app.perf.ui_ms,
+            "frame_ms": app.perf.frame_ms,
+            "frames": app.perf.frames,
+        },
     })
 }
 

@@ -20,6 +20,7 @@ use btu_jobs::{Config, Job, Schedule, State, Store, runner};
 use btu_scan::map::{Node, ScanProgress};
 use btu_scan::{drives, human_bytes};
 use eframe::egui::{self, Color32, RichText};
+use winit::event_loop::ActiveEventLoop;
 
 pub use picker::Target as PickTarget;
 
@@ -32,12 +33,89 @@ pub fn run(store: Store, api: bool) -> Result<(), String> {
             .with_min_inner_size([760.0, 480.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let eframe_app = eframe::create_native(
         "BackThatUp",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(store, &cc.egui_ctx, api)))),
-    )
-    .map_err(|e| e.to_string())
+        Box::new(move |cc| {
+            let mut app = App::new(store, &cc.egui_ctx, api);
+            app.perf.renderer = cc
+                .wgpu_render_state
+                .as_ref()
+                .map(|rs| {
+                    let i = rs.adapter.get_info();
+                    format!("{} ({:?}, {:?})", i.name, i.backend, i.device_type)
+                })
+                .unwrap_or_default();
+            Ok(Box::new(app))
+        }),
+        &event_loop,
+    );
+    event_loop
+        .run_app(&mut NoRepaintOnMove(eframe_app))
+        .map_err(|e| e.to_string())
+}
+
+/// Passes every event to eframe except "the window moved".
+///
+/// egui repaints on every move, and on Windows eframe paints right inside the
+/// event handler, so the window can't move again until the frame is drawn.
+/// Without a GPU (a VM, Remote Desktop) Windows draws in software and each
+/// frame takes 25-150 ms, so dragging the window crawled. Moving a window
+/// doesn't change what is in it (the desktop compositor moves the picture),
+/// so there is nothing to repaint.
+struct NoRepaintOnMove<'a>(eframe::EframeWinitApplication<'a>);
+
+impl winit::application::ApplicationHandler<eframe::UserEvent> for NoRepaintOnMove<'_> {
+    fn new_events(&mut self, el: &ActiveEventLoop, cause: winit::event::StartCause) {
+        self.0.new_events(el, cause);
+    }
+
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        self.0.resumed(el);
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, event: eframe::UserEvent) {
+        self.0.user_event(el, event);
+    }
+
+    fn window_event(
+        &mut self,
+        el: &ActiveEventLoop,
+        id: winit::window::WindowId,
+        event: winit::event::WindowEvent,
+    ) {
+        if !matches!(event, winit::event::WindowEvent::Moved(_)) {
+            self.0.window_event(el, id, event);
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        el: &ActiveEventLoop,
+        id: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        self.0.device_event(el, id, event);
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.0.about_to_wait(el);
+    }
+
+    fn suspended(&mut self, el: &ActiveEventLoop) {
+        self.0.suspended(el);
+    }
+
+    fn exiting(&mut self, el: &ActiveEventLoop) {
+        self.0.exiting(el);
+    }
+
+    fn memory_warning(&mut self, el: &ActiveEventLoop) {
+        self.0.memory_warning(el);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,6 +170,19 @@ pub struct App {
     agent: Option<Agent>,
     /// Control API, when started with `--api`.
     api: Option<api::Server>,
+    perf: Perf,
+}
+
+/// How expensive drawing is, for the control API.
+#[derive(Default)]
+struct Perf {
+    /// GPU adapter wgpu picked (a software one makes every frame slow).
+    renderer: String,
+    /// Our own UI code in the last frame.
+    ui_ms: f32,
+    /// The whole last frame as eframe measured it (UI, layout, painting).
+    frame_ms: f32,
+    frames: u64,
 }
 
 impl App {
@@ -116,6 +207,7 @@ impl App {
             drives: drives::list(),
             agent: None,
             api: None,
+            perf: Perf::default(),
         };
         app.reload();
         if api {
@@ -317,7 +409,23 @@ fn now_secs() -> u64 {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let t0 = Instant::now();
+        self.perf.frame_ms = frame.info().cpu_usage.unwrap_or(0.0) * 1000.0;
+        self.perf.frames += 1;
+        self.draw(ui);
+        self.perf.ui_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    fn on_exit(&mut self) {
+        if let Some((stop, _)) = &self.agent {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl App {
+    fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.poll_task();
         api::poll(self, &ctx);
@@ -392,14 +500,6 @@ impl eframe::App for App {
         picker::window(self, &ctx);
     }
 
-    fn on_exit(&mut self) {
-        if let Some((stop, _)) = &self.agent {
-            stop.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
-impl App {
     fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let now = now_secs();
         if let Some(e) = &self.cfg_error {
