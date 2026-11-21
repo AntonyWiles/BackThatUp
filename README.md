@@ -95,14 +95,24 @@ crates/
   app/       the executable: GUI, CLI, service
 ```
 
-### Repository format (sketch)
+### Repository format
 A backup destination is a folder (local disk, USB, network share) holding:
-- `chunks/`: content-addressed, compressed, optionally encrypted blobs
-- `snapshots/`: one small manifest per backup run (file tree + chunk references)
-- `config`: format version, encryption parameters, settings
+- `config`: JSON with format version, repository id, compression, chunk sizes
+- `chunks/ab/abcd…`: file contents split into chunks of 256 KiB–4 MiB
+  (about 1 MiB on average) at content-defined boundaries (FastCDC). Each chunk
+  is named by the BLAKE3 hash of its contents, so identical data is stored
+  once, even across files and snapshots.
+- `snapshots/<id>`: one per backup run: the file tree (paths, sizes, times,
+  attributes) and the chunk list for each file.
 
-Every chunk is named by its hash, so verification is just "re-hash and compare",
-and a damaged chunk only affects the files that reference it.
+Chunks and snapshots share a small envelope: a magic number, a version byte
+and a flags byte (compressed yes/no; one bit reserved for encryption), then the
+data. Every write goes to a temp file first and is then renamed into place, so
+an interrupted backup never leaves a half-written chunk under its real name.
+
+Because chunks are named by their hash, verification is "re-read, re-hash,
+compare", and a damaged chunk only affects the files that use it. A 1-byte
+edit in the middle of a large file stores roughly one new chunk.
 
 ---
 
@@ -112,14 +122,21 @@ and a damaged chunk only affects the files that reference it.
 2. **Scanner**: drive list, free space, folder sizes, large files *(done, basic)*;
    MFT fast path, classifier, count hard-linked files once (`WinSxS` currently
    shows more than its real size).
-3. **Repository core**: chunking, dedup, zstd, encryption, snapshots, restore.
-4. **Verification and test restore.**
-5. **Mirror and sync jobs**, ignore rules, scheduling, file watcher.
+3. **Repository core** *(done)*: chunking, dedup, snapshots, incremental
+   backup (unchanged files are skipped), restore (full or one folder), verify
+   (quick and full).
+4. **Basics hardening**: ignore rules, retention / forgetting old snapshots and
+   reclaiming space, interrupted-backup recovery, test restore, logging.
+5. **Mirror and sync jobs**, scheduling, file watcher.
 6. **GUI**: dashboard (last backup, health), picker, treemap.
 7. **Disk cleanup.**
 8. **VSS**: back up open and locked files consistently.
 9. **Full OS image and bare-metal restore**, tested only on throwaway VMs.
-10. Windows service, polish, installer-free release.
+10. **Compression tuning**: the levels exist but are slow at the top end
+    (single-threaded); needs parallel compression and sensible defaults.
+    Default is `none` until then.
+11. **Encryption.** The storage format already reserves a flag for it.
+12. Windows service, polish, installer-free release.
 
 ---
 
@@ -157,10 +174,25 @@ instead. Linking still uses Rust's own bundled MinGW linker.
 ## Using it (so far)
 
 ```
-btu drives                 list drives: type, filesystem, size, free space
-btu scan D:\ --top 20      folder size, biggest children, largest files
-btu version
+btu drives                              list drives: type, filesystem, size, free space
+btu scan D:\ --top 20                   folder size, biggest children, largest files
+
+btu init E:\Backups\repo                create an empty repository
+btu backup E:\Backups\repo C:\Users\me  back up a folder (only changed files are read)
+btu snapshots E:\Backups\repo           list snapshots
+btu ls E:\Backups\repo latest Documents list files in a snapshot
+btu restore E:\Backups\repo latest D:\Restored [--only Documents]
+                                        restore into an empty or new folder
+btu verify E:\Backups\repo [--full]     check all data is present (--full: re-read and re-hash it)
 ```
+
+Files that can't be read (locked, access denied) are listed after the backup
+and recorded in the snapshot; the backup carries on without them. Junctions and
+symlinks are not followed.
+
+Tested so far: 1,816 files (56 MiB) on the host and 23,406 files (1.4 GiB) on
+test-vm were backed up, re-backed-up with nothing changed, fully verified,
+restored, and compared file by file with SHA-256: no differences.
 
 ## Testing
 

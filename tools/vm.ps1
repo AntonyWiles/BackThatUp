@@ -24,7 +24,11 @@ $target = "$User@$VmHost"
 $remoteDir = 'C:\btu'
 
 if ($Shell) {
-    ssh @opts $target $Shell
+    # Send as -EncodedCommand: quotes in the command survive intact, which
+    # they don't when passed through ssh.exe's own argument handling.
+    $script = "`$ProgressPreference = 'SilentlyContinue'`n$Shell"
+    $b64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+    ssh @opts $target "powershell -NoProfile -NonInteractive -EncodedCommand $b64"
     exit $LASTEXITCODE
 }
 

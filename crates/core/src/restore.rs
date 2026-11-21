@@ -1,0 +1,191 @@
+//! Restore a snapshot (or part of one) into a folder.
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+
+use crate::error::{Error, IoCtx, Result};
+use crate::repo::Repo;
+use crate::snapshot::{Entry, Kind, Snapshot};
+
+/// Attributes that are safe and meaningful to put back.
+const RESTORABLE_ATTRS: u32 = 0x1 /* read-only */ | 0x2 /* hidden */ | 0x4 /* system */ | 0x20 /* archive */;
+
+#[derive(Debug, Default, Clone)]
+pub struct Stats {
+    pub files: u64,
+    pub dirs: u64,
+    pub bytes: u64,
+    pub errors: Vec<String>,
+}
+
+/// Restore `snap` into `target`, which must not exist or be empty.
+/// `only` restricts it to one file or folder inside the snapshot
+/// (a `/`-separated path relative to the snapshot source).
+pub fn restore(
+    repo: &Repo,
+    snap: &Snapshot,
+    target: &Path,
+    only: Option<&str>,
+    progress: &mut dyn FnMut(&Stats, &str),
+) -> Result<Stats> {
+    if target.exists() && fs::read_dir(target).ctx(target)?.next().is_some() {
+        return Err(Error::Invalid(format!(
+            "{} is not empty; restore into an empty or new folder",
+            target.display()
+        )));
+    }
+    fs::create_dir_all(target).ctx(target)?;
+
+    let only = only.map(|p| p.replace('\\', "/").trim_matches('/').to_string());
+    let selected = |e: &Entry| match &only {
+        None => true,
+        Some(p) => e.path == *p || e.path.starts_with(&format!("{p}/")),
+    };
+
+    let mut stats = Stats::default();
+    let mut dirs: Vec<(PathBuf, &Entry)> = Vec::new();
+    let mut matched = 0usize;
+
+    for entry in snap.entries.iter().filter(|e| selected(e)) {
+        matched += 1;
+        let dest = match safe_join(target, &entry.path) {
+            Some(d) => d,
+            None => {
+                stats
+                    .errors
+                    .push(format!("{}: unsafe path in snapshot, skipped", entry.path));
+                continue;
+            }
+        };
+        let result = match entry.kind {
+            Kind::Dir => fs::create_dir_all(&dest).ctx(&dest).map(|_| {
+                stats.dirs += 1;
+                dirs.push((dest.clone(), entry));
+            }),
+            Kind::File => restore_file(repo, entry, &dest).map(|_| {
+                stats.files += 1;
+                stats.bytes += entry.size;
+            }),
+        };
+        if let Err(e) = result {
+            stats.errors.push(e.to_string());
+        }
+        progress(&stats, &entry.path);
+    }
+
+    // Directory times last: creating files inside a folder updates its time.
+    for (dest, entry) in dirs.iter().rev() {
+        if let Ok(f) = File::options().write(true).open(dest) {
+            let _ = f.set_modified(to_system_time(entry.mtime_ns));
+        }
+        set_attrs(dest, entry.attrs);
+    }
+
+    if matched == 0 && only.is_some() {
+        return Err(Error::Invalid(format!(
+            "'{}' is not in this snapshot",
+            only.unwrap_or_default()
+        )));
+    }
+    Ok(stats)
+}
+
+fn restore_file(repo: &Repo, entry: &Entry, dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).ctx(parent)?;
+    }
+    let mut f = File::create(dest).ctx(dest)?;
+    let mut written = 0u64;
+    for id in &entry.chunks {
+        let data = repo.get_chunk(id)?;
+        f.write_all(&data).ctx(dest)?;
+        written += data.len() as u64;
+    }
+    if written != entry.size {
+        return Err(Error::Corrupt(format!(
+            "{}: restored {written} bytes, expected {}",
+            entry.path, entry.size
+        )));
+    }
+    f.set_modified(to_system_time(entry.mtime_ns)).ctx(dest)?;
+    drop(f);
+    // Last, because read-only would block setting the time.
+    set_attrs(dest, entry.attrs);
+    Ok(())
+}
+
+/// Join a snapshot path onto `base`, refusing anything that could escape it
+/// (`..`, absolute paths, drive letters, alternate data streams).
+fn safe_join(base: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || rel.contains(':') || rel.contains('\\') {
+        return None;
+    }
+    let mut out = base.to_path_buf();
+    for part in rel.split('/') {
+        let mut comps = Path::new(part).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(c)), None) => out.push(c),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn to_system_time(ns: i64) -> SystemTime {
+    if ns >= 0 {
+        UNIX_EPOCH + Duration::from_nanos(ns as u64)
+    } else {
+        UNIX_EPOCH - Duration::from_nanos(ns.unsigned_abs())
+    }
+}
+
+fn set_attrs(path: &Path, attrs: u32) {
+    let attrs = attrs & RESTORABLE_ATTRS;
+    if attrs == 0 {
+        return;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide_nul();
+    // SAFETY: `wide` is a valid NUL-terminated wide string.
+    unsafe {
+        SetFileAttributesW(wide.as_ptr(), attrs);
+    }
+}
+
+trait EncodeWideNul {
+    fn encode_wide_nul(&self) -> Vec<u16>;
+}
+
+impl EncodeWideNul for std::ffi::OsStr {
+    fn encode_wide_nul(&self) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        self.encode_wide().chain(std::iter::once(0)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_join;
+    use std::path::Path;
+
+    #[test]
+    fn refuses_escaping_paths() {
+        let b = Path::new("X:\\t");
+        assert!(safe_join(b, "a/b.txt").is_some());
+        for bad in [
+            "",
+            "../x",
+            "a/../../x",
+            "C:/x",
+            "/abs",
+            "a/./b",
+            "a\\b",
+            "f.txt:stream",
+        ] {
+            assert!(safe_join(b, bad).is_none(), "{bad}");
+        }
+    }
+}

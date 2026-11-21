@@ -1,0 +1,14 @@
+[package]
+name = "btu-core"
+description = "Backup repository: chunking, dedup, compression, encryption, snapshots"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3 = { version = "1.8.7", features = ["pure"] }
+fastcdc = "5.0.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+zstd = "0.14.4"
