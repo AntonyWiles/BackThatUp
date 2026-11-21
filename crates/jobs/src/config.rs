@@ -233,7 +233,7 @@ impl Job {
             for s in &self.sources {
                 if crate::fsutil::inside(Path::new(&self.destination), Path::new(s)) {
                     return Err(format!(
-                        "the repository {} is inside the source {s}; it would back itself up",
+                        "the destination {} is inside the source {s}; it would back itself up",
                         self.destination
                     ));
                 }

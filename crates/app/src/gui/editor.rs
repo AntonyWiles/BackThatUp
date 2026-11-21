@@ -406,10 +406,10 @@ fn settings(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui::U
             });
             ui.end_row();
 
-            ui.label(match ed.kind {
-                Kind::Versioned => "Repository",
-                Kind::Mirror => "Copy to",
-                Kind::Sync => "Folder B",
+            ui.label("Destination").on_hover_text(match ed.kind {
+                Kind::Versioned => "The folder the backups are kept in (every version)",
+                Kind::Mirror => "The folder that becomes an exact copy of the source",
+                Kind::Sync => "The folder kept in step with the source, both ways",
             });
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
@@ -515,11 +515,7 @@ fn settings(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui::U
 fn what_to_back_up(ed: &mut Editor, ui: &mut egui::Ui) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.heading(match ed.kind {
-            Kind::Versioned => "What to back up",
-            Kind::Mirror => "Folder to copy",
-            Kind::Sync => "Folder A",
-        });
+        ui.heading("Source");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("Refresh").on_hover_text("Read the folders again").clicked() {
                 ed.tree.refresh();

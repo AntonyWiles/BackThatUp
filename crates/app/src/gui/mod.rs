@@ -812,7 +812,7 @@ impl App {
 
     fn log_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
-            ui.label("Repository:");
+            ui.label("Backup destination:");
             ui.add(egui::TextEdit::singleline(&mut self.log_repo).desired_width(400.0));
             picker::button(&mut self.picker, ui, PickTarget::LogRepo, &self.log_repo);
             if ui

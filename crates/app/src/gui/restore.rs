@@ -55,7 +55,7 @@ impl View {
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let busy = app.busy();
     ui.horizontal(|ui| {
-        ui.label("Repository:");
+        ui.label("Backup destination:");
         ui.add(egui::TextEdit::singleline(&mut app.restore.repo).desired_width(380.0));
         picker::button(&mut app.picker, ui, PickTarget::RestoreRepo, &app.restore.repo);
         if ui.add_enabled(!busy, egui::Button::new("Open")).clicked() {
@@ -85,7 +85,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
     let Some(repo_path) = app.restore.loaded_repo.clone() else {
         ui.add_space(20.0);
-        ui.weak("Open a repository to see its snapshots.");
+        ui.weak("Open a backup destination to see its snapshots.");
         return;
     };
     ui.horizontal(|ui| {
@@ -275,7 +275,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 pub fn start_restore(app: &mut App, ctx: &egui::Context) -> Result<String, String> {
     let v = &app.restore;
     let (Some(repo), Some(sel)) = (v.loaded_repo.clone(), v.selected) else {
-        return Err("open a repository and select a snapshot first".into());
+        return Err("open a backup destination and select a snapshot first".into());
     };
     if v.target.trim().is_empty() {
         return Err("choose a folder to restore to".into());
@@ -331,7 +331,7 @@ pub fn start_restore(app: &mut App, ctx: &egui::Context) -> Result<String, Strin
 pub fn start_test(app: &mut App, ctx: &egui::Context) -> Result<String, String> {
     let v = &app.restore;
     let (Some(repo), Some(sel)) = (v.loaded_repo.clone(), v.selected) else {
-        return Err("open a repository and select a snapshot first".into());
+        return Err("open a backup destination and select a snapshot first".into());
     };
     let snap = v.snaps[sel].1.clone();
     app.spawn(ctx, "Test restore", None, move |set, _| {

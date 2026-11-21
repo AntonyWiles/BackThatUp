@@ -353,7 +353,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
         "restore_start" => restore::start_restore(app, ctx).map(Value::from),
         "test_restore" => restore::start_test(app, ctx).map(Value::from),
         "verify" => {
-            let repo = app.restore.loaded_repo.clone().ok_or("open a repository first")?;
+            let repo = app.restore.loaded_repo.clone().ok_or("open a backup destination first")?;
             let full = body.get("full").and_then(Value::as_bool).unwrap_or(false);
             restore::verify_repo(app, ctx, repo, full);
             Ok(json!("check started (use wait)"))
