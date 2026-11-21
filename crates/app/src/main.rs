@@ -36,6 +36,9 @@ BACK UP:
         --exclude-file FILE         Read exclude patterns from FILE, one per line
         --max-size SIZE             Skip files larger than SIZE (e.g. 4GiB, 500M)
         --compression C             Compression for new data in this run
+        --vss MODE                  auto (default): read from a shadow copy when
+                                    running as administrator, so open and locked
+                                    files are included | off | require
     snapshots <repo>                List snapshots and when each source was last backed up
     ls <repo> <snapshot> [path]     List files in a snapshot
     restore <repo> <snapshot> <target> [--only path]
@@ -72,6 +75,7 @@ JOBS (saved backups that can run by themselves):
         --exclude P, --exclude-file F, --max-size SIZE   as for backup
         --keep-last/-daily/-weekly/-monthly/-yearly N    versioned: retention
         --test-restore N            versioned: test-restore N files after each run
+        --vss MODE                  versioned: auto (default) | off | require
         --no-keep-deleted           mirror/sync: delete instead of moving replaced
                                     and deleted files to .btu-deleted
     job list                        Jobs, schedules and when each last ran
@@ -143,7 +147,7 @@ fn main() -> ExitCode {
         "init" => Args::parse(rest, &["--compression"], &[]).and_then(|a| cmd_init(&a)),
         "backup" => Args::parse(
             rest,
-            &["--compression", "--exclude", "--exclude-file", "--max-size"],
+            &["--compression", "--exclude", "--exclude-file", "--max-size", "--vss"],
             &[],
         )
         .and_then(|a| cmd_backup(&a)),
@@ -370,9 +374,41 @@ fn cmd_backup(a: &Args) -> Result<(), String> {
         repo.set_compression(c);
     }
     let ignore = a.ignore()?;
+    let mode = vss_mode(a)?;
     let t0 = Instant::now();
     let mut status = Status::new();
-    let (id, snap, s) = backup::backup(&mut repo, Path::new(&p[1]), &ignore, &mut |pr| {
+    let mut opts = backup::Options::default();
+    let mut shadows = None;
+    if mode != btu_jobs::Vss::Off {
+        status.show(|| "making a shadow copy".to_string());
+        match btu_vss::ShadowSet::create(&[&p[1]]) {
+            Ok(set) => match set.map(Path::new(&p[1])) {
+                Some(root) => {
+                    opts.read_from = Some(root);
+                    opts.taken_ns = Some(set.taken_ns);
+                    shadows = Some(set);
+                }
+                None => {
+                    let why = set
+                        .unsupported
+                        .first()
+                        .map(|u| u.1.clone())
+                        .unwrap_or_default();
+                    if mode == btu_jobs::Vss::Require {
+                        return Err(format!("no shadow copy: {why}"));
+                    }
+                    status.clear();
+                    println!("No shadow copy ({why}); reading the live files.");
+                }
+            },
+            Err(e) if mode == btu_jobs::Vss::Require => return Err(format!("no shadow copy: {e}")),
+            Err(e) => {
+                status.clear();
+                println!("No shadow copy ({e}); reading the live files.");
+            }
+        }
+    }
+    let result = backup::backup_with(&mut repo, Path::new(&p[1]), &ignore, &opts, &mut |pr| {
         status.show(|| {
             format!(
                 "{} files, {} read, {} stored  {}",
@@ -382,12 +418,18 @@ fn cmd_backup(a: &Args) -> Result<(), String> {
                 pr.current.display()
             )
         })
-    })
-    .map_err(|e| e.to_string())?;
+    });
+    drop(shadows);
+    let (id, snap, s) = result.map_err(|e| e.to_string())?;
     status.clear();
     let secs = t0.elapsed().as_secs_f64();
 
-    println!("Snapshot {} of {}", &id[..12], snap.source);
+    println!(
+        "Snapshot {} of {}{}",
+        &id[..12],
+        snap.source,
+        if snap.vss { " (read from a shadow copy)" } else { "" }
+    );
     println!(
         "  {} files, {} folders, {}",
         s.files,
@@ -432,6 +474,14 @@ fn cmd_backup(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn vss_mode(a: &Args) -> Result<btu_jobs::Vss, String> {
+    match a.opt("--vss") {
+        None => Ok(btu_jobs::Vss::Auto),
+        Some(m) => btu_jobs::Vss::parse(m)
+            .ok_or_else(|| format!("unknown --vss mode '{m}' (auto, off or require)")),
+    }
+}
+
 fn cmd_snapshots(a: &Args) -> Result<(), String> {
     let p = a.positional(1, 0, "snapshots <repo>")?;
     let repo = open_repo(&p[0])?;
@@ -446,13 +496,14 @@ fn cmd_snapshots(a: &Args) -> Result<(), String> {
     );
     for (id, s) in &snaps {
         println!(
-            "{:<12}  {:<19}  {:>8}  {:>11}  {:>6}  {}",
+            "{:<12}  {:<19}  {:>8}  {:>11}  {:>6}  {}{}",
             &id[..12],
             time::format(s.time),
             s.files,
             human_bytes(s.bytes),
             s.errors.len(),
-            s.source
+            s.source,
+            if s.vss { "  (shadow copy)" } else { "" }
         );
     }
 
@@ -982,6 +1033,7 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     "--keep-monthly",
                     "--keep-yearly",
                     "--test-restore",
+                    "--vss",
                 ],
                 &["--watch", "--no-keep-deleted"],
             )?;
@@ -1029,6 +1081,7 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 },
                 keep_deleted: !a.flag("--no-keep-deleted"),
                 test_restore: a.num("--test-restore")?.unwrap_or(0),
+                vss: vss_mode(&a)?,
                 enabled: true,
             };
             job.validate()?;
@@ -1077,6 +1130,9 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 println!("    {} -> {}", j.sources.join(", "), j.destination);
                 if !j.exclude.is_empty() {
                     println!("    exclude: {}", j.exclude.join("  "));
+                }
+                if j.kind == btu_jobs::Kind::Versioned && j.vss != btu_jobs::Vss::Auto {
+                    println!("    shadow copy: {}", j.vss.as_str());
                 }
                 match state.last_ok.get(&j.name) {
                     Some(r) => println!(

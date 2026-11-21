@@ -13,5 +13,5 @@ pub mod schedule;
 pub mod sync;
 pub mod watch;
 
-pub use config::{Config, Job, Kind, Retention, RunRecord, State, Store};
+pub use config::{Config, Job, Kind, Retention, RunRecord, State, Store, Vss};
 pub use schedule::Schedule;

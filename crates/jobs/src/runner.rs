@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use btu_core::{Compression, Repo, backup, forget, testrestore};
 
-use crate::config::{Job, Kind, RunRecord, Store};
+use crate::config::{Job, Kind, RunRecord, Store, Vss};
 use crate::watch::Watch;
 use crate::{mirror, sync};
 
@@ -62,8 +62,46 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<(String, u6
             let mut parts = Vec::new();
             let mut warnings = 0u64;
             let mut failed = Vec::new();
+
+            // One shadow copy for all sources, so they match each other.
+            let shadows = match job.vss {
+                Vss::Off => None,
+                mode => {
+                    progress("making a shadow copy");
+                    match btu_vss::ShadowSet::create(&job.sources) {
+                        Ok(set) => {
+                            for (p, why) in &set.unsupported {
+                                if mode == Vss::Require {
+                                    return Err(format!("{p}: no shadow copy: {why}"));
+                                }
+                                warnings += 1;
+                                parts.push(format!("{p}: no shadow copy ({why}), read live"));
+                            }
+                            Some(set)
+                        }
+                        Err(e) if mode == Vss::Require => {
+                            return Err(format!("no shadow copy: {e}"));
+                        }
+                        Err(e) => {
+                            warnings += 1;
+                            parts.push(format!("no shadow copy ({e}), files read live"));
+                            None
+                        }
+                    }
+                }
+            };
+
             for src in &job.sources {
-                let r = backup::backup(&mut repo, Path::new(src), &ignore, &mut |p| {
+                let opts = match shadows.as_ref().and_then(|set| {
+                    set.map(Path::new(src)).map(|root| (root, set.taken_ns))
+                }) {
+                    Some((root, taken)) => backup::Options {
+                        read_from: Some(root),
+                        taken_ns: Some(taken),
+                    },
+                    None => backup::Options::default(),
+                };
+                let r = backup::backup_with(&mut repo, Path::new(src), &ignore, &opts, &mut |p| {
                     progress(&format!(
                         "{} files, {} read  {}",
                         p.stats.files,
@@ -75,9 +113,10 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<(String, u6
                     Ok((id, snap, s)) => {
                         warnings += snap.errors.len() as u64;
                         parts.push(format!(
-                            "{}: snapshot {}, {} files, {} new data",
+                            "{}: snapshot {}{}, {} files, {} new data",
                             src,
                             &id[..12],
+                            if snap.vss { " (shadow copy)" } else { "" },
                             s.files,
                             btu_core_human(s.bytes_stored)
                         ));
@@ -103,6 +142,8 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<(String, u6
                     Err(e) => failed.push(format!("{src}: {e}")),
                 }
             }
+            // Release the shadow copies before the slower clean-up work.
+            drop(shadows);
             if !job.retention.is_empty() {
                 progress("removing old snapshots");
                 let f = forget::forget(&mut repo, &job.retention.policy(), false)

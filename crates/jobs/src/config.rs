@@ -45,6 +45,43 @@ impl Kind {
     }
 }
 
+/// Whether a versioned job reads its sources from a Volume Shadow Copy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Vss {
+    /// Use a shadow copy when one can be made (running as administrator, on
+    /// an NTFS or ReFS drive); otherwise read the live files and say so.
+    #[default]
+    Auto,
+    /// Always read the live files.
+    Off,
+    /// Fail the run if no shadow copy can be made.
+    Require,
+}
+
+impl Vss {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Vss::Auto => "auto",
+            Vss::Off => "off",
+            Vss::Require => "require",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Vss> {
+        Some(match s {
+            "auto" => Vss::Auto,
+            "off" => Vss::Off,
+            "require" => Vss::Require,
+            _ => return None,
+        })
+    }
+
+    fn is_auto(&self) -> bool {
+        *self == Vss::Auto
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Retention {
     #[serde(default)]
@@ -105,6 +142,9 @@ pub struct Job {
     /// Versioned only: test-restore this many random files after each run.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub test_restore: u32,
+    /// Versioned only: read the sources from a shadow copy.
+    #[serde(default, skip_serializing_if = "Vss::is_auto")]
+    pub vss: Vss,
     #[serde(default = "yes")]
     pub enabled: bool,
 }

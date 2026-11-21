@@ -10,6 +10,7 @@ btu-clean = { path = "../clean" }
 btu-core = { version = "0.1.0", path = "../core" }
 btu-jobs = { path = "../jobs" }
 btu-scan = { path = "../scan" }
+btu-vss = { path = "../vss" }
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wgpu", "clipboard"] }
 png = "0.18.1"
 serde_json = "1.0.154"

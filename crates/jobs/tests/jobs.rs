@@ -291,6 +291,7 @@ fn saved_jobs_run_and_record_history() {
         },
         keep_deleted: true,
         test_restore: 5,
+        vss: btu_jobs::Vss::Off,
         enabled: true,
     };
     job.validate().unwrap();

@@ -89,7 +89,7 @@ crates/
   scan/      MFT / folder scanner, classifier, large-file finder, PC map
   watch/     change journal + directory watcher
   jobs/      sync, mirror, versioned, scheduling, retention
-  vss/       Volume Shadow Copy snapshots
+  vss/       Volume Shadow Copy snapshots (done)
   image/     full-volume imaging and bare-metal restore
   clean/     disk cleanup rules (done)
   app/       the executable: GUI, CLI, service
@@ -138,7 +138,9 @@ edit in the middle of a large file stores roughly one new chunk.
 7. **Disk cleanup** *(done)*: temp files, crash dumps, thumbnail and browser
    caches, Windows Update downloads, old logs, recycle bin; previewed with
    sizes, then deleted only from those places, leaving in-use files alone.
-8. **VSS**: back up open and locked files consistently.
+8. **VSS** *(done)*: versioned backups read from a Volume Shadow Copy when
+   running as administrator, so open and locked files are included and every
+   file is from the same moment.
 9. **Full OS image and bare-metal restore**, tested only on throwaway VMs.
    *(On hold until there is a plan for TPM and Secure Boot.)*
 10. **Compression tuning**: the levels exist but are slow at the top end
@@ -231,6 +233,18 @@ Only one process changes a repository at a time (backup, forget, prune,
 repair). The lock is an open file handle, so a crash never leaves it stuck.
 An interrupted backup does no damage: temporary files are cleaned up on the
 next run, and the chunks it had already written are reused.
+
+Open and locked files: when run as administrator, `backup` and versioned
+jobs first take a Volume Shadow Copy of the drives involved (one copy for all
+of a job's sources, so they match each other) and read the files from it.
+The snapshot still records the real paths, and is marked "(shadow copy)".
+The copies are deleted as soon as the backup has read them, and Windows
+removes them by itself if the process dies. It is a *copy* backup, so other
+backup software's history is left alone. Without administrator rights, or on
+drives that can't be shadow-copied (network shares, FAT), the live files are
+read and the run says so. `--vss off` never uses a copy, `--vss require`
+fails instead of falling back (`btu job add ... --vss MODE` for jobs; the job
+editor's "Open files" row).
 
 Files that can't be read (locked, access denied) are listed after the backup
 and recorded in the snapshot; the backup carries on without them. Junctions and

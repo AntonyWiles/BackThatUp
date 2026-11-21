@@ -182,6 +182,7 @@ dependencies = [
  "btu-core",
  "btu-jobs",
  "btu-scan",
+ "btu-vss",
  "eframe",
  "png",
  "serde_json",
@@ -213,6 +214,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "btu-core",
+ "btu-vss",
  "serde",
  "serde_json",
  "windows-sys 0.61.2",
@@ -222,6 +224,14 @@ dependencies = [
 name = "btu-scan"
 version = "0.1.0"
 dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "btu-vss"
+version = "0.1.0"
+dependencies = [
+ "btu-core",
  "windows-sys 0.61.2",
 ]
 

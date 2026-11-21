@@ -46,6 +46,19 @@ pub struct Stats {
     pub stray_temp_files: usize,
 }
 
+/// Where and when a backup reads its files.
+#[derive(Debug, Default, Clone)]
+pub struct Options {
+    /// Read the files from here instead of from the source, for example a
+    /// Volume Shadow Copy of it. Paths, errors and the snapshot still name
+    /// the source.
+    pub read_from: Option<PathBuf>,
+    /// When the data in `read_from` was frozen (Unix nanoseconds). Recorded
+    /// as the snapshot's start time, so the next backup's unchanged-file
+    /// check is measured from the moment the data was really read.
+    pub taken_ns: Option<u64>,
+}
+
 pub struct Progress<'a> {
     pub stats: &'a Stats,
     pub current: &'a Path,
@@ -61,12 +74,23 @@ pub fn backup(
     ignore: &Ignore,
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<(String, Snapshot, Stats)> {
+    backup_with(repo, source, ignore, &Options::default(), progress)
+}
+
+/// [`backup`], reading from somewhere else (see [`Options`]).
+pub fn backup_with(
+    repo: &mut Repo,
+    source: &Path,
+    ignore: &Ignore,
+    opts: &Options,
+    progress: &mut dyn FnMut(&Progress),
+) -> Result<(String, Snapshot, Stats)> {
     let _lock = repo.lock("backup")?;
     let mut stats = Stats {
         stray_temp_files: repo.remove_stray_temp_files()?,
         ..Default::default()
     };
-    match run(repo, source, ignore, &mut stats, progress) {
+    match run(repo, source, ignore, opts, &mut stats, progress) {
         Ok((id, snap)) => {
             repo.log(&summary(&id, &snap, &stats));
             Ok((id, snap, stats))
@@ -80,9 +104,10 @@ pub fn backup(
 
 fn summary(id: &str, snap: &Snapshot, s: &Stats) -> String {
     let mut m = format!(
-        "backup {} of {}: {} files, {} folders, {} bytes; {} unchanged, {} bytes read, {} new chunks, {} bytes written, {} excluded, {} errors",
+        "backup {} of {}{}: {} files, {} folders, {} bytes; {} unchanged, {} bytes read, {} new chunks, {} bytes written, {} excluded, {} errors",
         &id[..12],
         snap.source,
+        if snap.vss { " (shadow copy)" } else { "" },
         s.files,
         s.dirs,
         s.bytes,
@@ -113,6 +138,7 @@ fn run(
     repo: &mut Repo,
     source: &Path,
     ignore: &Ignore,
+    opts: &Options,
     stats: &mut Stats,
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<(String, Snapshot)> {
@@ -125,6 +151,21 @@ fn run(
         )));
     }
     let source_str = source.to_string_lossy().into_owned();
+    // The folder actually read, and how to name what is in it.
+    let root = opts.read_from.clone().unwrap_or_else(|| source.clone());
+    if opts.read_from.is_some() && !fs::metadata(&root).map(|m| m.is_dir()).unwrap_or(false) {
+        return Err(Error::Invalid(format!(
+            "{} is not in the shadow copy ({})",
+            source.display(),
+            root.display()
+        )));
+    }
+    let shown = |p: &Path| -> PathBuf {
+        match p.strip_prefix(&root) {
+            Ok(rest) if opts.read_from.is_some() => source.join(rest),
+            _ => p.to_path_buf(),
+        }
+    };
 
     // Previous snapshot of the same folder, for skipping unchanged files.
     let parent = repo
@@ -152,9 +193,14 @@ fn run(
         .map(|e| (e.path.as_str(), e))
         .collect();
 
+    let (time, time_ns) = match opts.taken_ns {
+        Some(ns) => (ns / 1_000_000_000, ns),
+        None => (now_secs(), crate::repo::now_ns()),
+    };
     let mut snap = Snapshot {
-        time: now_secs(),
-        time_ns: crate::repo::now_ns(),
+        time,
+        time_ns,
+        vss: opts.read_from.is_some(),
         host: std::env::var("COMPUTERNAME").unwrap_or_default(),
         source: source_str,
         files: 0,
@@ -167,7 +213,7 @@ fn run(
     };
     let params = repo.config.chunker;
 
-    let mut stack: Vec<PathBuf> = vec![source.clone()];
+    let mut stack: Vec<PathBuf> = vec![root.clone()];
     while let Some(dir) = stack.pop() {
         let mut children: Vec<(PathBuf, Metadata)> = Vec::new();
         match fs::read_dir(&dir) {
@@ -177,14 +223,14 @@ fn run(
                         Ok(pm) => children.push(pm),
                         Err(e) => {
                             stats.errors += 1;
-                            snap.errors.push(format!("{}: {e}", dir.display()));
+                            snap.errors.push(format!("{}: {e}", shown(&dir).display()));
                         }
                     }
                 }
             }
             Err(e) => {
                 stats.errors += 1;
-                snap.errors.push(format!("{}: {e}", dir.display()));
+                snap.errors.push(format!("{}: {e}", shown(&dir).display()));
                 continue;
             }
         }
@@ -197,11 +243,11 @@ fn run(
                 stats.skipped_links += 1;
                 continue;
             }
-            let Some(rel) = relative(&source, &path) else {
+            let Some(rel) = relative(&root, &path) else {
                 stats.errors += 1;
                 snap.errors.push(format!(
                     "{}: name is not valid Unicode, skipped",
-                    path.display()
+                    shown(&path).display()
                 ));
                 continue;
             };
@@ -246,7 +292,7 @@ fn run(
                     stats.unchanged_files += 1;
                     c
                 }
-                None => match store_file(repo, &path, size, params, stats) {
+                None => match store_file(repo, &path, &shown(&path), size, params, stats) {
                     Ok(c) => c,
                     Err(e) => {
                         stats.errors += 1;
@@ -268,7 +314,7 @@ fn run(
             });
             progress(&Progress {
                 stats,
-                current: &path,
+                current: &shown(&path),
             });
         }
         // Reverse so the stack pops them in sorted order.
@@ -283,14 +329,16 @@ fn run(
     Ok((id, snap))
 }
 
+/// Store the file at `path`; errors name it `shown`.
 fn store_file(
     repo: &mut Repo,
     path: &Path,
+    shown: &Path,
     size: u64,
     params: crate::repo::ChunkerParams,
     stats: &mut Stats,
 ) -> Result<Vec<ChunkId>> {
-    let mut file = File::open(path).map_err(|e| Error::io(path, e))?;
+    let mut file = File::open(path).map_err(|e| Error::io(shown, e))?;
     let mut chunks = Vec::new();
     let mut read = 0u64;
 
@@ -307,7 +355,7 @@ fn store_file(
     if size < params.min as u64 {
         // Small file: one chunk, no chunker buffer needed.
         let mut buf = Vec::with_capacity(size as usize);
-        file.read_to_end(&mut buf).map_err(|e| Error::io(path, e))?;
+        file.read_to_end(&mut buf).map_err(|e| Error::io(shown, e))?;
         read += buf.len() as u64;
         chunks.push(put(repo, &buf, stats)?);
     } else {
@@ -319,7 +367,7 @@ fn store_file(
         );
         for chunk in cdc {
             let chunk =
-                chunk.map_err(|e| Error::io(path, std::io::Error::other(format!("{e:?}"))))?;
+                chunk.map_err(|e| Error::io(shown, std::io::Error::other(format!("{e:?}"))))?;
             read += chunk.length as u64;
             chunks.push(put(repo, &chunk.data, stats)?);
         }

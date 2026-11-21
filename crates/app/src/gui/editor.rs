@@ -1,7 +1,7 @@
 //! Add or edit a job.
 
 use btu_core::ignore::parse_size;
-use btu_jobs::{Job, Kind, Retention, Schedule};
+use btu_jobs::{Job, Kind, Retention, Schedule, Vss};
 use eframe::egui::{self, Color32};
 
 use super::{App, PickTarget};
@@ -20,6 +20,7 @@ pub struct Editor {
     retention: Retention,
     keep_deleted: bool,
     test_restore: u32,
+    vss: Vss,
     enabled: bool,
     error: Option<String>,
     confirm_delete: bool,
@@ -41,6 +42,7 @@ impl Editor {
                 retention: j.retention,
                 keep_deleted: j.keep_deleted,
                 test_restore: j.test_restore,
+                vss: j.vss,
                 enabled: j.enabled,
                 error: None,
                 confirm_delete: false,
@@ -63,6 +65,7 @@ impl Editor {
                 },
                 keep_deleted: true,
                 test_restore: 20,
+                vss: Vss::Auto,
                 enabled: true,
                 error: None,
                 confirm_delete: false,
@@ -105,6 +108,11 @@ impl Editor {
                 self.test_restore
             } else {
                 0
+            },
+            vss: if self.kind == Kind::Versioned {
+                self.vss
+            } else {
+                Vss::Auto
             },
             enabled: self.enabled,
         };
@@ -256,6 +264,21 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                                 ui.label("random files after each run");
                             });
                             ui.end_row();
+                            ui.label("Open files");
+                            ui.horizontal(|ui| {
+                                for (v, label, tip) in [
+                                    (
+                                        Vss::Auto,
+                                        "Shadow copy if possible",
+                                        "Read from a Volume Shadow Copy when running as administrator, so open and locked files are included and all files are from one moment. Otherwise read the live files.",
+                                    ),
+                                    (Vss::Require, "Always", "Fail the run if no shadow copy can be made."),
+                                    (Vss::Off, "Never", "Always read the live files."),
+                                ] {
+                                    ui.radio_value(&mut ed.vss, v, label).on_hover_text(tip);
+                                }
+                            });
+                            ui.end_row();
                         } else {
                             ui.label("Safety");
                             ui.checkbox(
@@ -405,6 +428,9 @@ impl Editor {
                 "keep_yearly" => self.retention.yearly = n(v)?,
                 "keep_deleted" => self.keep_deleted = b(v)?,
                 "test_restore" => self.test_restore = n(v)?,
+                "vss" => {
+                    self.vss = Vss::parse(&s(v)?).ok_or("vss is auto, off or require")?
+                }
                 "enabled" => self.enabled = b(v)?,
                 other => return Err(format!("unknown editor field '{other}'")),
             }

@@ -245,6 +245,7 @@ mod tests {
             time_ns: 0,
             host: "PC".into(),
             source: source.into(),
+            vss: false,
             files: 0,
             dirs: 0,
             bytes: 0,

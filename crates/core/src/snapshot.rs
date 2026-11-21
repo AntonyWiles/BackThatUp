@@ -103,6 +103,10 @@ pub struct Snapshot {
     pub host: String,
     /// Absolute path that was backed up.
     pub source: String,
+    /// The files were read from a Volume Shadow Copy, so they are all as
+    /// they were at one instant, open and locked files included.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vss: bool,
     pub files: u64,
     pub dirs: u64,
     pub bytes: u64,

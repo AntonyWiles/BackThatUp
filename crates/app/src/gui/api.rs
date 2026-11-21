@@ -195,7 +195,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
         "help" => Ok(json!([
             "state", "tab tab=dashboard|restore|map|log", "reload",
             "run_job name=", "run_all", "job_toggle name=",
-            "editor_open [name=]", "editor_set <field>=... (name kind sources destination exclude max_size schedule watch keep_last keep_daily keep_weekly keep_monthly keep_yearly keep_deleted test_restore enabled)",
+            "editor_open [name=]", "editor_set <field>=... (name kind sources destination exclude max_size schedule watch keep_last keep_daily keep_weekly keep_monthly keep_yearly keep_deleted test_restore vss enabled)",
             "editor_save", "editor_cancel", "editor_delete",
             "restore_open repo=", "restore_select index=", "restore_cd path=", "restore_pick path=",
             "restore_target path=", "restore_start", "test_restore", "verify full=",
