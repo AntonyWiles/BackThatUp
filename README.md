@@ -110,7 +110,8 @@ and a damaged chunk only affects the files that reference it.
 
 1. **Foundations**: toolchain, workspace, CLI skeleton *(done)*; logging, config.
 2. **Scanner**: drive list, free space, folder sizes, large files *(done, basic)*;
-   MFT fast path, classifier.
+   MFT fast path, classifier, count hard-linked files once (`WinSxS` currently
+   shows more than its real size).
 3. **Repository core**: chunking, dedup, zstd, encryption, snapshots, restore.
 4. **Verification and test restore.**
 5. **Mirror and sync jobs**, ignore rules, scheduling, file watcher.
@@ -166,6 +167,14 @@ btu version
 - **Throwaway VM first**: everything is developed and tested on the `test-vm`
   Hyper-V VM. Anything that writes to disks, takes snapshots, deletes files or
   restores images runs there before it ever runs on a real machine.
+  `tools\vm.ps1` copies the release build there over SSH and runs it:
+  ```powershell
+  .\tools\vm.ps1 drives
+  .\tools\vm.ps1 scan C:\Windows --top 10
+  .\tools\vm.ps1 -Shell 'Get-Volume'     # any PowerShell command on the VM
+  ```
+  The VM needs OpenSSH Server with this host's key in
+  `C:\ProgramData\ssh\administrators_authorized_keys`, and port 22 open to the LAN.
 - **Then the host**, once a feature has passed on the VM.
 - Destructive tests (cleanup, mirror deletions, image restore) refuse to run
   against a system drive unless explicitly forced.
