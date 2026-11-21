@@ -121,16 +121,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for (i, (id, s)) in app.restore.snaps.iter().enumerate() {
                     let text = format!(
-                        "{}  {}\n{}  |  {} files, {}{}",
+                        "{}  {}{}\n{}  |  {} files, {}{}",
                         time::format(s.time),
                         &id[..8],
+                        if s.vss { "  (shadow copy)" } else { "" },
                         s.source,
                         s.files,
                         human_bytes(s.bytes),
                         if s.errors.is_empty() {
                             String::new()
                         } else {
-                            format!(", {} skipped", s.errors.len())
+                            format!(", {} unreadable", s.errors.len())
                         }
                     );
                     if ui

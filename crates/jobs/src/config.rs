@@ -222,9 +222,15 @@ pub struct RunRecord {
     pub ok: bool,
     /// One-line summary or the error.
     pub summary: String,
-    /// Items skipped (locked files...). The run still counts as ok.
+    /// Notices that don't mean missing data, such as falling back to reading
+    /// files live when no shadow copy could be made. (Records written before
+    /// `unreadable` existed counted unreadable files here too.)
     #[serde(default)]
     pub warnings: u64,
+    /// Files or folders that could not be read or copied. The run still
+    /// counts as ok, but they are missing from the backup.
+    #[serde(default)]
+    pub unreadable: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

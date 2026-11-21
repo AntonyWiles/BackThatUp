@@ -25,9 +25,9 @@ pub type Progress<'a> = &'a mut dyn FnMut(&str);
 /// Run one job now and record the result. Returns the record.
 pub fn run_job(store: &Store, job: &Job, progress: Progress) -> RunRecord {
     let started = now();
-    let (ok, summary, warnings) = match run_inner(store, job, progress) {
-        Ok((s, w)) => (true, s, w),
-        Err(e) => (false, e, 0),
+    let (ok, summary, warnings, unreadable) = match run_inner(store, job, progress) {
+        Ok(o) => (true, o.summary, o.warnings, o.unreadable),
+        Err(e) => (false, e, 0, 0),
     };
     let rec = RunRecord {
         started,
@@ -35,6 +35,7 @@ pub fn run_job(store: &Store, job: &Job, progress: Progress) -> RunRecord {
         ok,
         summary,
         warnings,
+        unreadable,
     };
     if let Err(e) = store.record(&job.name, rec.clone()) {
         progress(&format!("could not save run history: {e}"));
@@ -42,7 +43,50 @@ pub fn run_job(store: &Store, job: &Job, progress: Progress) -> RunRecord {
     rec
 }
 
-fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<(String, u64), String> {
+/// What a run that didn't fail produced.
+struct Outcome {
+    summary: String,
+    warnings: u64,
+    unreadable: u64,
+}
+
+impl Outcome {
+    /// `summary`, led by how many items `errors` holds and the first few of
+    /// their paths (each error reads "path: reason"). They go first so a
+    /// one-line view of the summary still shows them.
+    fn new(mut summary: String, warnings: u64, errors: &[String], verb: &str) -> Outcome {
+        const SHOWN: usize = 3;
+        if !errors.is_empty() {
+            let n = errors.len();
+            let names: Vec<&str> = errors
+                .iter()
+                .take(SHOWN)
+                .map(|e| e.split_once(": ").map_or(e.as_str(), |(p, _)| p))
+                .collect();
+            let mut head = format!(
+                "{n} {} could not be {verb}: {}{}",
+                if n == 1 { "file" } else { "files" },
+                names.join(", "),
+                if n > SHOWN {
+                    format!(" and {} more", n - SHOWN)
+                } else {
+                    String::new()
+                }
+            );
+            if !summary.is_empty() {
+                head.push_str("; ");
+            }
+            summary.insert_str(0, &head);
+        }
+        Outcome {
+            summary,
+            warnings,
+            unreadable: errors.len() as u64,
+        }
+    }
+}
+
+fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, String> {
     job.validate()?;
     let ignore = job.ignore().map_err(|e| e.to_string())?;
     match job.kind {
@@ -61,6 +105,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<(String, u6
 
             let mut parts = Vec::new();
             let mut warnings = 0u64;
+            let mut unreadable: Vec<String> = Vec::new();
             let mut failed = Vec::new();
 
             // One shadow copy for all sources, so they match each other.
@@ -111,7 +156,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<(String, u6
                 });
                 match r {
                     Ok((id, snap, s)) => {
-                        warnings += snap.errors.len() as u64;
+                        unreadable.extend(snap.errors.iter().cloned());
                         parts.push(format!(
                             "{}: snapshot {}{}, {} files, {} new data",
                             src,
@@ -159,7 +204,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<(String, u6
                 }
             }
             if failed.is_empty() {
-                Ok((parts.join("; "), warnings))
+                Ok(Outcome::new(parts.join("; "), warnings, &unreadable, "read"))
             } else {
                 Err(failed.join("; "))
             }
@@ -173,7 +218,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<(String, u6
                 false,
                 &mut |_, cur| progress(cur),
             )?;
-            Ok((s.summary(), s.errors.len() as u64))
+            Ok(Outcome::new(s.summary(), 0, &s.errors, "copied"))
         }
         Kind::Sync => {
             let s = sync::sync(
@@ -184,7 +229,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<(String, u6
                 &store.sync_state_path(&job.name),
                 &mut |cur| progress(cur),
             )?;
-            Ok((s.summary(), s.errors.len() as u64))
+            Ok(Outcome::new(s.summary(), 0, &s.errors, "copied"))
         }
     }
 }
@@ -335,5 +380,32 @@ fn sync_watches(
             }
             Err(e) => log(&e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Outcome;
+
+    #[test]
+    fn summary_names_unreadable_files() {
+        let none = Outcome::new("done".into(), 1, &[], "read");
+        assert_eq!(
+            (none.summary.as_str(), none.warnings, none.unreadable),
+            ("done", 1, 0)
+        );
+
+        let errs = [r"C:\a\x.db: access denied".to_string()];
+        let one = Outcome::new("done".into(), 0, &errs, "read");
+        assert_eq!(one.summary, r"1 file could not be read: C:\a\x.db; done");
+        assert_eq!(one.unreadable, 1);
+
+        let errs: Vec<String> = (1..=5).map(|i| format!("f{i}: locked")).collect();
+        let many = Outcome::new(String::new(), 0, &errs, "copied");
+        assert_eq!(
+            many.summary,
+            "5 files could not be copied: f1, f2, f3 and 2 more"
+        );
+        assert_eq!(many.unreadable, 5);
     }
 }

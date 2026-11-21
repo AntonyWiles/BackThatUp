@@ -448,7 +448,7 @@ fn state(app: &App) -> Value {
                 "sources": j.sources,
                 "destination": j.destination,
                 "health": health,
-                "last": app.state.last.get(&j.name).map(|r| json!({"ok": r.ok, "summary": r.summary, "finished": r.finished})),
+                "last": app.state.last.get(&j.name).map(|r| json!({"ok": r.ok, "summary": r.summary, "finished": r.finished, "warnings": r.warnings, "unreadable": r.unreadable})),
             })
         })
         .collect();

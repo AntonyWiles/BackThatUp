@@ -1206,14 +1206,17 @@ fn cmd_run(store: &Store, a: &Args) -> Result<(), String> {
         status.clear();
         println!(
             "{} '{}' in {}s: {}",
-            if rec.ok { "OK    " } else { "FAILED" },
+            if !rec.ok {
+                "FAILED"
+            } else if rec.unreadable > 0 {
+                "INCOMPLETE"
+            } else {
+                "OK    "
+            },
             job.name,
             rec.finished.saturating_sub(rec.started),
             rec.summary
         );
-        if rec.warnings > 0 {
-            println!("       {} items skipped (see the log)", rec.warnings);
-        }
         if !rec.ok {
             failed += 1;
         }

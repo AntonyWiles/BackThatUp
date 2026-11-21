@@ -245,10 +245,18 @@ impl App {
                     break;
                 }
                 let rec = runner::run_job(&store, j, &mut |m| set(format!("{}: {m}", j.name)));
-                all_ok &= rec.ok;
+                // Missing files are worth a red toast even though the run
+                // itself counts as ok.
+                all_ok &= rec.ok && rec.unreadable == 0;
                 lines.push(format!(
                     "{} '{}': {}",
-                    if rec.ok { "OK" } else { "FAILED" },
+                    if !rec.ok {
+                        "FAILED"
+                    } else if rec.unreadable > 0 {
+                        "INCOMPLETE"
+                    } else {
+                        "OK"
+                    },
                     j.name,
                     rec.summary
                 ));
@@ -287,7 +295,17 @@ fn job_health(job: &Job, state: &State, now: u64) -> (Color32, String) {
     let text = format!("last good run {}", time::ago(ok.finished, now));
     match allowed {
         Some(a) if age > a => (Color32::from_rgb(230, 170, 40), format!("overdue: {text}")),
-        _ => (Color32::from_rgb(70, 170, 90), text),
+        _ => match last {
+            Some(r) if r.unreadable > 0 => (
+                Color32::from_rgb(230, 170, 40),
+                format!(
+                    "{text}, but {} {} could not be backed up",
+                    r.unreadable,
+                    if r.unreadable == 1 { "file" } else { "files" }
+                ),
+            ),
+            _ => (Color32::from_rgb(70, 170, 90), text),
+        },
     }
 }
 
@@ -521,11 +539,8 @@ impl App {
                     ));
                     ui.colored_label(color, text);
                     if let Some(r) = self.state.last.get(&job.name) {
-                        let mut line = r.summary.clone();
-                        if r.warnings > 0 {
-                            line.push_str(&format!("  ({} items skipped)", r.warnings));
-                        }
-                        ui.weak(line);
+                        // The summary names the unreadable files itself.
+                        ui.weak(&r.summary);
                     }
                 });
                 ui.add_space(4.0);
