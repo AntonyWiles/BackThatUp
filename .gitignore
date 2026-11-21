@@ -1,0 +1,19 @@
+# Local toolchain and dependency caches (kept inside the project, never on C:)
+/.tools/
+
+# Build output
+/target/
+
+# Test scratch areas
+/scratch/
+/test-output/
+
+# Editor / OS noise
+.vs/
+.vscode/
+*.swp
+Thumbs.db
+desktop.ini
+
+# Local agent settings
+.claude/settings.local.json

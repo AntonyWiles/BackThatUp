@@ -1,0 +1,147 @@
+# BackThatUp
+
+An all-in-one backup tool for Windows: one small native executable, no runtime,
+no installer, no background bloat.
+
+> Status: **pre-alpha / design stage.** Nothing here is safe to rely on yet.
+
+---
+
+## What it will do
+
+### See what you have
+- **Drive / folder / file picker** for choosing what to protect.
+- **Free-space scanner**: what is using the space on each drive, fast (reads the
+  NTFS master file table directly where possible, instead of walking folders).
+- **Map of the PC**: a treemap of every drive, coloured by importance:
+  - *Irreplaceable*: documents, photos, projects, mail, browser profiles, keys
+  - *Rebuildable*: installed programs, games, package caches, `node_modules`, build output
+  - *Junk*: temp files, logs, crash dumps, caches
+- **Large file detection**, with thresholds you set.
+
+### Back it up
+| Mode | Meaning |
+|---|---|
+| **Sync** | Two-way: changes on either side are carried to the other |
+| **Mirror** | One-way: destination becomes an exact copy of source (deletions included) |
+| **Versioned** | Every change kept as a version, deduplicated, restorable to any point |
+| **Full OS image** | Whole system volume via Volume Shadow Copy (VSS), restorable to bare metal |
+
+- **File watcher**: picks up changes as they happen (NTFS change journal +
+  directory notifications) so backups are incremental and near-instant.
+- **Ignore rules**: folders, files, glob patterns, extensions, size limits.
+- **Compression**: `none`, `fast`, `balanced`, `max` (zstd levels underneath).
+- **Encryption**: none, or authenticated encryption (XChaCha20-Poly1305) with a
+  key derived from a passphrase (Argon2id). Optional key file.
+- **Deduplication**: content-defined chunking, so a 1 KB change to a 4 GB file
+  stores about 1 KB, not 4 GB.
+
+### Trust it
+- **Last backup** date per job, per source, shown up front.
+- **Verification**: re-read the backup and check every chunk against its hash
+  (BLAKE3). Scheduled or on demand.
+- **Test restore**: restore a random sample to a scratch folder and compare
+  byte-for-byte with the original, automatically.
+- **Full machine restore**: boot from recovery media, point at the image, put
+  the machine back.
+
+### Clean up
+- **Disk cleanup** for the usual suspects: `%TEMP%`, Windows temp, `*.tmp`,
+  `*.log`, crash dumps, thumbnail caches, browser caches, Windows Update leftovers,
+  recycle bin. Always previewed with sizes before anything is deleted, and nothing
+  touched while it is in use.
+
+---
+
+## How it is built
+
+**Language: [Rust](https://www.rust-lang.org/).**
+
+| Need | Why Rust fits |
+|---|---|
+| Lean, native, fast | Compiles to a single native `.exe`, no runtime, no GC. Expect a few MB. |
+| Correctness | It's a backup tool, so silent corruption is the worst possible bug. Memory safety rules out a whole class of it. |
+| Windows internals | The `windows` crate is Microsoft's own binding to Win32 and COM: VSS, the NTFS change journal, volume and disk APIs, all directly. |
+| No hand-rolled crypto or compression | Audited, well-used libraries for zstd, BLAKE3, XChaCha20-Poly1305 and Argon2. |
+
+Alternatives that were considered:
+- **C / C++ with raw Win32**: smallest binaries, but compression, crypto and
+  dedup would need either large C dependencies or hand-written code, and memory
+  bugs in a backup tool are unacceptable.
+- **Zig**: lean and pleasant, but the language is not yet 1.0 and has a thin
+  library ecosystem for crypto and Windows COM.
+- **Go**: easy, but ships a garbage-collected runtime (10 MB+ binaries), and COM
+  interop for VSS is awkward.
+- **.NET / Electron**: ruled out. Too heavy.
+
+### UI
+[egui](https://github.com/emilk/egui): an immediate-mode GUI drawn by the app
+itself, compiled into the same executable. Native speed, no web view, no
+framework DLLs. It suits custom visuals like the treemap well.
+
+The same executable also runs as a **command-line tool** and as a **Windows
+service**, so scheduled and watched backups run without the GUI open.
+
+### Planned layout
+```
+crates/
+  core/      repository format: chunking, dedup, compression, encryption, index
+  scan/      MFT / folder scanner, classifier, large-file finder, PC map
+  watch/     change journal + directory watcher
+  jobs/      sync, mirror, versioned, scheduling, retention
+  vss/       Volume Shadow Copy snapshots
+  image/     full-volume imaging and bare-metal restore
+  clean/     disk cleanup rules
+  app/       the executable: GUI, CLI, service
+```
+
+### Repository format (sketch)
+A backup destination is a folder (local disk, USB, network share) holding:
+- `chunks/`: content-addressed, compressed, optionally encrypted blobs
+- `snapshots/`: one small manifest per backup run (file tree + chunk references)
+- `config`: format version, encryption parameters, settings
+
+Every chunk is named by its hash, so verification is just "re-hash and compare",
+and a damaged chunk only affects the files that reference it.
+
+---
+
+## Roadmap
+
+1. **Foundations**: toolchain, workspace, CLI skeleton, logging, config.
+2. **Scanner**: drive list, free space, folder sizes, large files, classifier.
+3. **Repository core**: chunking, dedup, zstd, encryption, snapshots, restore.
+4. **Verification and test restore.**
+5. **Mirror and sync jobs**, ignore rules, scheduling, file watcher.
+6. **GUI**: dashboard (last backup, health), picker, treemap.
+7. **Disk cleanup.**
+8. **VSS**: back up open and locked files consistently.
+9. **Full OS image and bare-metal restore**, tested only on throwaway VMs.
+10. Windows service, polish, installer-free release.
+
+---
+
+## Building
+
+Everything the build needs lives inside this folder. Nothing is installed
+system-wide and nothing is written to `C:`.
+
+```
+.tools/      Rust toolchain (rustup + cargo homes), git-ignored
+target/      build output, git-ignored
+```
+
+*(Build script and exact steps to follow in roadmap step 1.)*
+
+## Testing
+
+- **Throwaway VM first**: everything is developed and tested on the `test-vm`
+  Hyper-V VM. Anything that writes to disks, takes snapshots, deletes files or
+  restores images runs there before it ever runs on a real machine.
+- **Then the host**, once a feature has passed on the VM.
+- Destructive tests (cleanup, mirror deletions, image restore) refuse to run
+  against a system drive unless explicitly forced.
+
+## Licence
+
+Not decided yet. All rights reserved until a licence file is added.
