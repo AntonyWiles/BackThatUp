@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use serde_json::{Value, json};
 
-use super::{App, Tab, editor, job_health, map, now_secs, restore};
+use super::{App, Tab, clean, editor, job_health, map, now_secs, restore};
 
 pub struct Request {
     body: Value,
@@ -199,7 +199,9 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "editor_save", "editor_cancel", "editor_delete",
             "restore_open repo=", "restore_select index=", "restore_cd path=", "restore_pick path=",
             "restore_target path=", "restore_start", "test_restore", "verify full=",
-            "map_scan path=", "map_zoom path=[names...]", "log_show repo=", "agent on=",
+            "map_scan path=", "map_zoom path=[names...]",
+            "clean_scan", "clean_select id= on=", "clean_delete confirm=true",
+            "log_show repo=", "agent on=",
             "cancel", "wait [timeout_ms=]", "screenshot path=", "quit",
         ])),
         "state" => Ok(state(app)),
@@ -212,6 +214,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
                 "dashboard" => Tab::Dashboard,
                 "restore" => Tab::Restore,
                 "map" => Tab::Map,
+                "clean" => Tab::Clean,
                 "log" => Tab::Log,
                 other => return Err(format!("unknown tab '{other}'")),
             };
@@ -352,6 +355,31 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             app.map.zoom = zoom;
             Ok(json!(names))
         }
+        "clean_scan" => {
+            app.tab = Tab::Clean;
+            clean::start_scan(app, ctx).map(Value::from)
+        }
+        "clean_select" => {
+            let id = arg_str(body, "id")?.to_string();
+            let on = arg(body, "on")?.as_bool().ok_or("'on' must be true or false")?;
+            let p = app.clean.preview.as_ref().ok_or("look for junk first (clean_scan)")?;
+            if !p.groups.iter().any(|g| g.id == id) {
+                return Err(format!("no cleanup group '{id}'"));
+            }
+            if on {
+                app.clean.selected.insert(id);
+            } else {
+                app.clean.selected.remove(&id);
+            }
+            let (n, bytes) = app.clean.chosen();
+            Ok(json!({ "files": n, "bytes": bytes }))
+        }
+        "clean_delete" => {
+            if body.get("confirm").and_then(Value::as_bool) != Some(true) {
+                return Err("deleting needs confirm=true".into());
+            }
+            clean::start_delete(app, ctx).map(Value::from)
+        }
         "log_show" => {
             app.log_repo = arg_str(body, "repo")?.to_string();
             app.tab = Tab::Log;
@@ -389,8 +417,23 @@ fn state(app: &App) -> Value {
         Tab::Dashboard => "dashboard",
         Tab::Restore => "restore",
         Tab::Map => "map",
+        Tab::Clean => "clean",
         Tab::Log => "log",
     };
+    let c = &app.clean;
+    let clean = json!({
+        "groups": c.preview.as_ref().map(|p| p.groups.iter().map(|g| json!({
+            "id": g.id, "name": g.name, "files": g.files.len(), "bytes": g.bytes,
+            "recent": g.recent, "unreadable": g.unreadable, "refused": g.refused,
+            "selected": c.selected.contains(&g.id),
+        })).collect::<Vec<_>>()),
+        "chosen": { "files": c.chosen().0, "bytes": c.chosen().1 },
+        "confirm_open": c.confirm,
+        "report": c.report.as_ref().map(|r| json!({
+            "summary": r.summary(), "deleted": r.deleted, "bytes": r.bytes, "dirs": r.dirs,
+            "in_use": r.in_use, "changed": r.changed, "refused": r.refused, "failed": r.failed,
+        })),
+    });
     let jobs: Vec<Value> = app
         .cfg
         .jobs
@@ -471,6 +514,7 @@ fn state(app: &App) -> Value {
         "agent": app.agent.is_some(),
         "restore": restore,
         "map": map,
+        "clean": clean,
         "log_chars": app.log_text.len(),
     })
 }

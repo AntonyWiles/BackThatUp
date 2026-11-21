@@ -91,7 +91,7 @@ crates/
   jobs/      sync, mirror, versioned, scheduling, retention
   vss/       Volume Shadow Copy snapshots
   image/     full-volume imaging and bare-metal restore
-  clean/     disk cleanup rules
+  clean/     disk cleanup rules (done)
   app/       the executable: GUI, CLI, service
 ```
 
@@ -135,7 +135,9 @@ edit in the middle of a large file stores roughly one new chunk.
 6. **GUI** *(done)*: dashboard (job health, run now, agent), job editor,
    folder picker, restore browser (restore, test restore, verify), PC map
    treemap, log viewer, and a control API for scripting it.
-7. **Disk cleanup.**
+7. **Disk cleanup** *(done)*: temp files, crash dumps, thumbnail and browser
+   caches, Windows Update downloads, old logs, recycle bin; previewed with
+   sizes, then deleted only from those places, leaving in-use files alone.
 8. **VSS**: back up open and locked files consistently.
 9. **Full OS image and bare-metal restore**, tested only on throwaway VMs.
    *(On hold until there is a plan for TPM and Secure Boot.)*
@@ -233,6 +235,25 @@ next run, and the chunks it had already written are reused.
 Files that can't be read (locked, access denied) are listed after the backup
 and recorded in the snapshot; the backup carries on without them. Junctions and
 symlinks are not followed.
+
+Disk cleanup:
+
+```
+btu clean                               what can be cleaned, with sizes (deletes nothing)
+btu clean --top 5                       ...and the 5 largest files in each group
+btu clean --only user-temp,crash-dumps --delete
+                                        delete those groups (asks first; --yes to skip)
+btu clean --list                        the rules and the folders each one looks in
+```
+
+Cleanup only ever looks in its fixed list of junk folders. A folder that is a
+junction or link, or that is too close to a drive root, is refused, and links
+inside them are never followed. Deleting works from the preview, not a new
+scan: each file is opened exclusively first, so anything in use is left
+alone, and its real path, size and time must still match what was shown.
+Temp files and update downloads newer than a day, and logs newer than a week,
+are not offered (`--min-age HOURS` changes that). The recycle bin is never
+ticked by default in the window.
 
 The window:
 

@@ -2,6 +2,7 @@
 //! egui inside the same executable as the command line.
 
 mod api;
+mod clean;
 mod editor;
 mod map;
 mod picker;
@@ -44,6 +45,7 @@ enum Tab {
     Dashboard,
     Restore,
     Map,
+    Clean,
     Log,
 }
 
@@ -53,6 +55,8 @@ pub enum Done {
     Snapshots(PathBuf, Result<Vec<(String, Snapshot)>, String>),
     Map(Box<Node>),
     Log(Result<String, String>),
+    CleanPreview(Box<btu_clean::Preview>),
+    CleanReport(btu_clean::Report),
 }
 
 /// One background operation at a time, so the window never freezes.
@@ -80,6 +84,7 @@ pub struct App {
     picker: Option<picker::Picker>,
     restore: restore::View,
     map: map::View,
+    clean: clean::View,
     log_repo: String,
     log_text: String,
     drives: Vec<drives::Drive>,
@@ -105,6 +110,7 @@ impl App {
             picker: None,
             restore: restore::View::default(),
             map: map::View::default(),
+            clean: clean::View::default(),
             log_repo: String::new(),
             log_text: String::new(),
             drives: drives::list(),
@@ -211,6 +217,12 @@ impl App {
             Done::Map(node) => self.map.set(*node),
             Done::Log(Ok(t)) => self.log_text = t,
             Done::Log(Err(e)) => self.toast(e, false),
+            Done::CleanPreview(p) => self.clean.set_preview(*p),
+            Done::CleanReport(r) => {
+                self.toast(r.summary(), r.failed.is_empty());
+                self.clean.report = Some(r);
+                self.drives = drives::list();
+            }
         }
         self.reload();
     }
@@ -306,6 +318,7 @@ impl eframe::App for App {
                     (Tab::Dashboard, "Dashboard"),
                     (Tab::Restore, "Restore"),
                     (Tab::Map, "PC map"),
+                    (Tab::Clean, "Cleanup"),
                     (Tab::Log, "Log"),
                 ] {
                     if ui.selectable_label(self.tab == t, label).clicked() {
@@ -353,6 +366,7 @@ impl eframe::App for App {
             Tab::Dashboard => self.dashboard(ui, &ctx),
             Tab::Restore => restore::show(self, ui, &ctx),
             Tab::Map => map::show(self, ui, &ctx),
+            Tab::Clean => clean::show(self, ui, &ctx),
             Tab::Log => self.log_tab(ui, &ctx),
         });
 
