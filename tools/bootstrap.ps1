@@ -10,6 +10,17 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'env.ps1')
 
+# rustup and tar write progress to stderr. In Windows PowerShell 5.1, with
+# the output redirected (`*> log`) and ErrorActionPreference = Stop, the
+# first stderr line becomes a terminating error and the script stops halfway.
+# So run native tools with Continue and judge them by their exit code.
+function Invoke-Native([string]$What, [scriptblock]$Command) {
+    $ErrorActionPreference = 'Continue'
+    # Print stderr lines as plain text, not as red error records.
+    & $Command 2>&1 | ForEach-Object { "$_" }
+    if ($LASTEXITCODE -ne 0) { throw "$What failed ($LASTEXITCODE)" }
+}
+
 $host_triple = 'x86_64-pc-windows-gnu'
 $dl   = Join-Path (Split-Path $env:CARGO_HOME -Parent) 'download'
 $init = Join-Path $dl 'rustup-init.exe'
@@ -22,15 +33,16 @@ if (-not (Test-Path (Join-Path $env:CARGO_HOME 'bin\rustup.exe'))) {
         -Uri "https://static.rust-lang.org/rustup/dist/$host_triple/rustup-init.exe" `
         -OutFile $init
 
-    & $init -y --no-modify-path --profile minimal `
-        --default-host $host_triple --default-toolchain $Toolchain
-    if ($LASTEXITCODE -ne 0) { throw "rustup-init failed ($LASTEXITCODE)" }
+    Invoke-Native 'rustup-init' {
+        & $init -y --no-modify-path --profile minimal `
+            --default-host $host_triple --default-toolchain $Toolchain
+    }
 } else {
     Write-Host "rustup already present; updating $Toolchain"
-    rustup update $Toolchain
+    Invoke-Native 'rustup update' { rustup update $Toolchain }
 }
 
-rustup component add clippy rustfmt
+Invoke-Native 'rustup component add' { rustup component add clippy rustfmt }
 
 # The GNU toolchain's bundled dlltool can't run on its own (it shells out to an
 # assembler that isn't shipped). windows-sys needs dlltool, so fetch a portable
@@ -48,8 +60,7 @@ if (-not (Test-Path (Join-Path $llvmDir 'bin\llvm-dlltool.exe'))) {
     $tmp = Join-Path $dl 'llvm-extract'
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force $tmp | Out-Null
-    tar -xf $zip -C $tmp
-    if ($LASTEXITCODE -ne 0) { throw "extracting llvm-mingw failed" }
+    Invoke-Native 'extracting llvm-mingw' { tar -xf $zip -C $tmp }
     Move-Item (Get-ChildItem $tmp -Directory | Select-Object -First 1).FullName $llvmDir
     Remove-Item -Recurse -Force $tmp
 }
