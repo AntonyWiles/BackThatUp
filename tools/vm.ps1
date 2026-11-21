@@ -20,7 +20,8 @@ $kh = Join-Path $root '.tools\ssh\known_hosts'
 New-Item -ItemType Directory -Force (Split-Path $kh) | Out-Null
 $opts = @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
           '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh")
-$target = "$User@$VmHost"
+. (Join-Path $PSScriptRoot 'vm-host.ps1')
+$target = "$User@$(Resolve-VmHost $VmHost)"
 $remoteDir = 'C:\btu'
 
 if ($Shell) {

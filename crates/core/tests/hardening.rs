@@ -56,6 +56,45 @@ fn ignore_rules_leave_things_out() {
 }
 
 #[test]
+fn same_size_rewrite_in_the_same_clock_tick_is_not_missed() {
+    use btu_core::snapshot::ChunkId;
+    use std::time::{Duration, SystemTime};
+
+    let t = TempDir::new("racy");
+    let src = t.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    let doc = src.join("doc.txt");
+    let old = src.join("old.txt");
+    fs::write(&doc, b"v0").unwrap();
+    fs::write(&old, b"stable").unwrap();
+    let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(hour_ago)
+        .unwrap();
+    let mtime = fs::metadata(&doc).unwrap().modified().unwrap();
+
+    let mut repo = Repo::init(&t.0.join("repo"), Compression::None).unwrap();
+    backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+
+    // Same size, same modified time, new content: what a second write
+    // within one clock tick of the first looks like.
+    fs::write(&doc, b"v1").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&doc)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let (_, snap, s) = backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+    assert_eq!(s.unchanged_files, 1, "old.txt is trusted, doc.txt is re-read");
+    let e = snap.entries.iter().find(|e| e.path == "doc.txt").unwrap();
+    assert_eq!(e.chunks, vec![ChunkId::of(b"v1")], "the new content was stored");
+}
+
+#[test]
 fn lock_is_exclusive_and_released() {
     let t = TempDir::new("lock");
     let repo = Repo::init(&t.0.join("repo"), Compression::None).unwrap();

@@ -63,6 +63,25 @@ fn tree(root: &Path) -> Vec<(String, Option<Vec<u8>>)> {
 
 fn no_progress(_: &backup::Progress) {}
 
+/// Set every file's modified time to an hour ago, so the next backup can
+/// trust it when unchanged (files modified just before a backup are re-read
+/// by the one after it).
+fn age(root: &Path) {
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let f = fs::File::options().write(true).open(&p).unwrap();
+                f.set_modified(hour_ago).unwrap();
+            }
+        }
+    }
+}
+
 #[test]
 fn backup_change_restore_verify() {
     let tmp = TempDir::new("roundtrip");
@@ -85,6 +104,7 @@ fn backup_change_restore_verify() {
         .arg(src.join("hidden.cfg"))
         .status()
         .unwrap();
+    age(&src);
     let before = tree(&src);
 
     // First backup.

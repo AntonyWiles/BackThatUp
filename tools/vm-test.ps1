@@ -2,8 +2,11 @@
 # Nothing is executed on the host: all testing happens on the VM.
 #
 #     .\tools\vm-test.ps1
+#     .\tools\vm-test.ps1 -Detach       # start the run and return; follow it with vm-log.ps1 tests
 [CmdletBinding()]
 param(
+    [switch]$Detach,
+    [string]$Name = 'tests',
     [string]$VmHost = 'test-vm.local',
     [string]$User = 'test-vm'
 )
@@ -29,7 +32,8 @@ if (-not $exes) { throw 'no test executables were built' }
 $kh = Join-Path $root '.tools\ssh\known_hosts'
 $opts = @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
           '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh")
-$target = "$User@$VmHost"
+. (Join-Path $PSScriptRoot 'vm-host.ps1')
+$target = "$User@$(Resolve-VmHost $VmHost)"
 $remote = 'C:\btu\tests'
 
 ssh @opts $target "Remove-Item -Recurse -Force $remote -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force $remote | Out-Null"
@@ -48,8 +52,12 @@ foreach (`$n in @($names)) {
     if (`$LASTEXITCODE -ne 0) { `$failed++; Write-Output "FAILED `$n"; Write-Output `$out }
     else { Write-Output ("ok     {0,-40} {1}" -f (`$n -replace '-[0-9a-f]{16}\.exe$',''), `$sum) }
 }
-exit `$failed
 "@
-$b64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+if ($Detach) {
+    # The runner turns LASTEXITCODE into the log's '=== exit N' line.
+    & (Join-Path $PSScriptRoot 'vm-run.ps1') -Name $Name -Shell ($script + "`n`$global:LASTEXITCODE = `$failed")
+    exit $LASTEXITCODE
+}
+$b64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script + "`nexit `$failed"))
 ssh @opts $target "powershell -NoProfile -NonInteractive -EncodedCommand $b64"
 exit $LASTEXITCODE

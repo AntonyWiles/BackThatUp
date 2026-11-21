@@ -23,7 +23,8 @@ $root = Split-Path $PSScriptRoot -Parent
 $kh = Join-Path $root '.tools\ssh\known_hosts'
 $opts = @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
           '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh")
-$target = "$User@$VmHost"
+. (Join-Path $PSScriptRoot 'vm-host.ps1')
+$target = "$User@$(Resolve-VmHost $VmHost)"
 $log = Join-Path $root "vmlink\test-vm\logs\$Name.log"
 
 if ($Shell) {

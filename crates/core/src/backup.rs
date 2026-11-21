@@ -16,6 +16,13 @@ use crate::snapshot::{ChunkId, Entry, Kind, Snapshot};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
+/// A file modified this close to (or after) the start of the previous
+/// backup may have been written again, at the same size, within the same
+/// clock tick after that backup read it. Its size and time then match while
+/// its content doesn't, so it is re-read instead of trusted. Covers the
+/// ~16 ms Windows clock tick and the 2-second times of FAT/exFAT drives.
+const RACY_WINDOW_NS: i64 = 3_000_000_000;
+
 #[derive(Debug, Default, Clone)]
 pub struct Stats {
     pub files: u64,
@@ -44,7 +51,8 @@ pub struct Progress<'a> {
 }
 
 /// Back up `source` into `repo`. Unchanged files (same size and modified
-/// time as in the previous snapshot of the same source) are not re-read.
+/// time as in the previous snapshot of the same source, and modified safely
+/// before that snapshot started) are not re-read.
 /// Anything `ignore` matches is left out.
 pub fn backup(
     repo: &mut Repo,
@@ -124,6 +132,18 @@ fn run(
         .rev()
         .find(|(_, s)| s.source.eq_ignore_ascii_case(&source_str))
         .map(|(_, s)| s);
+    // Files with an mtime from here on are "racy" (see RACY_WINDOW_NS).
+    let racy_from: i64 = parent
+        .as_ref()
+        .map(|s| {
+            let start = if s.time_ns > 0 {
+                s.time_ns as i64
+            } else {
+                (s.time as i64).saturating_mul(1_000_000_000)
+            };
+            start.saturating_sub(RACY_WINDOW_NS)
+        })
+        .unwrap_or(i64::MIN);
     let parent_files: HashMap<&str, &Entry> = parent
         .iter()
         .flat_map(|s| s.entries.iter())
@@ -207,7 +227,7 @@ fn run(
 
             let size = md.len();
             let reused = match parent_files.get(rel.as_str()) {
-                Some(p) if p.size == size && p.mtime_ns == mtime_ns => {
+                Some(p) if p.size == size && p.mtime_ns == mtime_ns && mtime_ns < racy_from => {
                     let mut all_present = true;
                     for c in &p.chunks {
                         if !repo.has_chunk(c)? {

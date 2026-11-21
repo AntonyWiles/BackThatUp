@@ -30,7 +30,8 @@ $root = Split-Path $PSScriptRoot -Parent
 $kh = Join-Path $root '.tools\ssh\known_hosts'
 $opts = @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
           '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh")
-$target = "$User@$VmHost"
+. (Join-Path $PSScriptRoot 'vm-host.ps1')
+$target = "$User@$(Resolve-VmHost $VmHost)"
 
 function Invoke-Vm([string]$ps) {
     $b64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ProgressPreference='SilentlyContinue'`n$ps"))

@@ -48,7 +48,8 @@ $runner = $runner.Replace('__SHARE__', $share).Replace('__ACCOUNT__', $account)
 $kh = Join-Path $root '.tools\ssh\known_hosts'
 $opts = @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
           '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh")
-$target = "$User@$VmHost"
+. (Join-Path $PSScriptRoot 'vm-host.ps1')
+$target = "$User@$(Resolve-VmHost $VmHost)"
 
 $setup = @"
 `$ProgressPreference = 'SilentlyContinue'
