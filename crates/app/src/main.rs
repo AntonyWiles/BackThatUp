@@ -10,6 +10,7 @@ use btu_core::ignore::parse_size;
 use btu_core::{
     Compression, Ignore, Repo, backup, restore, snapshot::Kind, testrestore, time, verify,
 };
+use btu_jobs::{Job, Retention, Schedule, Store, mirror, runner};
 use btu_scan::{drives, human_bytes, tree};
 
 const USAGE: &str = "\
@@ -57,12 +58,48 @@ KEEP IT HEALTHY:
 
     <snapshot> is an id prefix (from 'snapshots') or 'latest'.
 
+JOBS (saved backups that can run by themselves):
+    job add <name> --kind K --source DIR [--source DIR...] --dest D [options]
+                                    K = versioned (D is a repository)
+                                      | mirror (D becomes an exact copy of DIR)
+                                      | sync (two-way between DIR and D)
+        --schedule S                manual (default) | 'every 30m' | 'every 2h' |
+                                    'daily 02:30' | 'weekly mon,thu 21:00'
+        --watch                     Also run shortly after files change
+        --exclude P, --exclude-file F, --max-size SIZE   as for backup
+        --keep-last/-daily/-weekly/-monthly/-yearly N    versioned: retention
+        --test-restore N            versioned: test-restore N files after each run
+        --no-keep-deleted           mirror/sync: delete instead of moving replaced
+                                    and deleted files to .btu-deleted
+    job list                        Jobs, schedules and when each last ran
+    job remove <name>
+    job enable <name> | job disable <name>
+    run <name> | run --due | run --all
+                                    Run a job now / every job that is due / all
+    mirror <source> <dest> [--exclude P] [--dry-run] [--no-keep-deleted]
+                                    One-off mirror without saving a job
+    agent                           Stay running: start jobs on schedule and when
+                                    watched files change (Ctrl+C to stop)
+
+    --config FILE                   Use this job file instead of
+                                    %ProgramData%\\BackThatUp\\config.json (or BTU_CONFIG)
+
     version                         Print version
     help                            Show this help
 ";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut config: Option<PathBuf> = None;
+    if let Some(i) = args.iter().position(|a| a == "--config") {
+        if i + 1 >= args.len() {
+            eprintln!("error: --config needs a file");
+            return ExitCode::FAILURE;
+        }
+        config = Some(PathBuf::from(args.remove(i + 1)));
+        args.remove(i);
+    }
+    let store = Store::new(config);
     let (cmd, rest) = match args.split_first() {
         Some((c, r)) => (c.as_str(), r),
         None => ("help", &[][..]),
@@ -106,6 +143,15 @@ fn main() -> ExitCode {
         .and_then(|a| cmd_forget(&a)),
         "prune" => Args::parse(rest, &[], &["--dry-run"]).and_then(|a| cmd_prune(&a)),
         "log" => Args::parse(rest, &["--lines"], &[]).and_then(|a| cmd_log(&a)),
+        "job" => cmd_job(&store, rest),
+        "run" => Args::parse(rest, &[], &["--due", "--all"]).and_then(|a| cmd_run(&store, &a)),
+        "mirror" => Args::parse(
+            rest,
+            &["--exclude", "--exclude-file", "--max-size"],
+            &["--dry-run", "--no-keep-deleted"],
+        )
+        .and_then(|a| cmd_mirror(&a)),
+        "agent" => Args::parse(rest, &[], &[]).map(|_| cmd_agent(&store)),
         other => Err(format!("unknown command '{other}'. Try 'btu help'.")),
     };
     match result {
@@ -169,6 +215,33 @@ impl Args {
                     .map_err(|_| format!("{name} needs a whole number"))
             })
             .transpose()
+    }
+
+    /// `--exclude`, `--exclude-file` and `--max-size` as rules.
+    fn exclude_rules(&self) -> Result<(Vec<String>, Option<u64>), String> {
+        let mut rules = Vec::new();
+        for f in self.opts_all("--exclude-file") {
+            let text = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?;
+            rules.extend(text.lines().map(str::to_owned));
+        }
+        rules.extend(self.opts_all("--exclude").map(str::to_owned));
+        let max = self
+            .opt("--max-size")
+            .map(|m| {
+                parse_size(m).ok_or_else(|| format!("can't read size '{m}' (try 4GiB or 500M)"))
+            })
+            .transpose()?;
+        Ok((rules, max))
+    }
+
+    fn ignore(&self) -> Result<Ignore, String> {
+        let (rules, max) = self.exclude_rules()?;
+        let mut ig = Ignore::new();
+        for r in &rules {
+            ig.add(r).map_err(|e| e.to_string())?;
+        }
+        ig.max_size = max;
+        Ok(ig)
     }
 
     fn flag(&self, name: &str) -> bool {
@@ -265,18 +338,7 @@ fn cmd_backup(a: &Args) -> Result<(), String> {
     if let Some(c) = a.compression()? {
         repo.set_compression(c);
     }
-    let mut ignore = Ignore::new();
-    for f in a.opts_all("--exclude-file") {
-        let text = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?;
-        ignore.add_lines(&text).map_err(|e| format!("{f}: {e}"))?;
-    }
-    for pat in a.opts_all("--exclude") {
-        ignore.add(pat).map_err(|e| e.to_string())?;
-    }
-    if let Some(m) = a.opt("--max-size") {
-        ignore.max_size =
-            Some(parse_size(m).ok_or_else(|| format!("can't read size '{m}' (try 4GiB or 500M)"))?);
-    }
+    let ignore = a.ignore()?;
     let t0 = Instant::now();
     let mut status = Status::new();
     let (id, snap, s) = backup::backup(&mut repo, Path::new(&p[1]), &ignore, &mut |pr| {
@@ -740,4 +802,252 @@ fn cmd_log(a: &Args) -> Result<(), String> {
         println!("{l}");
     }
     Ok(())
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
+    let (sub, rest) = rest
+        .split_first()
+        .ok_or("usage: btu job add|list|remove|enable|disable ...")?;
+    match sub.as_str() {
+        "add" => {
+            let a = Args::parse(
+                rest,
+                &[
+                    "--kind",
+                    "--source",
+                    "--dest",
+                    "--schedule",
+                    "--exclude",
+                    "--exclude-file",
+                    "--max-size",
+                    "--keep-last",
+                    "--keep-hourly",
+                    "--keep-daily",
+                    "--keep-weekly",
+                    "--keep-monthly",
+                    "--keep-yearly",
+                    "--test-restore",
+                ],
+                &["--watch", "--no-keep-deleted"],
+            )?;
+            let p = a.positional(
+                1,
+                0,
+                "job add <name> --kind K --source DIR --dest D [options]",
+            )?;
+            let kind = a
+                .opt("--kind")
+                .ok_or("--kind is required (versioned, mirror or sync)")?;
+            let kind = btu_jobs::Kind::parse(kind)
+                .ok_or_else(|| format!("unknown kind '{kind}' (versioned, mirror or sync)"))?;
+            let abs = |s: &str| {
+                std::path::absolute(s)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .map_err(|e| format!("{s}: {e}"))
+            };
+            let sources = a
+                .opts_all("--source")
+                .map(abs)
+                .collect::<Result<Vec<_>, _>>()?;
+            let dest = abs(a.opt("--dest").ok_or("--dest is required")?)?;
+            let (exclude, max_size) = a.exclude_rules()?;
+            let exclude = exclude
+                .into_iter()
+                .filter(|r| !r.trim().is_empty() && !r.trim().starts_with('#'))
+                .collect();
+            let job = Job {
+                name: p[0].clone(),
+                kind,
+                sources,
+                destination: dest,
+                exclude,
+                max_size,
+                schedule: Schedule::parse(a.opt("--schedule").unwrap_or("manual"))?,
+                watch: a.flag("--watch"),
+                retention: Retention {
+                    last: a.num("--keep-last")?.unwrap_or(0),
+                    hourly: a.num("--keep-hourly")?.unwrap_or(0),
+                    daily: a.num("--keep-daily")?.unwrap_or(0),
+                    weekly: a.num("--keep-weekly")?.unwrap_or(0),
+                    monthly: a.num("--keep-monthly")?.unwrap_or(0),
+                    yearly: a.num("--keep-yearly")?.unwrap_or(0),
+                },
+                keep_deleted: !a.flag("--no-keep-deleted"),
+                test_restore: a.num("--test-restore")?.unwrap_or(0),
+                enabled: true,
+            };
+            job.validate()?;
+            let mut cfg = store.load()?;
+            if cfg
+                .jobs
+                .iter()
+                .any(|j| j.name.eq_ignore_ascii_case(&job.name))
+            {
+                return Err(format!("there is already a job called '{}'", job.name));
+            }
+            println!(
+                "Added {} job '{}' ({}){}",
+                job.kind.as_str(),
+                job.name,
+                job.schedule,
+                if job.watch {
+                    ", runs when files change"
+                } else {
+                    ""
+                }
+            );
+            cfg.jobs.push(job);
+            store.save(&cfg)?;
+            println!("Saved in {}", store.config_path.display());
+            Ok(())
+        }
+        "list" => {
+            Args::parse(rest, &[], &[])?.positional(0, 0, "job list")?;
+            let cfg = store.load()?;
+            if cfg.jobs.is_empty() {
+                println!("No jobs yet. Add one with 'btu job add'.");
+                return Ok(());
+            }
+            let state = store.load_state();
+            let now = now_secs();
+            for j in &cfg.jobs {
+                println!(
+                    "{}{}  [{}]  {}{}",
+                    j.name,
+                    if j.enabled { "" } else { " (disabled)" },
+                    j.kind.as_str(),
+                    j.schedule,
+                    if j.watch { " + on change" } else { "" }
+                );
+                println!("    {} -> {}", j.sources.join(", "), j.destination);
+                if !j.exclude.is_empty() {
+                    println!("    exclude: {}", j.exclude.join("  "));
+                }
+                match state.last_ok.get(&j.name) {
+                    Some(r) => println!(
+                        "    last good run: {} ({})",
+                        time::ago(r.finished, now),
+                        time::format(r.finished)
+                    ),
+                    None => println!("    last good run: never"),
+                }
+                if let Some(r) = state.last.get(&j.name)
+                    && !r.ok
+                {
+                    println!(
+                        "    LAST RUN FAILED {}: {}",
+                        time::ago(r.finished, now),
+                        r.summary
+                    );
+                }
+            }
+            Ok(())
+        }
+        "remove" | "enable" | "disable" => {
+            let a = Args::parse(rest, &[], &[])?;
+            let p = a.positional(1, 0, &format!("job {sub} <name>"))?;
+            let mut cfg = store.load()?;
+            let i = cfg
+                .jobs
+                .iter()
+                .position(|j| j.name.eq_ignore_ascii_case(&p[0]))
+                .ok_or_else(|| format!("no job called '{}'", p[0]))?;
+            match sub.as_str() {
+                "remove" => {
+                    let j = cfg.jobs.remove(i);
+                    println!("Removed job '{}' (its backups are untouched)", j.name);
+                }
+                "enable" => cfg.jobs[i].enabled = true,
+                _ => cfg.jobs[i].enabled = false,
+            }
+            store.save(&cfg)
+        }
+        other => Err(format!("unknown job command '{other}'")),
+    }
+}
+
+fn cmd_run(store: &Store, a: &Args) -> Result<(), String> {
+    let p = a.positional(0, 1, "run <name> | run --due | run --all")?;
+    let cfg = store.load()?;
+    let jobs: Vec<Job> = if a.flag("--due") {
+        runner::due_jobs(store)?
+    } else if a.flag("--all") {
+        cfg.jobs.into_iter().filter(|j| j.enabled).collect()
+    } else {
+        let name = p
+            .first()
+            .ok_or("usage: btu run <name> | run --due | run --all")?;
+        vec![
+            cfg.jobs
+                .into_iter()
+                .find(|j| j.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| format!("no job called '{name}'"))?,
+        ]
+    };
+    if jobs.is_empty() {
+        println!("Nothing to run.");
+        return Ok(());
+    }
+    let mut failed = 0;
+    for job in &jobs {
+        let mut status = Status::new();
+        let rec = runner::run_job(store, job, &mut |m| status.show(|| m.to_string()));
+        status.clear();
+        println!(
+            "{} '{}' in {}s: {}",
+            if rec.ok { "OK    " } else { "FAILED" },
+            job.name,
+            rec.finished.saturating_sub(rec.started),
+            rec.summary
+        );
+        if rec.warnings > 0 {
+            println!("       {} items skipped (see the log)", rec.warnings);
+        }
+        if !rec.ok {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        Err(format!("{failed} of {} jobs failed", jobs.len()))
+    } else {
+        Ok(())
+    }
+}
+
+fn cmd_mirror(a: &Args) -> Result<(), String> {
+    let p = a.positional(2, 0, "mirror <source> <dest> [--exclude P] [--dry-run]")?;
+    let ignore = a.ignore()?;
+    let dry = a.flag("--dry-run");
+    let mut status = Status::new();
+    let st = mirror::mirror(
+        Path::new(&p[0]),
+        Path::new(&p[1]),
+        &ignore,
+        !a.flag("--no-keep-deleted"),
+        dry,
+        &mut |_, cur| status.show(|| cur.to_string()),
+    )?;
+    status.clear();
+    println!("{}{}", if dry { "Dry run: " } else { "" }, st.summary());
+    if let Some(t) = &st.trash {
+        println!("Replaced and deleted files were moved to {}", t.display());
+    }
+    for e in st.errors.iter().take(20) {
+        println!("  {e}");
+    }
+    Ok(())
+}
+
+fn cmd_agent(store: &Store) {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    runner::agent(store, &stop, &mut |m| {
+        println!("{}  {m}", time::format(now_secs()))
+    });
 }

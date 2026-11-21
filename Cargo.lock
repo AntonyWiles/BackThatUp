@@ -26,6 +26,7 @@ name = "btu"
 version = "0.1.0"
 dependencies = [
  "btu-core",
+ "btu-jobs",
  "btu-scan",
 ]
 
@@ -39,6 +40,16 @@ dependencies = [
  "serde_json",
  "windows-sys",
  "zstd",
+]
+
+[[package]]
+name = "btu-jobs"
+version = "0.1.0"
+dependencies = [
+ "btu-core",
+ "serde",
+ "serde_json",
+ "windows-sys",
 ]
 
 [[package]]

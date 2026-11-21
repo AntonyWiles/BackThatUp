@@ -128,7 +128,10 @@ edit in the middle of a large file stores roughly one new chunk.
 4. **Basics hardening** *(done)*: ignore rules, retention (forget old
    snapshots, prune unused data), repository lock, interrupted-backup
    recovery, test restore, repair, logging.
-5. **Mirror and sync jobs**, scheduling, file watcher.
+5. **Mirror and sync jobs**, scheduling, file watcher *(done)*. Jobs are
+   saved in `%ProgramData%\BackThatUp\config.json`; `btu agent` runs them on
+   schedule and when watched folders change. (The NTFS change journal for
+   faster change detection is still to do.)
 6. **GUI**: dashboard (last backup, health), picker, treemap.
 7. **Disk cleanup.**
 8. **VSS**: back up open and locked files consistently.
@@ -198,6 +201,25 @@ case-insensitive: `name/` matches a folder anywhere, `*.ext` a name anywhere,
 a rule with a slash (`Downloads/*.iso`, `/build`) matches from the backup
 source, `**` spans folders, and `!rule` re-includes. The rules each backup
 used are recorded in its snapshot.
+
+Saved jobs:
+
+```
+btu job add docs --kind versioned --source C:\Users\me\Documents --dest E:\Backups\repo ^
+    --schedule "daily 02:30" --keep-daily 7 --keep-monthly 12 --test-restore 20
+btu job add photos --kind mirror --source D:\Photos --dest F:\PhotosCopy --watch
+btu job add work --kind sync --source C:\Work --dest \\nas\share\Work --schedule "every 30m"
+btu job list                            jobs, schedules, last good run, failures
+btu run docs | btu run --due | btu run --all
+btu agent                               keep running; start jobs on schedule and on change
+```
+
+Mirror and sync move files they replace or delete into `.btu-deleted\<time>\`
+in that folder (unless `--no-keep-deleted`), so a mistake can be undone.
+Sync remembers the state of both sides after each run: a change on one side
+is carried over, an edit beats a delete, and when both sides changed the
+newer file wins and the other is kept as `name (conflict <time> A|B).ext`.
+A sync side that is suddenly empty is refused rather than wiping the other.
 
 Only one process changes a repository at a time (backup, forget, prune,
 repair). The lock is an open file handle, so a crash never leaves it stuck.

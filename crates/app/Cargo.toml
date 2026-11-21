@@ -7,4 +7,5 @@ publish.workspace = true
 
 [dependencies]
 btu-core = { version = "0.1.0", path = "../core" }
+btu-jobs = { path = "../jobs" }
 btu-scan = { path = "../scan" }

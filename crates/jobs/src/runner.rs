@@ -1,0 +1,298 @@
+//! Run a job, and the agent loop that runs jobs on schedule and on change.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use btu_core::{Compression, Repo, backup, forget, testrestore};
+
+use crate::config::{Job, Kind, RunRecord, Store};
+use crate::watch::Watch;
+use crate::{mirror, sync};
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// What a running job reports as it goes: a status line.
+pub type Progress<'a> = &'a mut dyn FnMut(&str);
+
+/// Run one job now and record the result. Returns the record.
+pub fn run_job(store: &Store, job: &Job, progress: Progress) -> RunRecord {
+    let started = now();
+    let (ok, summary, warnings) = match run_inner(store, job, progress) {
+        Ok((s, w)) => (true, s, w),
+        Err(e) => (false, e, 0),
+    };
+    let rec = RunRecord {
+        started,
+        finished: now(),
+        ok,
+        summary,
+        warnings,
+    };
+    if let Err(e) = store.record(&job.name, rec.clone()) {
+        progress(&format!("could not save run history: {e}"));
+    }
+    rec
+}
+
+fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<(String, u64), String> {
+    job.validate()?;
+    let ignore = job.ignore().map_err(|e| e.to_string())?;
+    match job.kind {
+        Kind::Versioned => {
+            let dest = Path::new(&job.destination);
+            let empty = !dest.exists()
+                || std::fs::read_dir(dest)
+                    .map(|mut d| d.next().is_none())
+                    .unwrap_or(false);
+            let mut repo = if empty {
+                Repo::init(dest, Compression::None)
+            } else {
+                Repo::open(dest)
+            }
+            .map_err(|e| e.to_string())?;
+
+            let mut parts = Vec::new();
+            let mut warnings = 0u64;
+            let mut failed = Vec::new();
+            for src in &job.sources {
+                let r = backup::backup(&mut repo, Path::new(src), &ignore, &mut |p| {
+                    progress(&format!(
+                        "{} files, {} read  {}",
+                        p.stats.files,
+                        btu_core_human(p.stats.bytes_read),
+                        p.current.display()
+                    ))
+                });
+                match r {
+                    Ok((id, snap, s)) => {
+                        warnings += snap.errors.len() as u64;
+                        parts.push(format!(
+                            "{}: snapshot {}, {} files, {} new data",
+                            src,
+                            &id[..12],
+                            s.files,
+                            btu_core_human(s.bytes_stored)
+                        ));
+                        if job.test_restore > 0 {
+                            progress("test restore");
+                            match testrestore::test_restore(
+                                &repo,
+                                &snap,
+                                Some(job.test_restore as usize),
+                                None,
+                                false,
+                                &mut |_, _, _| {},
+                            ) {
+                                Ok(t) if t.ok() => {}
+                                Ok(t) => failed.push(format!(
+                                    "{src}: test restore failed for {} files",
+                                    t.failures.len()
+                                )),
+                                Err(e) => failed.push(format!("{src}: test restore: {e}")),
+                            }
+                        }
+                    }
+                    Err(e) => failed.push(format!("{src}: {e}")),
+                }
+            }
+            if !job.retention.is_empty() {
+                progress("removing old snapshots");
+                let f = forget::forget(&mut repo, &job.retention.policy(), false)
+                    .map_err(|e| e.to_string())?;
+                if f.forgotten > 0 {
+                    let p = forget::prune(&mut repo, false, &mut |_, _| {})
+                        .map_err(|e| e.to_string())?;
+                    parts.push(format!(
+                        "forgot {} old snapshots, freed {}",
+                        f.forgotten,
+                        btu_core_human(p.bytes_freed)
+                    ));
+                }
+            }
+            if failed.is_empty() {
+                Ok((parts.join("; "), warnings))
+            } else {
+                Err(failed.join("; "))
+            }
+        }
+        Kind::Mirror => {
+            let s = mirror::mirror(
+                Path::new(&job.sources[0]),
+                Path::new(&job.destination),
+                &ignore,
+                job.keep_deleted,
+                false,
+                &mut |_, cur| progress(cur),
+            )?;
+            Ok((s.summary(), s.errors.len() as u64))
+        }
+        Kind::Sync => {
+            let s = sync::sync(
+                Path::new(&job.sources[0]),
+                Path::new(&job.destination),
+                &ignore,
+                job.keep_deleted,
+                &store.sync_state_path(&job.name),
+                &mut |cur| progress(cur),
+            )?;
+            Ok((s.summary(), s.errors.len() as u64))
+        }
+    }
+}
+
+fn btu_core_human(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+/// Jobs whose schedule says they should run now.
+pub fn due_jobs(store: &Store) -> Result<Vec<Job>, String> {
+    let cfg = store.load()?;
+    let state = store.load_state();
+    let t = now();
+    Ok(cfg
+        .jobs
+        .into_iter()
+        .filter(|j| {
+            j.enabled
+                && j.schedule
+                    .is_due(state.last.get(&j.name).map(|r| r.started), t)
+        })
+        .collect())
+}
+
+/// How long to wait after the last change before running a watched job, and
+/// the longest a stream of changes can delay it.
+const QUIET: Duration = Duration::from_secs(30);
+const MAX_DELAY: Duration = Duration::from_secs(300);
+const TICK: Duration = Duration::from_secs(5);
+
+/// Run until `stop` is set: start scheduled jobs when due, and watched jobs
+/// shortly after their files change. `log` gets one line per event.
+pub fn agent(store: &Store, stop: &AtomicBool, log: &mut dyn FnMut(&str)) {
+    log(&format!(
+        "agent started, config {}",
+        store.config_path.display()
+    ));
+    let (tx, rx) = channel::<String>();
+    let mut watches: HashMap<(String, String), Watch> = HashMap::new();
+    // Job name -> (first change, last change) not yet acted on.
+    let mut pending: HashMap<String, (Instant, Instant)> = HashMap::new();
+    let mut last_cfg_check = Instant::now() - Duration::from_secs(3600);
+    let mut jobs: Vec<Job> = Vec::new();
+
+    while !stop.load(Ordering::Relaxed) {
+        if last_cfg_check.elapsed() >= Duration::from_secs(30) {
+            last_cfg_check = Instant::now();
+            match store.load() {
+                Ok(cfg) => jobs = cfg.jobs,
+                Err(e) => log(&format!("can't read config: {e}")),
+            }
+            sync_watches(&jobs, &mut watches, &tx, log);
+            match due_jobs(store) {
+                Ok(due) => {
+                    for job in due {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        log(&format!("running '{}' (scheduled)", job.name));
+                        run_logged(store, &job, log);
+                        pending.remove(&job.name);
+                        drain(&rx);
+                    }
+                }
+                Err(e) => log(&format!("can't check schedules: {e}")),
+            }
+        }
+
+        // Collect change notifications.
+        while let Ok(name) = rx.try_recv() {
+            let now = Instant::now();
+            pending
+                .entry(name)
+                .and_modify(|p| p.1 = now)
+                .or_insert((now, now));
+        }
+        let ready: Vec<String> = pending
+            .iter()
+            .filter(|(_, (first, last))| last.elapsed() >= QUIET || first.elapsed() >= MAX_DELAY)
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in ready {
+            pending.remove(&name);
+            if let Some(job) = jobs.iter().find(|j| j.name == name && j.enabled) {
+                log(&format!("running '{}' (files changed)", job.name));
+                run_logged(store, job, log);
+                // The job's own writes (sync) shouldn't trigger it again.
+                drain(&rx);
+            }
+        }
+        std::thread::sleep(TICK);
+    }
+    log("agent stopped");
+}
+
+fn drain(rx: &Receiver<String>) {
+    while rx.try_recv().is_ok() {}
+}
+
+fn run_logged(store: &Store, job: &Job, log: &mut dyn FnMut(&str)) {
+    let rec = run_job(store, job, &mut |_| {});
+    log(&format!(
+        "'{}' {} in {}s: {}",
+        job.name,
+        if rec.ok { "finished" } else { "FAILED" },
+        rec.finished.saturating_sub(rec.started),
+        rec.summary
+    ));
+}
+
+/// Start watches for watched jobs' folders, stop ones no longer wanted.
+fn sync_watches(
+    jobs: &[Job],
+    watches: &mut HashMap<(String, String), Watch>,
+    tx: &std::sync::mpsc::Sender<String>,
+    log: &mut dyn FnMut(&str),
+) {
+    let mut wanted = Vec::new();
+    for j in jobs.iter().filter(|j| j.enabled && j.watch) {
+        let mut folders = j.sources.clone();
+        if j.kind == Kind::Sync {
+            folders.push(j.destination.clone());
+        }
+        for f in folders {
+            wanted.push((j.name.clone(), f));
+        }
+    }
+    watches.retain(|k, _| wanted.contains(k));
+    for key in wanted {
+        if watches.contains_key(&key) {
+            continue;
+        }
+        match Watch::start(Path::new(&key.1), key.0.clone(), tx.clone()) {
+            Ok(w) => {
+                log(&format!("watching {} for '{}'", key.1, key.0));
+                watches.insert(key, w);
+            }
+            Err(e) => log(&e),
+        }
+    }
+}

@@ -1,0 +1,288 @@
+//! Folder walking, safe copying and path checks shared by mirror and sync.
+
+use std::collections::BTreeMap;
+use std::fs::{self, Metadata};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use btu_core::Ignore;
+use btu_core::backup::mtime_ns;
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+
+/// Folder names mirror and sync keep for themselves.
+pub const RESERVED: [&str; 2] = [".btu-deleted", ".btu-sync"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Meta {
+    pub dir: bool,
+    pub size: u64,
+    pub mtime_ns: i64,
+}
+
+impl Meta {
+    fn of(md: &Metadata) -> Meta {
+        Meta {
+            dir: md.is_dir(),
+            size: if md.is_dir() { 0 } else { md.len() },
+            mtime_ns: mtime_ns(md),
+        }
+    }
+
+    /// Same content as far as size and time can tell. Allows the 2-second
+    /// time granularity of FAT/exFAT drives.
+    pub fn same(&self, o: &Meta) -> bool {
+        if self.dir || o.dir {
+            return self.dir == o.dir;
+        }
+        if self.size != o.size {
+            return false;
+        }
+        if self.mtime_ns == o.mtime_ns {
+            return true;
+        }
+        let coarse = self.mtime_ns % 1_000_000_000 == 0 || o.mtime_ns % 1_000_000_000 == 0;
+        coarse && (self.mtime_ns - o.mtime_ns).abs() <= 2_000_000_000
+    }
+}
+
+/// One side of a mirror or sync: every file and folder, keyed by the
+/// lowercased relative path (Windows names are case-insensitive), with the
+/// name as it is really spelled.
+#[derive(Debug, Default)]
+pub struct Tree {
+    pub entries: BTreeMap<String, (String, Meta)>,
+    pub errors: Vec<String>,
+    pub excluded: u64,
+}
+
+pub fn walk(root: &Path, ignore: &Ignore) -> Result<Tree, String> {
+    let md = fs::metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    if !md.is_dir() {
+        return Err(format!("{} is not a folder", root.display()));
+    }
+    let mut t = Tree::default();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel_dir)) = stack.pop() {
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                t.errors.push(format!("{}: {e}", dir.display()));
+                continue;
+            }
+        };
+        for ent in rd {
+            let (path, md) = match ent.and_then(|e| e.metadata().map(|m| (e.path(), m))) {
+                Ok(x) => x,
+                Err(e) => {
+                    t.errors.push(format!("{}: {e}", dir.display()));
+                    continue;
+                }
+            };
+            if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                t.errors.push(format!(
+                    "{}: name is not valid Unicode, skipped",
+                    path.display()
+                ));
+                continue;
+            };
+            if rel_dir.is_empty() && RESERVED.iter().any(|r| name.eq_ignore_ascii_case(r)) {
+                continue;
+            }
+            let rel = if rel_dir.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            if ignore.excluded(&rel, md.is_dir(), md.len()) {
+                t.excluded += 1;
+                continue;
+            }
+            if md.is_dir() {
+                stack.push((path, rel.clone()));
+            }
+            t.entries.insert(rel.to_lowercase(), (rel, Meta::of(&md)));
+        }
+    }
+    Ok(t)
+}
+
+/// Do two files hold exactly the same bytes? `false` if either can't be read.
+pub fn same_content(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else {
+        return false;
+    };
+    let mut ba = vec![0u8; 1 << 16];
+    let mut bb = vec![0u8; 1 << 16];
+    loop {
+        let Ok(n) = fa.read(&mut ba) else {
+            return false;
+        };
+        if n == 0 {
+            return matches!(fb.read(&mut bb[..1]), Ok(0));
+        }
+        if fb.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
+            return false;
+        }
+    }
+}
+
+/// `rel` (`/`-separated) under `root`.
+pub fn join(root: &Path, rel: &str) -> PathBuf {
+    let mut p = root.to_path_buf();
+    for part in rel.split('/') {
+        p.push(part);
+    }
+    p
+}
+
+fn clear_readonly(path: &Path) {
+    if let Ok(md) = fs::symlink_metadata(path)
+        && md.file_attributes() & FILE_ATTRIBUTE_READONLY != 0
+    {
+        let mut perm = md.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        let _ = fs::set_permissions(path, perm);
+    }
+}
+
+/// Copy a file, keeping its modified time and attributes. Written to a
+/// temporary name first, so an interrupted copy never leaves a half-written
+/// file under the real name. Overwrites read-only targets.
+pub fn copy_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let mut tmp = dst.as_os_str().to_owned();
+    tmp.push(".btu-tmp");
+    let tmp = PathBuf::from(tmp);
+    clear_readonly(&tmp);
+    let _ = fs::remove_file(&tmp);
+    // CopyFileEx underneath: keeps the modified time and attributes.
+    fs::copy(src, &tmp).map_err(|e| format!("{}: {e}", src.display()))?;
+    clear_readonly(dst);
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("{}: {e}", dst.display())
+    })
+}
+
+pub fn remove_file(path: &Path) -> Result<(), String> {
+    clear_readonly(path);
+    fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Move a file into `trash` (keeping its relative path), for mirror's
+/// "keep deleted files" option.
+pub fn move_to(path: &Path, trash: &Path, rel: &str) -> Result<(), String> {
+    let dest = join(trash, rel);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    fs::rename(path, &dest).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Remove `rel` folders that are now empty, deepest first.
+pub fn remove_empty_dirs(root: &Path, mut rels: Vec<String>) -> Vec<String> {
+    rels.sort_by_key(|r| std::cmp::Reverse(r.matches('/').count()));
+    let mut errors = Vec::new();
+    for rel in rels {
+        let p = join(root, &rel);
+        let empty = fs::read_dir(&p)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false);
+        if empty && let Err(e) = fs::remove_dir(&p) {
+            errors.push(format!("{}: {e}", p.display()));
+        }
+    }
+    errors
+}
+
+fn normal(p: &Path) -> String {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = abs.to_string_lossy().replace('/', "\\").to_lowercase();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+    s.trim_end_matches('\\').to_string()
+}
+
+/// Is `a` the same as, or inside, `b`?
+pub fn inside(a: &Path, b: &Path) -> bool {
+    let (a, b) = (normal(a), normal(b));
+    a == b || a.starts_with(&format!("{b}\\"))
+}
+
+/// Refuse mirror/sync pairs that would destroy data: the same folder,
+/// one inside the other, a drive root or a system folder as destination.
+pub fn check_pair(src: &Path, dst: &Path) -> Result<(), String> {
+    if inside(dst, src) || inside(src, dst) {
+        return Err(format!(
+            "{} and {} overlap; source and destination must be separate folders",
+            src.display(),
+            dst.display()
+        ));
+    }
+    let d = normal(dst);
+    if d.len() <= 2 || !d.contains('\\') {
+        return Err(format!(
+            "{} is a whole drive; use a folder on it, because a mirror deletes \
+             everything in the destination that isn't in the source",
+            dst.display()
+        ));
+    }
+    let sys = |var: &str| std::env::var_os(var).map(|v| normal(Path::new(&v)));
+    for var in [
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+    ] {
+        if let Some(s) = sys(var)
+            && (d == s || inside(Path::new(&s), dst) || inside(dst, Path::new(&s)))
+        {
+            return Err(format!("{} is a system folder", dst.display()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlap_and_system_checks() {
+        assert!(inside(Path::new(r"D:\a\b"), Path::new(r"d:\A")));
+        assert!(!inside(Path::new(r"D:\ab"), Path::new(r"D:\a")));
+        assert!(check_pair(Path::new(r"D:\a"), Path::new(r"E:\b")).is_ok());
+        assert!(check_pair(Path::new(r"D:\a"), Path::new(r"D:\a\b")).is_err());
+        assert!(check_pair(Path::new(r"D:\a\b"), Path::new(r"D:\a")).is_err());
+        assert!(check_pair(Path::new(r"D:\a"), Path::new(r"E:\")).is_err());
+        assert!(check_pair(Path::new(r"D:\a"), Path::new(r"C:\Windows\x")).is_err());
+    }
+
+    #[test]
+    fn fat_time_tolerance() {
+        let a = Meta {
+            dir: false,
+            size: 5,
+            mtime_ns: 1_000_000_000_123,
+        };
+        let fat = Meta {
+            mtime_ns: 1_002_000_000_000,
+            ..a
+        };
+        let ntfs = Meta {
+            mtime_ns: 1_001_000_000_456,
+            ..a
+        };
+        assert!(a.same(&fat));
+        assert!(!a.same(&ntfs));
+        assert!(!a.same(&Meta { size: 6, ..a }));
+    }
+}

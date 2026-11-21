@@ -1,0 +1,17 @@
+[package]
+name = "btu-jobs"
+description = "Backup jobs: versioned, mirror and sync; schedules; file watcher"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+btu-core = { path = "../core" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }

@@ -317,7 +317,7 @@ fn relative(base: &Path, path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-pub(crate) fn mtime_ns(md: &Metadata) -> i64 {
+pub fn mtime_ns(md: &Metadata) -> i64 {
     match md.modified() {
         Ok(t) => match t.duration_since(UNIX_EPOCH) {
             Ok(d) => d.as_nanos().min(i64::MAX as u128) as i64,
