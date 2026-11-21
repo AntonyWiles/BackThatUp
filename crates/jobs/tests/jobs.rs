@@ -205,6 +205,71 @@ fn sync_carries_changes_both_ways() {
     assert!(a.join("same.txt").exists(), "A untouched");
 }
 
+/// Rewrite at the same size and put the old modified time back: what a
+/// second write within one clock tick of the first looks like.
+fn rewrite_same_tick(p: &Path, data: &str) {
+    let mtime = fs::metadata(p).unwrap().modified().unwrap();
+    assert_eq!(fs::metadata(p).unwrap().len(), data.len() as u64);
+    write(p, data);
+    let f = fs::File::options().write(true).open(p).unwrap();
+    f.set_modified(mtime).unwrap();
+}
+
+fn age(p: &Path) {
+    let f = fs::File::options().write(true).open(p).unwrap();
+    f.set_modified(SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+}
+
+#[test]
+fn mirror_catches_a_same_tick_rewrite() {
+    let t = TempDir::new("mirror-racy");
+    let (src, dst) = (t.0.join("src"), t.0.join("dst"));
+    write(&src.join("doc.txt"), "v0");
+    write(&src.join("old.txt"), "stable");
+    age(&src.join("old.txt"));
+    let ig = Ignore::new();
+    mirror::mirror(&src, &dst, &ig, true, false, &mut |_, _| {}).unwrap();
+
+    rewrite_same_tick(&src.join("doc.txt"), "v1");
+    let s = mirror::mirror(&src, &dst, &ig, true, false, &mut |_, _| {}).unwrap();
+    assert_eq!(read(&dst.join("doc.txt")), "v1", "{}", s.summary());
+    assert_eq!((s.updated, s.unchanged), (1, 1), "{}", s.summary());
+
+    // Unchanged since: compared, found equal, not copied again.
+    let s = mirror::mirror(&src, &dst, &ig, true, false, &mut |_, _| {}).unwrap();
+    assert_eq!((s.updated, s.unchanged), (0, 2), "{}", s.summary());
+}
+
+#[test]
+fn sync_catches_a_same_tick_rewrite() {
+    let t = TempDir::new("sync-racy");
+    let (a, b) = (t.0.join("a"), t.0.join("b"));
+    let state = t.0.join("state.json");
+    write(&a.join("doc.txt"), "v0");
+    write(&b.join("other.txt"), "x");
+    let ig = Ignore::new();
+    let run = || sync::sync(&a, &b, &ig, true, &state, &mut |_| {}).unwrap();
+    run();
+    assert_eq!(read(&b.join("doc.txt")), "v0");
+
+    // Changed in A only, keeping the time B's copy was given.
+    rewrite_same_tick(&a.join("doc.txt"), "v1");
+    let s = run();
+    assert_eq!(read(&b.join("doc.txt")), "v1", "{}", s.summary());
+    assert_eq!((s.a_to_b, s.b_to_a, s.conflicts), (1, 0, 0), "{}", s.summary());
+    assert_eq!(listing(&a), listing(&b), "no conflict copies");
+
+    // And the same from B's side.
+    rewrite_same_tick(&b.join("doc.txt"), "v2");
+    let s = run();
+    assert_eq!(read(&a.join("doc.txt")), "v2", "{}", s.summary());
+    assert_eq!((s.a_to_b, s.b_to_a, s.conflicts), (0, 1, 0), "{}", s.summary());
+
+    let s = run();
+    assert_eq!((s.a_to_b, s.b_to_a, s.conflicts), (0, 0, 0), "{}", s.summary());
+}
+
 #[test]
 fn saved_jobs_run_and_record_history() {
     let t = TempDir::new("runner");

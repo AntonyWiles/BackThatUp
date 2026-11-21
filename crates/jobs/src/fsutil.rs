@@ -11,8 +11,26 @@ use btu_core::backup::mtime_ns;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 
+pub use btu_core::backup::RACY_WINDOW_NS;
+
 /// Folder names mirror and sync keep for themselves.
 pub const RESERVED: [&str; 2] = [".btu-deleted", ".btu-sync"];
+
+/// Now, as nanoseconds since the Unix epoch (the unit of `Meta::mtime_ns`).
+pub fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+/// BLAKE3 of a file's bytes as hex, read in a stream. `None` if unreadable.
+pub fn hash_file(path: &Path) -> Option<String> {
+    let f = fs::File::open(path).ok()?;
+    let mut h = blake3::Hasher::new();
+    h.update_reader(f).ok()?;
+    Some(h.finalize().to_hex().to_string())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Meta {
@@ -30,8 +48,17 @@ impl Meta {
         }
     }
 
+    /// Modified safely before `racy_from` (the last run's start, less
+    /// [`RACY_WINDOW_NS`]), so its size and time can stand for its content.
+    /// A file modified later may have been rewritten at the same size within
+    /// one clock tick of being copied, keeping the time it was copied with.
+    pub fn settled(&self, racy_from: i64) -> bool {
+        self.mtime_ns < racy_from
+    }
+
     /// Same content as far as size and time can tell. Allows the 2-second
-    /// time granularity of FAT/exFAT drives.
+    /// time granularity of FAT/exFAT drives. Only trust this for files that
+    /// are also [`settled`](Meta::settled).
     pub fn same(&self, o: &Meta) -> bool {
         if self.dir || o.dir {
             return self.dir == o.dir;

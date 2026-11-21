@@ -29,6 +29,13 @@ struct Saved {
     b: String,
     /// Lowercased relative path -> (A side, B side) after the last sync.
     entries: BTreeMap<String, (Meta, Meta)>,
+    /// BLAKE3 of files that weren't settled when this was saved (modified
+    /// within `RACY_WINDOW_NS` of then, or later): a same-size rewrite in
+    /// the same clock tick keeps size and time, so for these the content
+    /// decides whether a side changed.
+    /// (A side, B side).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    racy: BTreeMap<String, (String, String)>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -194,6 +201,7 @@ pub fn sync(
 ) -> Result<Stats, String> {
     fsutil::check_pair(a, b)?;
     fsutil::check_pair(b, a)?;
+    let started = fsutil::now_ns();
     let ta = fsutil::walk(a, ignore)?;
     let tb = fsutil::walk(b, ignore)?;
 
@@ -241,19 +249,30 @@ pub fn sync(
         let ea = ta.entries.get(key);
         let eb = tb.entries.get(key);
         let prev = saved.entries.get(key);
-        let changed = |cur: Option<&(String, Meta)>, was: Option<Meta>| match (cur, was) {
+        let changed = |cur: Option<&(String, Meta)>, was: Option<Meta>, side: Side| match (
+            cur, was,
+        ) {
             (None, None) => false,
-            (Some((_, c)), Some(w)) => {
+            (Some((rel, c)), Some(w)) => {
                 if c.dir || w.dir {
                     c.dir != w.dir
+                } else if !c.same(&w) {
+                    true
                 } else {
-                    !c.same(&w)
+                    // Size and time match; for a file that wasn't settled
+                    // last time, check the bytes.
+                    saved.racy.get(key).is_some_and(|(ha, hb)| {
+                        let (root, h) = if side == Side::A { (a, ha) } else { (b, hb) };
+                        fsutil::hash_file(&fsutil::join(root, rel)).as_ref() != Some(h)
+                    })
                 }
             }
             _ => true,
         };
-        let a_changed = changed(ea, prev.map(|p| p.0));
-        let b_changed = changed(eb, prev.map(|p| p.1));
+        let a_changed = changed(ea, prev.map(|p| p.0), Side::A);
+        let b_changed = changed(eb, prev.map(|p| p.1), Side::B);
+        // Saved as racy with different bytes on each side: not in step.
+        let split = saved.racy.get(key).is_some_and(|(ha, hb)| ha != hb);
 
         match (ea, eb) {
             (Some((ra, ma)), Some((rb, mb))) if ma.dir && mb.dir => {
@@ -266,7 +285,10 @@ pub fn sync(
                 let _ = rb;
             }
             (Some((ra, ma)), Some((rb, mb))) => {
-                if ma.same(mb) {
+                // Same size and time on both sides means in step, unless a
+                // side is known to have changed since the last sync (a
+                // same-tick rewrite keeps the time the other side was given).
+                if ma.same(mb) && !(prev.is_some() && (a_changed || b_changed || split)) {
                     cx.st.unchanged += 1;
                     continue;
                 }
@@ -338,15 +360,29 @@ pub fn sync(
         cx.st.errors.extend(errs);
     }
 
-    // Remember what both sides look like now.
+    // Remember what both sides look like now. Anything modified since
+    // shortly before this run started may have been rewritten in the same
+    // clock tick as a copy made by it.
+    let racy_from = started.saturating_sub(fsutil::RACY_WINDOW_NS);
     let na = fsutil::walk(a, ignore)?;
     let nb = fsutil::walk(b, ignore)?;
-    write_json(state_file, &snapshot_state(a, b, a_id, b_id, &na, &nb))?;
+    write_json(
+        state_file,
+        &snapshot_state(a, b, a_id, b_id, &na, &nb, racy_from),
+    )?;
     Ok(cx.st)
 }
 
-fn snapshot_state(a: &Path, b: &Path, a_id: String, b_id: String, ta: &Tree, tb: &Tree) -> Saved {
-    let entries = ta
+fn snapshot_state(
+    a: &Path,
+    b: &Path,
+    a_id: String,
+    b_id: String,
+    ta: &Tree,
+    tb: &Tree,
+    racy_from: i64,
+) -> Saved {
+    let entries: BTreeMap<String, (Meta, Meta)> = ta
         .entries
         .iter()
         .filter_map(|(k, (ra, ma))| {
@@ -359,9 +395,23 @@ fn snapshot_state(a: &Path, b: &Path, a_id: String, b_id: String, ta: &Tree, tb:
             in_step.then_some((k.clone(), (*ma, *mb)))
         })
         .collect();
+    // Hashed on both sides: a file rewritten between the walk and now would
+    // otherwise pass as in step.
+    let racy = entries
+        .iter()
+        .filter(|(_, (ma, mb))| !ma.dir && !(ma.settled(racy_from) && mb.settled(racy_from)))
+        .filter_map(|(k, _)| {
+            let (ra, _) = ta.entries.get(k)?;
+            let (rb, _) = tb.entries.get(k)?;
+            let ha = fsutil::hash_file(&fsutil::join(a, ra))?;
+            let hb = fsutil::hash_file(&fsutil::join(b, rb))?;
+            Some((k.clone(), (ha, hb)))
+        })
+        .collect();
     Saved {
         a: a_id,
         b: b_id,
         entries,
+        racy,
     }
 }

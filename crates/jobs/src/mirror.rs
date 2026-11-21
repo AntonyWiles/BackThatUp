@@ -1,6 +1,7 @@
 //! Mirror: make the destination folder an exact copy of the source.
 //!
-//! Only files whose size or modified time differ are copied. Files in the
+//! Only files whose size or modified time differ are copied (or, for files
+//! modified around the time of the last run, whose bytes differ). Files in the
 //! destination that are not in the source are deleted, or, with
 //! `keep_deleted`, moved into `.btu-deleted\<time>\` so a mistake in the
 //! source can be undone. Anything the ignore rules match is left alone on
@@ -10,7 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use btu_core::Ignore;
+use serde::{Deserialize, Serialize};
 
+use crate::config::{read_json, write_json};
 use crate::fsutil;
 
 #[derive(Debug, Default, Clone)]
@@ -56,6 +59,17 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Kept in the destination's `.btu-sync` folder between runs.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct MirrorState {
+    /// When the last run started (ns since the Unix epoch).
+    started_ns: i64,
+}
+
+fn state_path(dst: &Path) -> PathBuf {
+    dst.join(fsutil::RESERVED[1]).join("mirror.json")
+}
+
 pub fn mirror(
     src: &Path,
     dst: &Path,
@@ -65,6 +79,16 @@ pub fn mirror(
     progress: &mut dyn FnMut(&Stats, &str),
 ) -> Result<Stats, String> {
     fsutil::check_pair(src, dst)?;
+    let started = fsutil::now_ns();
+    // Source files modified from here on are compared byte for byte rather
+    // than trusted on size and time (see `Meta::settled`). With no record of
+    // a last run (a destination mirrored by an older version), size and time
+    // are trusted as before; this run then leaves a record.
+    let racy_from = read_json::<MirrorState>(&state_path(dst))
+        .ok()
+        .flatten()
+        .map(|s| s.started_ns.saturating_sub(fsutil::RACY_WINDOW_NS))
+        .unwrap_or(i64::MIN);
     let from = fsutil::walk(src, ignore)?;
     if !dry_run {
         fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
@@ -130,7 +154,14 @@ pub fn mirror(
             continue;
         }
         match existing {
-            Some((dst_rel, m)) if m.same(meta) => {
+            Some((dst_rel, m))
+                if m.same(meta)
+                    && (meta.settled(racy_from)
+                        || fsutil::same_content(
+                            &fsutil::join(src, rel),
+                            &fsutil::join(dst, dst_rel),
+                        )) =>
+            {
                 st.unchanged += 1;
                 if dst_rel != rel {
                     // Same file, different capitalisation: follow the source.
@@ -170,6 +201,16 @@ pub fn mirror(
                 }
             }
         }
+    }
+    if !dry_run
+        && let Err(e) = write_json(
+            &state_path(dst),
+            &MirrorState {
+                started_ns: started,
+            },
+        )
+    {
+        st.errors.push(e);
     }
     Ok(st)
 }

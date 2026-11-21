@@ -21,7 +21,8 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 /// clock tick after that backup read it. Its size and time then match while
 /// its content doesn't, so it is re-read instead of trusted. Covers the
 /// ~16 ms Windows clock tick and the 2-second times of FAT/exFAT drives.
-const RACY_WINDOW_NS: i64 = 3_000_000_000;
+/// Mirror and sync use the same rule.
+pub const RACY_WINDOW_NS: i64 = 3_000_000_000;
 
 #[derive(Debug, Default, Clone)]
 pub struct Stats {

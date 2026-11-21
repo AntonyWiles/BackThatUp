@@ -211,6 +211,7 @@ dependencies = [
 name = "btu-jobs"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "btu-core",
  "serde",
  "serde_json",
