@@ -73,6 +73,8 @@ JOBS (saved backups that can run by themselves):
                                     'daily 02:30' | 'weekly mon,thu 21:00'
         --watch                     Also run shortly after files change
         --exclude P, --exclude-file F, --max-size SIZE   as for backup
+        --skip PATH                 Leave out this file or folder inside a source
+        --skip-type EXT             Leave out files of this type (iso, .tmp)
         --keep-last/-daily/-weekly/-monthly/-yearly N    versioned: retention
         --test-restore N            versioned: test-restore N files after each run
         --vss MODE                  versioned: auto (default) | off | require
@@ -1034,6 +1036,8 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     "--keep-yearly",
                     "--test-restore",
                     "--vss",
+                    "--skip",
+                    "--skip-type",
                 ],
                 &["--watch", "--no-keep-deleted"],
             )?;
@@ -1067,6 +1071,11 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 kind,
                 sources,
                 destination: dest,
+                skip: a
+                    .opts_all("--skip")
+                    .map(abs)
+                    .collect::<Result<Vec<_>, _>>()?,
+                skip_types: a.opts_all("--skip-type").map(str::to_owned).collect(),
                 exclude,
                 max_size,
                 schedule: Schedule::parse(a.opt("--schedule").unwrap_or("manual"))?,
@@ -1128,6 +1137,12 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     if j.watch { " + on change" } else { "" }
                 );
                 println!("    {} -> {}", j.sources.join(", "), j.destination);
+                if !j.skip.is_empty() {
+                    println!("    skip: {}", j.skip.join("  "));
+                }
+                if !j.skip_types.is_empty() {
+                    println!("    skip types: {}", j.skip_types.join(" "));
+                }
                 if !j.exclude.is_empty() {
                     println!("    exclude: {}", j.exclude.join("  "));
                 }

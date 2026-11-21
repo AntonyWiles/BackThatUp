@@ -88,7 +88,8 @@ impl Outcome {
 
 fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, String> {
     job.validate()?;
-    let ignore = job.ignore().map_err(|e| e.to_string())?;
+    // Each source has its own skipped paths; mirror and sync have one source.
+    let ignore = job.ignore_for(&job.sources[0]).map_err(|e| e.to_string())?;
     match job.kind {
         Kind::Versioned => {
             let dest = Path::new(&job.destination);
@@ -146,6 +147,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                     },
                     None => backup::Options::default(),
                 };
+                let ignore = job.ignore_for(src).map_err(|e| e.to_string())?;
                 let r = backup::backup_with(&mut repo, Path::new(src), &ignore, &opts, &mut |p| {
                     progress(&format!(
                         "{} files, {} read  {}",

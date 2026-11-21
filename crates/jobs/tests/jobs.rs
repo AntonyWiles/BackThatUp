@@ -271,6 +271,61 @@ fn sync_catches_a_same_tick_rewrite() {
 }
 
 #[test]
+fn skipped_paths_and_types_are_left_out() {
+    let t = TempDir::new("skip");
+    let store = Store::new(Some(t.0.join("cfg/config.json")));
+    let (a, b) = (t.0.join("a"), t.0.join("b"));
+    for f in ["keep.txt", "big.ISO", "cache/x.bin", "docs/old/1.txt", "docs/new.txt"] {
+        write(&a.join(f), "a");
+        write(&b.join(f), "b");
+    }
+    write(&a.join("disk.iso/inside.txt"), "a"); // a folder, not a file type
+    let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    let job = Job {
+        name: "two".into(),
+        kind: Kind::Versioned,
+        sources: vec![s(&a), s(&b)],
+        destination: s(&t.0.join("repo")),
+        // Skips are per source: a's cache, b's docs\old.
+        skip: vec![s(&a.join("cache")), s(&b.join("docs").join("old"))],
+        skip_types: vec!["iso".into()],
+        exclude: Vec::new(),
+        max_size: None,
+        schedule: Schedule::Manual,
+        watch: false,
+        retention: Retention::default(),
+        keep_deleted: true,
+        test_restore: 0,
+        vss: btu_jobs::Vss::Off,
+        enabled: true,
+    };
+    job.validate().unwrap();
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    let repo = btu_core::Repo::open(&t.0.join("repo")).unwrap();
+    let paths = |src: &std::path::Path| -> Vec<String> {
+        let snaps = repo.snapshots().unwrap();
+        let (_, snap) = snaps
+            .iter()
+            .find(|(_, x)| x.source.eq_ignore_ascii_case(&s(src)))
+            .unwrap();
+        let mut v: Vec<String> = snap.entries.iter().map(|e| e.path.clone()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        paths(&a),
+        ["disk.iso", "disk.iso/inside.txt", "docs", "docs/new.txt", "docs/old", "docs/old/1.txt", "keep.txt"]
+    );
+    assert_eq!(paths(&b), ["cache", "cache/x.bin", "docs", "docs/new.txt", "keep.txt"]);
+
+    // Overlapping sources are refused.
+    let mut bad = job.clone();
+    bad.sources.push(s(&a.join("docs")));
+    assert!(bad.validate().unwrap_err().contains("inside the source"));
+}
+
+#[test]
 fn saved_jobs_run_and_record_history() {
     let t = TempDir::new("runner");
     let store = Store::new(Some(t.0.join("cfg/config.json")));
@@ -281,6 +336,8 @@ fn saved_jobs_run_and_record_history() {
         kind: Kind::Versioned,
         sources: vec![src.to_string_lossy().into_owned()],
         destination: t.0.join("repo").to_string_lossy().into_owned(),
+        skip: Vec::new(),
+        skip_types: Vec::new(),
         exclude: vec!["*.tmp".into()],
         max_size: None,
         schedule: Schedule::Every { minutes: 60 },

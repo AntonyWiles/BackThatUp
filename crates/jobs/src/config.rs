@@ -14,6 +14,7 @@ use btu_core::forget::Policy;
 use serde::{Deserialize, Serialize};
 
 use crate::schedule::Schedule;
+use crate::selection::Selection;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -123,6 +124,15 @@ pub struct Job {
     pub sources: Vec<String>,
     /// Repository (versioned) or folder (mirror, sync).
     pub destination: String,
+    /// Files and folders inside the sources that are left out (full paths,
+    /// unticked in the file tree). See [`crate::selection`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skip: Vec<String>,
+    /// File types (extensions, without the dot) that are left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skip_types: Vec<String>,
+    /// Ignore rules (see `btu_core::ignore`), for patterns that the tree
+    /// can't express, such as `node_modules/` anywhere.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,13 +168,30 @@ fn is_zero(n: &u32) -> bool {
 }
 
 impl Job {
+    /// The rules every source shares: `exclude`, file types and size limit.
     pub fn ignore(&self) -> btu_core::Result<Ignore> {
         let mut ig = Ignore::new();
         for p in &self.exclude {
             ig.add(p)?;
         }
+        for t in &self.skip_types {
+            ig.add_type(t)?;
+        }
         ig.max_size = self.max_size;
         Ok(ig)
+    }
+
+    /// [`Job::ignore`] plus the skipped paths inside `source`.
+    pub fn ignore_for(&self, source: &str) -> btu_core::Result<Ignore> {
+        let mut ig = self.ignore()?;
+        for r in self.selection().rules_for(source) {
+            ig.add(&r)?;
+        }
+        Ok(ig)
+    }
+
+    pub fn selection(&self) -> Selection {
+        Selection::new(&self.sources, &self.skip)
     }
 
     /// Check the job makes sense before it is saved or run.
@@ -190,7 +217,16 @@ impl Job {
         if self.destination.trim().is_empty() {
             return Err("a job needs a destination".into());
         }
-        self.ignore().map_err(|e| e.to_string())?;
+        for s in &self.sources {
+            self.ignore_for(s).map_err(|e| e.to_string())?;
+            if let Some(o) = self
+                .sources
+                .iter()
+                .find(|o| *o != s && crate::selection::within(s, o))
+            {
+                return Err(format!("the source {s} is inside the source {o}"));
+            }
+        }
         if self.kind != Kind::Versioned {
             crate::fsutil::check_pair(Path::new(&self.sources[0]), Path::new(&self.destination))?;
         } else {

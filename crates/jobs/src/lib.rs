@@ -10,6 +10,7 @@ pub mod fsutil;
 pub mod mirror;
 pub mod runner;
 pub mod schedule;
+pub mod selection;
 pub mod sync;
 pub mod watch;
 

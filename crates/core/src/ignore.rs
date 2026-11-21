@@ -13,7 +13,8 @@
 //! # comment          blank lines and lines starting with # are ignored
 //! ```
 //!
-//! A size limit can be set separately: files larger than it are skipped.
+//! A size limit and a list of file types (extensions) can be set separately:
+//! files larger than the limit, or of one of the types, are skipped.
 
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +38,10 @@ pub struct Ignore {
     /// Files larger than this many bytes are skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_size: Option<u64>,
+    /// Files with these extensions (lowercase, without the dot) are skipped.
+    /// Unlike a `*.iso` rule, a folder called `x.iso` is not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<String>,
 }
 
 impl Ignore {
@@ -45,7 +50,20 @@ impl Ignore {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty() && self.max_size.is_none()
+        self.rules.is_empty() && self.max_size.is_none() && self.types.is_empty()
+    }
+
+    /// Skip files of this type: `iso`, `.iso` or `*.iso`.
+    pub fn add_type(&mut self, ext: &str) -> Result<()> {
+        let e = ext.trim().trim_start_matches('*').trim_start_matches('.');
+        if e.is_empty() || e.contains(['/', '\\', '*', '?']) {
+            return Err(Error::Invalid(format!("'{ext}' is not a file type")));
+        }
+        let e = e.to_lowercase();
+        if !self.types.contains(&e) {
+            self.types.push(e);
+        }
+        Ok(())
     }
 
     /// The rules as written.
@@ -125,6 +143,16 @@ impl Ignore {
             && let Some(max) = self.max_size
         {
             out = size > max;
+        }
+        if !out
+            && !is_dir
+            && let Some(name) = path.last()
+        {
+            out = self.types.iter().any(|t| {
+                name.len() > t.len() + 1
+                    && name.ends_with(t.as_str())
+                    && name.as_bytes()[name.len() - t.len() - 1] == b'.'
+            });
         }
         out
     }
@@ -244,6 +272,23 @@ mod tests {
         assert!(i.add("/").is_err());
         assert!(i.add("# comment").is_ok());
         assert_eq!(i.patterns().count(), 2);
+    }
+
+    #[test]
+    fn file_types() {
+        let mut i = Ignore::new();
+        i.add_type("ISO").unwrap();
+        i.add_type("*.tmp").unwrap();
+        i.add_type(".iso").unwrap();
+        assert_eq!(i.types, ["iso", "tmp"]);
+        assert!(i.excluded("a/Win.ISO", false, 0));
+        assert!(i.excluded("x.tmp", false, 0));
+        assert!(!i.excluded("a/disk.iso", true, 0), "folders are kept");
+        assert!(!i.excluded(".iso", false, 0), "a name that is only the extension");
+        assert!(!i.excluded("a/isox", false, 0));
+        assert!(!i.excluded("a/xiso", false, 0));
+        assert!(i.add_type(".").is_err());
+        assert!(i.add_type("a/b").is_err());
     }
 
     #[test]

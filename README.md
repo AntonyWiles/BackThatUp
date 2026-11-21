@@ -220,10 +220,20 @@ btu job add docs --kind versioned --source C:\Users\me\Documents --dest E:\Backu
     --schedule "daily 02:30" --keep-daily 7 --keep-monthly 12 --test-restore 20
 btu job add photos --kind mirror --source D:\Photos --dest F:\PhotosCopy --watch
 btu job add work --kind sync --source C:\Work --dest \\nas\share\Work --schedule "every 30m"
+btu job add pc --kind versioned --source C:\Users --dest E:\Backups\repo ^
+    --skip C:\Users\me\AppData\Local\Temp --skip-type iso --skip-type tmp
 btu job list                            jobs, schedules, last good run, failures
 btu run docs | btu run --due | btu run --all
 btu agent                               keep running; start jobs on schedule and on change
 ```
+
+What a job backs up is a set of ticked folders (its sources), minus the
+files and folders inside them that are unticked again (`skip`), minus file
+types (`skip_types`, which match files only, never folders) and ignore rules.
+In the window this is the tree in the Jobs tab: tick a folder to take it with
+everything in it, untick what to leave out, and tick a file deep inside an
+unticked folder to take just that file. Each source only uses the skips that
+are inside it.
 
 Mirror and sync move files they replace or delete into `.btu-deleted\<time>\`
 in that folder (unless `--no-keep-deleted`), so a mistake can be undone.
@@ -246,8 +256,8 @@ removes them by itself if the process dies. It is a *copy* backup, so other
 backup software's history is left alone. Without administrator rights, or on
 drives that can't be shadow-copied (network shares, FAT), the live files are
 read and the run says so. `--vss off` never uses a copy, `--vss require`
-fails instead of falling back (`btu job add ... --vss MODE` for jobs; the job
-editor's "Open files" row).
+fails instead of falling back (`btu job add ... --vss MODE` for jobs; the
+"Open files" row in the Jobs tab).
 
 Files that can't be read (locked, access denied) are listed after the backup
 and recorded in the snapshot; the backup carries on without them. Junctions and
