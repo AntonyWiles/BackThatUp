@@ -9,7 +9,7 @@ use btu_scan::map::{self, Category, Node, ScanProgress};
 use eframe::egui::{self, Color32, FontId, Rect, Sense, Stroke, StrokeKind};
 
 use super::treemap::squarify;
-use super::{App, Done, PickTarget};
+use super::{App, Done, PickTarget, picker};
 
 #[derive(Default)]
 pub struct View {
@@ -77,12 +77,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             }
         }
         ui.add(egui::TextEdit::singleline(&mut app.map.root_path).desired_width(300.0));
-        if ui.button("Browse...").clicked() {
-            app.picker = Some(super::picker::Picker::new(
-                PickTarget::MapRoot,
-                &app.map.root_path,
-            ));
-        }
+        picker::button(&mut app.picker, ui, PickTarget::MapRoot, &app.map.root_path);
         if ui
             .add_enabled(
                 !busy && !app.map.root_path.trim().is_empty(),
@@ -93,6 +88,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             let _ = start_scan(app, ctx);
         }
     });
+    if let Some(p) = picker::inline(&mut app.picker, ui, PickTarget::MapRoot) {
+        app.map.root_path = p;
+    }
     if let Some(t) = &app.task
         && let Some(sp) = &t.scan
     {

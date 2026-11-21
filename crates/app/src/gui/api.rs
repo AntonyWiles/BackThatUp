@@ -193,10 +193,11 @@ fn toast_json(app: &App) -> Value {
 fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result<Value, String> {
     match cmd {
         "help" => Ok(json!([
-            "state", "tab tab=dashboard|restore|map|log", "reload",
+            "state", "tab tab=dashboard|jobs|restore|map|clean|log", "reload",
             "run_job name=", "run_all", "job_toggle name=",
-            "editor_open [name=]", "editor_set <field>=... (name kind sources destination exclude max_size schedule watch keep_last keep_daily keep_weekly keep_monthly keep_yearly keep_deleted test_restore vss enabled)",
+            "editor_open [name=]", "editor_set <field>=... (name kind sources skip skip_types destination exclude max_size schedule watch keep_last keep_daily keep_weekly keep_monthly keep_yearly keep_deleted test_restore vss enabled)",
             "editor_save", "editor_cancel", "editor_delete",
+            "tree_tick path= on=", "tree_open path= [open=] [files=]",
             "restore_open repo=", "restore_select index=", "restore_cd path=", "restore_pick path=",
             "restore_target path=", "restore_start", "test_restore", "verify full=",
             "map_scan path=", "map_zoom path=[names...]",
@@ -230,6 +231,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
         "tab" => {
             app.tab = match arg_str(body, "tab")? {
                 "dashboard" => Tab::Dashboard,
+                "jobs" => Tab::Jobs,
                 "restore" => Tab::Restore,
                 "map" => Tab::Map,
                 "clean" => Tab::Clean,
@@ -284,6 +286,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
                 None => None,
             };
             app.editor = Some(editor::Editor::new(job));
+            app.tab = Tab::Jobs;
             Ok(json!("editor open"))
         }
         "editor_set" => {
@@ -305,13 +308,21 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             app.editor = None;
             Ok(json!("closed"))
         }
-        "editor_delete" => {
-            let ed = app.editor.as_ref().ok_or("no job editor is open")?;
-            let name = ed.original_name().ok_or("this is a new job; nothing to delete")?.to_string();
-            app.cfg.jobs.retain(|j| j.name != name);
-            app.store.save(&app.cfg)?;
-            app.editor = None;
-            Ok(json!(format!("removed job '{name}'")))
+        "editor_delete" => editor::delete_job(app).map(Value::from),
+        "tree_tick" => {
+            let ed = app.editor.as_mut().ok_or("no job editor is open")?;
+            let on = arg(body, "on")?.as_bool().ok_or("'on' must be true or false")?;
+            ed.tick(arg_str(body, "path")?, on);
+            Ok(json!({ "sources": ed.sel.sources, "skip": ed.sel.skip }))
+        }
+        "tree_open" => {
+            let ed = app.editor.as_mut().ok_or("no job editor is open")?;
+            let open = body.get("open").and_then(Value::as_bool).unwrap_or(true);
+            ed.tree_open(arg_str(body, "path")?, open);
+            if let Some(f) = body.get("files").and_then(Value::as_bool) {
+                ed.set_show_files(f);
+            }
+            Ok(json!(open))
         }
         "restore_open" => {
             app.restore.repo = arg_str(body, "repo")?.to_string();
@@ -433,6 +444,7 @@ fn state(app: &App) -> Value {
     let now = now_secs();
     let tab = match app.tab {
         Tab::Dashboard => "dashboard",
+        Tab::Jobs => "jobs",
         Tab::Restore => "restore",
         Tab::Map => "map",
         Tab::Clean => "clean",
@@ -464,6 +476,8 @@ fn state(app: &App) -> Value {
                 "enabled": j.enabled,
                 "schedule": j.schedule.to_string(),
                 "sources": j.sources,
+                "skip": j.skip,
+                "skip_types": j.skip_types,
                 "destination": j.destination,
                 "health": health,
                 "last": app.state.last.get(&j.name).map(|r| json!({"ok": r.ok, "summary": r.summary, "finished": r.finished, "warnings": r.warnings, "unreadable": r.unreadable})),
@@ -527,7 +541,10 @@ fn state(app: &App) -> Value {
         "config": app.store.config_path,
         "config_error": app.cfg_error,
         "jobs": jobs,
-        "editor": app.editor.as_ref().map(|e| json!({ "error": e.error() })),
+        "editor": app.editor.as_ref().map(|e| json!({
+            "job": e.original_name(), "error": e.error(), "dirty": e.dirty(),
+            "sources": e.sel.sources, "skip": e.sel.skip,
+        })),
         "picker_open": app.picker.is_some(),
         "agent": app.agent.is_some(),
         "restore": restore,

@@ -10,7 +10,7 @@ use btu_core::{Repo, Snapshot, restore, testrestore, time, verify};
 use btu_scan::human_bytes;
 use eframe::egui::{self, RichText};
 
-use super::{App, Done, PickTarget};
+use super::{App, Done, PickTarget, picker};
 
 #[derive(Default)]
 pub struct View {
@@ -57,16 +57,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     ui.horizontal(|ui| {
         ui.label("Repository:");
         ui.add(egui::TextEdit::singleline(&mut app.restore.repo).desired_width(380.0));
-        if ui.button("Browse...").clicked() {
-            app.picker = Some(super::picker::Picker::new(
-                PickTarget::RestoreRepo,
-                &app.restore.repo,
-            ));
-        }
+        picker::button(&mut app.picker, ui, PickTarget::RestoreRepo, &app.restore.repo);
         if ui.add_enabled(!busy, egui::Button::new("Open")).clicked() {
             load(app, ctx);
         }
     });
+    if let Some(p) = picker::inline(&mut app.picker, ui, PickTarget::RestoreRepo) {
+        app.restore.repo = p;
+    }
     let repos: Vec<String> = app
         .cfg
         .jobs
@@ -172,7 +170,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         }
     });
 
-    let list_h = (ui.available_height() - 110.0).max(120.0);
+    // Room under the list for "Restore to" (and its folder picker).
+    let below = if app.picker.is_some() { 400.0 } else { 110.0 };
+    let list_h = (ui.available_height() - below).max(120.0);
     egui::ScrollArea::vertical()
         .max_height(list_h)
         .show(ui, |ui| {
@@ -227,7 +227,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 .hint_text("an empty or new folder")
                 .desired_width(340.0),
         );
+        picker::button(&mut app.picker, ui, PickTarget::RestoreTarget, &v.target);
     });
+    if let Some(p) = picker::inline(&mut app.picker, ui, PickTarget::RestoreTarget) {
+        v.target = p;
+    }
     let what = if v.pick.is_empty() {
         "everything".to_string()
     } else {
@@ -235,13 +239,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     };
     let target = v.target.clone();
     let pick = v.pick.clone();
-    let mut browse = false;
     let mut do_restore = false;
     let mut do_test = false;
     ui.horizontal(|ui| {
-        if ui.button("Browse...").clicked() {
-            browse = true;
-        }
         if ui
             .add_enabled(
                 !busy && !target.trim().is_empty(),
@@ -262,12 +262,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             app.restore.pick.clear();
         }
     });
-    if browse {
-        app.picker = Some(super::picker::Picker::new(
-            PickTarget::RestoreTarget,
-            &target,
-        ));
-    }
     if do_restore {
         let _ = start_restore(app, ctx);
     }

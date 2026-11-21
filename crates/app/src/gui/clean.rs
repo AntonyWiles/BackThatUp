@@ -193,6 +193,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
     let (n, bytes) = app.clean.chosen();
     ui.separator();
+    let mut go = false;
     ui.horizontal(|ui| {
         ui.label(format!(
             "Found {} files, {} in total.",
@@ -200,7 +201,28 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             human_bytes(p.bytes())
         ));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
+            if app.clean.confirm {
+                // Asked in place, where the button was.
+                if ui.button("Cancel").clicked() {
+                    app.clean.confirm = false;
+                }
+                if ui
+                    .button(RichText::new("Delete").color(Color32::from_rgb(220, 70, 60)).strong())
+                    .clicked()
+                {
+                    go = true;
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Delete {n} files ({})? This can't be undone.",
+                        human_bytes(bytes)
+                    ))
+                    .strong(),
+                )
+                .on_hover_text(
+                    "Files that are in use, or have changed since the list was made, are left alone.",
+                );
+            } else if ui
                 .add_enabled(
                     !busy && n > 0,
                     egui::Button::new(format!("Delete ticked: {n} files, {}", human_bytes(bytes))),
@@ -211,37 +233,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             }
         });
     });
-
-    if app.clean.confirm {
-        let mut open = true;
-        let mut go = false;
-        let mut cancel = false;
-        egui::Window::new("Delete junk?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(format!(
-                    "Delete {n} files ({})? This can't be undone.",
-                    human_bytes(bytes)
-                ));
-                ui.weak("Files that are in use, or have changed since the list was made, are left alone.");
-                ui.horizontal(|ui| {
-                    if ui.button("Delete").clicked() {
-                        go = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-        if go {
-            if let Err(e) = start_delete(app, ctx) {
-                app.toast(e, false);
-            }
-        } else if cancel || !open {
-            app.clean.confirm = false;
-        }
+    if go && let Err(e) = start_delete(app, ctx) {
+        app.toast(e, false);
     }
 }

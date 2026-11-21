@@ -107,8 +107,8 @@ impl Soft {
     fn open(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         let attrs = Window::default_attributes()
             .with_title("BackThatUp")
-            .with_inner_size(LogicalSize::new(1100.0, 720.0))
-            .with_min_inner_size(LogicalSize::new(760.0, 480.0));
+            .with_inner_size(LogicalSize::new(super::DEFAULT_SIZE[0], super::DEFAULT_SIZE[1]))
+            .with_min_inner_size(LogicalSize::new(super::MIN_SIZE[0], super::MIN_SIZE[1]));
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
         let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
         let surface =

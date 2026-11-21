@@ -4,6 +4,7 @@
 mod api;
 mod clean;
 mod editor;
+mod files;
 mod map;
 mod picker;
 mod raster;
@@ -25,6 +26,11 @@ use eframe::egui::{self, Color32, RichText};
 use winit::event_loop::ActiveEventLoop;
 
 pub use picker::Target as PickTarget;
+
+/// Window size at start and the smallest it can be made. Laid out for
+/// 1920x1080 and larger screens.
+pub const DEFAULT_SIZE: [f32; 2] = [1600.0, 960.0];
+pub const MIN_SIZE: [f32; 2] = [1200.0, 720.0];
 
 /// Open the window. With `api`, also serve the control API (see `api.rs`).
 ///
@@ -48,8 +54,8 @@ pub fn run(store: Store, api: bool) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("BackThatUp")
-            .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([760.0, 480.0]),
+            .with_inner_size(DEFAULT_SIZE)
+            .with_min_inner_size(MIN_SIZE),
         ..Default::default()
     };
     let event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event()
@@ -140,6 +146,7 @@ impl winit::application::ApplicationHandler<eframe::UserEvent> for NoRepaintOnMo
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Dashboard,
+    Jobs,
     Restore,
     Map,
     Clean,
@@ -505,6 +512,7 @@ impl App {
                 ui.add_space(16.0);
                 for (t, label) in [
                     (Tab::Dashboard, "Dashboard"),
+                    (Tab::Jobs, "Jobs"),
                     (Tab::Restore, "Restore"),
                     (Tab::Map, "PC map"),
                     (Tab::Clean, "Cleanup"),
@@ -553,14 +561,12 @@ impl App {
 
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Dashboard => self.dashboard(ui, &ctx),
+            Tab::Jobs => editor::show(self, ui, &ctx),
             Tab::Restore => restore::show(self, ui, &ctx),
             Tab::Map => map::show(self, ui, &ctx),
             Tab::Clean => clean::show(self, ui, &ctx),
             Tab::Log => self.log_tab(ui, &ctx),
         });
-
-        editor::window(self, &ctx);
-        picker::window(self, &ctx);
     }
 
     fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -623,7 +629,7 @@ impl App {
 
         ui.horizontal(|ui| {
             if ui.button("+ New job").clicked() {
-                self.editor = Some(editor::Editor::new(None));
+                editor::open(self, None);
             }
             let enabled: Vec<Job> = self
                 .cfg
@@ -659,6 +665,53 @@ impl App {
             ui.weak(format!("Agent: {l}"));
         }
         ui.add_space(8.0);
+
+        // Drives and the agent's latest activity beside the jobs.
+        egui::Panel::right("dash_side")
+            .default_size(460.0)
+            .min_size(320.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Drives");
+                    if ui.small_button("Refresh").clicked() {
+                        self.drives = drives::list();
+                    }
+                });
+                for d in &self.drives {
+                    let (Some(total), Some(free)) = (d.total, d.free) else {
+                        continue;
+                    };
+                    if total == 0 {
+                        continue;
+                    }
+                    let used = 1.0 - free as f32 / total as f32;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&d.root).monospace().strong());
+                        ui.add(
+                            egui::ProgressBar::new(used)
+                                .desired_width(220.0)
+                                .text(format!(
+                                    "{} free of {}",
+                                    human_bytes(free),
+                                    human_bytes(total)
+                                ))
+                                .fill(if used > 0.9 {
+                                    Color32::from_rgb(200, 80, 60)
+                                } else {
+                                    Color32::from_rgb(70, 110, 170)
+                                }),
+                        );
+                        ui.weak(format!("{} {} {}", d.kind.as_str(), d.filesystem, d.label));
+                    });
+                }
+                if let Some((_, lines)) = &self.agent {
+                    ui.add_space(12.0);
+                    ui.heading("Agent activity");
+                    for l in lines.lock().expect("agent log").iter().rev().take(20) {
+                        ui.weak(l);
+                    }
+                }
+            });
 
         let mut run = None;
         let mut edit = None;
@@ -696,8 +749,17 @@ impl App {
                         });
                     });
                     ui.label(format!(
-                        "{}  ->  {}",
+                        "{}{}  ->  {}",
                         job.sources.join(", "),
+                        match (job.skip.len(), job.skip_types.len()) {
+                            (0, 0) => String::new(),
+                            (n, 0) => format!("  ({n} left out)"),
+                            (0, _) => format!("  (without {})", job.skip_types.join(" ")),
+                            (n, _) => format!(
+                                "  ({n} left out, without {})",
+                                job.skip_types.join(" ")
+                            ),
+                        },
                         job.destination
                     ));
                     ui.colored_label(color, text);
@@ -708,39 +770,6 @@ impl App {
                 });
                 ui.add_space(4.0);
             }
-
-            ui.add_space(12.0);
-            ui.heading("Drives");
-            if ui.small_button("Refresh").clicked() {
-                self.drives = drives::list();
-            }
-            for d in &self.drives {
-                let (Some(total), Some(free)) = (d.total, d.free) else {
-                    continue;
-                };
-                if total == 0 {
-                    continue;
-                }
-                let used = 1.0 - free as f32 / total as f32;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&d.root).monospace().strong());
-                    ui.add(
-                        egui::ProgressBar::new(used)
-                            .desired_width(260.0)
-                            .text(format!(
-                                "{} free of {}",
-                                human_bytes(free),
-                                human_bytes(total)
-                            ))
-                            .fill(if used > 0.9 {
-                                Color32::from_rgb(200, 80, 60)
-                            } else {
-                                Color32::from_rgb(70, 110, 170)
-                            }),
-                    );
-                    ui.weak(format!("{} {} {}", d.kind.as_str(), d.filesystem, d.label));
-                });
-            }
         });
 
         if let Some(i) = run {
@@ -748,7 +777,8 @@ impl App {
             self.run_jobs(ctx, vec![j]);
         }
         if let Some(i) = edit {
-            self.editor = Some(editor::Editor::new(Some(self.cfg.jobs[i].clone())));
+            let name = self.cfg.jobs[i].name.clone();
+            editor::open(self, Some(&name));
         }
         if let Some(i) = toggle {
             self.cfg.jobs[i].enabled = !self.cfg.jobs[i].enabled;
@@ -784,9 +814,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Repository:");
             ui.add(egui::TextEdit::singleline(&mut self.log_repo).desired_width(400.0));
-            if ui.button("Browse...").clicked() {
-                self.picker = Some(picker::Picker::new(PickTarget::LogRepo, &self.log_repo));
-            }
+            picker::button(&mut self.picker, ui, PickTarget::LogRepo, &self.log_repo);
             if ui
                 .add_enabled(!self.busy(), egui::Button::new("Show"))
                 .clicked()
@@ -797,6 +825,9 @@ impl App {
                 });
             }
         });
+        if let Some(p) = picker::inline(&mut self.picker, ui, PickTarget::LogRepo) {
+            self.log_repo = p;
+        }
         let repos: Vec<String> = self
             .cfg
             .jobs

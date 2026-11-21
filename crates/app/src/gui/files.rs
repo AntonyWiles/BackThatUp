@@ -1,0 +1,270 @@
+//! The "what to back up" tree: drives, folders and (optionally) files, each
+//! with a tick box that is ticked, part-ticked or empty. Folders are read
+//! when they are opened. Only the rows on screen are drawn, so opening a
+//! folder with tens of thousands of entries stays smooth.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use btu_jobs::selection::{Check, Selection, norm};
+use btu_scan::{drives, human_bytes};
+use eframe::egui::{self, Color32, RichText};
+
+/// One folder's contents, as read from disk.
+struct Listing {
+    dirs: Vec<(String, String)>,
+    /// Name, full path, size.
+    files: Vec<(String, String, u64)>,
+    error: Option<String>,
+}
+
+fn read(dir: &str) -> Listing {
+    let mut l = Listing {
+        dirs: Vec::new(),
+        files: Vec::new(),
+        error: None,
+    };
+    match std::fs::read_dir(dir) {
+        Ok(rd) => {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let full = norm(&Path::new(dir).join(&name).to_string_lossy());
+                match e.metadata() {
+                    Ok(m) if m.is_dir() => l.dirs.push((name, full)),
+                    Ok(m) => l.files.push((name, full, m.len())),
+                    Err(_) => l.files.push((name, full, 0)),
+                }
+            }
+            l.dirs.sort_by_key(|d| d.0.to_lowercase());
+            l.files.sort_by_key(|f| f.0.to_lowercase());
+        }
+        Err(e) => l.error = Some(e.to_string()),
+    }
+    l
+}
+
+/// Full paths of everything in `dir` (for [`Selection::set`]).
+pub fn children(dir: &str) -> Vec<String> {
+    let l = read(dir);
+    l.dirs
+        .into_iter()
+        .map(|d| d.1)
+        .chain(l.files.into_iter().map(|f| f.1))
+        .collect()
+}
+
+#[derive(Default)]
+pub struct Tree {
+    /// Open folders (lowercase full paths).
+    open: HashSet<String>,
+    cache: HashMap<String, Listing>,
+    drives: Vec<drives::Drive>,
+    pub show_files: bool,
+}
+
+/// What the user did in the tree this frame.
+pub enum Action {
+    Set(String, bool),
+}
+
+enum Row<'a> {
+    Drive(&'a drives::Drive, String),
+    Dir(usize, &'a str, &'a str),
+    File(usize, &'a str, &'a str, u64),
+    Note(usize, String),
+}
+
+impl Tree {
+    pub fn refresh(&mut self) {
+        self.cache.clear();
+        self.drives = drives::list();
+    }
+
+    /// Open the folders down to each source, so the selection is in view.
+    pub fn reveal(&mut self, sel: &Selection) {
+        for s in &sel.sources {
+            let mut p = Path::new(s);
+            while let Some(parent) = p.parent() {
+                self.open
+                    .insert(norm(&parent.to_string_lossy()).to_lowercase());
+                p = parent;
+            }
+        }
+    }
+
+    pub fn set_open(&mut self, path: &str, open: bool) {
+        let k = norm(path).to_lowercase();
+        if open {
+            self.open.insert(k);
+        } else {
+            self.open.remove(&k);
+        }
+    }
+
+    fn ensure_read(&mut self) {
+        if self.drives.is_empty() {
+            self.drives = drives::list();
+        }
+        // Read every open folder that is reachable from a drive.
+        let mut todo: Vec<String> = self.drives.iter().map(|d| norm(&d.root)).collect();
+        while let Some(dir) = todo.pop() {
+            let key = dir.to_lowercase();
+            if !self.open.contains(&key) {
+                continue;
+            }
+            let l = self.cache.entry(key).or_insert_with(|| read(&dir));
+            todo.extend(l.dirs.iter().map(|d| d.1.clone()));
+        }
+    }
+
+    fn rows(&self) -> Vec<Row<'_>> {
+        let mut rows = Vec::new();
+        for d in &self.drives {
+            let root = norm(&d.root);
+            let key = root.to_lowercase();
+            rows.push(Row::Drive(d, root));
+            if self.open.contains(&key) {
+                self.push_children(&key, 1, &mut rows);
+            }
+        }
+        rows
+    }
+
+    fn push_children<'a>(&'a self, key: &str, depth: usize, rows: &mut Vec<Row<'a>>) {
+        let Some(l) = self.cache.get(key) else { return };
+        if let Some(e) = &l.error {
+            rows.push(Row::Note(depth, format!("can't open: {e}")));
+        }
+        for (name, full) in &l.dirs {
+            rows.push(Row::Dir(depth, name, full));
+            let k = full.to_lowercase();
+            if self.open.contains(&k) {
+                self.push_children(&k, depth + 1, rows);
+            }
+        }
+        if self.show_files {
+            for (name, full, size) in &l.files {
+                rows.push(Row::File(depth, name, full, *size));
+            }
+        } else if !l.files.is_empty() && l.dirs.is_empty() && l.error.is_none() {
+            rows.push(Row::Note(depth, format!("{} files", l.files.len())));
+        }
+    }
+
+    /// Draw the tree, filling the space it is given.
+    pub fn show(&mut self, ui: &mut egui::Ui, sel: &Selection) -> Vec<Action> {
+        self.ensure_read();
+        let mut actions = Vec::new();
+        let mut toggle_open: Option<String> = None;
+        let row_h = ui.spacing().interact_size.y;
+        let rows = self.rows();
+        egui::ScrollArea::vertical()
+            .id_salt("file_tree")
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, rows.len(), |ui, range| {
+                for row in &rows[range] {
+                    ui.horizontal(|ui| {
+                        ui.set_height(row_h);
+                        let (depth, path, label, is_dir) = match row {
+                            Row::Drive(d, root) => {
+                                let free = match (d.free, d.total) {
+                                    (Some(f), Some(t)) => {
+                                        format!("{} free of {}", human_bytes(f), human_bytes(t))
+                                    }
+                                    _ => "not ready".into(),
+                                };
+                                let label = format!(
+                                    "{}  {}  {}",
+                                    root,
+                                    if d.label.is_empty() {
+                                        d.kind.as_str()
+                                    } else {
+                                        &d.label
+                                    },
+                                    free
+                                );
+                                (0, root.as_str(), RichText::new(label).strong(), true)
+                            }
+                            Row::Dir(depth, name, full) => (*depth, *full, RichText::new(*name), true),
+                            Row::File(depth, name, full, size) => (
+                                *depth,
+                                *full,
+                                RichText::new(format!("{name}   {}", human_bytes(*size))),
+                                false,
+                            ),
+                            Row::Note(depth, text) => {
+                                ui.add_space(*depth as f32 * 18.0 + 18.0 + 22.0);
+                                ui.weak(text);
+                                return;
+                            }
+                        };
+                        ui.add_space(depth as f32 * 18.0);
+                        let open = self.open.contains(&path.to_lowercase());
+                        if is_dir {
+                            if arrow(ui, open).clicked() {
+                                toggle_open = Some(path.to_string());
+                            }
+                        } else {
+                            ui.add_space(18.0);
+                        }
+                        let state = sel.check(path);
+                        let mut on = state == Check::On;
+                        let r = ui.add(
+                            egui::Checkbox::without_text(&mut on)
+                                .indeterminate(state == Check::Partial),
+                        );
+                        if r.clicked() {
+                            // Part-ticked becomes fully ticked.
+                            actions.push(Action::Set(path.to_string(), state != Check::On));
+                        }
+                        let text = match state {
+                            Check::Off => label.color(ui.visuals().weak_text_color()),
+                            _ => label,
+                        };
+                        let l = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+                        if is_dir && l.clicked() {
+                            toggle_open = Some(path.to_string());
+                        }
+                    });
+                }
+            });
+        if let Some(p) = toggle_open {
+            let k = p.to_lowercase();
+            if !self.open.remove(&k) {
+                self.open.insert(k);
+            }
+        }
+        actions
+    }
+}
+
+/// A small open/closed triangle.
+fn arrow(ui: &mut egui::Ui, open: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
+    let c = r.center();
+    let s = 4.5;
+    let color = if resp.hovered() {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
+    let pts = if open {
+        vec![
+            c + egui::vec2(-s, -s * 0.5),
+            c + egui::vec2(s, -s * 0.5),
+            c + egui::vec2(0.0, s * 0.7),
+        ]
+    } else {
+        vec![
+            c + egui::vec2(-s * 0.5, -s),
+            c + egui::vec2(-s * 0.5, s),
+            c + egui::vec2(s * 0.7, 0.0),
+        ]
+    };
+    ui.painter()
+        .add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+    resp
+}
+
+/// Colour for "left out" notes.
+pub const AMBER: Color32 = Color32::from_rgb(230, 170, 40);
