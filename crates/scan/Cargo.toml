@@ -1,0 +1,9 @@
+[package]
+name = "btu-scan"
+description = "Drive listing, free space and folder-size scanning"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }

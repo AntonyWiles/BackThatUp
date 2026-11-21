@@ -108,8 +108,9 @@ and a damaged chunk only affects the files that reference it.
 
 ## Roadmap
 
-1. **Foundations**: toolchain, workspace, CLI skeleton, logging, config.
-2. **Scanner**: drive list, free space, folder sizes, large files, classifier.
+1. **Foundations**: toolchain, workspace, CLI skeleton *(done)*; logging, config.
+2. **Scanner**: drive list, free space, folder sizes, large files *(done, basic)*;
+   MFT fast path, classifier.
 3. **Repository core**: chunking, dedup, zstd, encryption, snapshots, restore.
 4. **Verification and test restore.**
 5. **Mirror and sync jobs**, ignore rules, scheduling, file watcher.
@@ -127,11 +128,38 @@ Everything the build needs lives inside this folder. Nothing is installed
 system-wide and nothing is written to `C:`.
 
 ```
-.tools/      Rust toolchain (rustup + cargo homes), git-ignored
-target/      build output, git-ignored
+.tools/      Rust toolchain, crate cache, temp files (git-ignored, ~2 GB)
+target/      build output (git-ignored)
 ```
 
-*(Build script and exact steps to follow in roadmap step 1.)*
+One-time setup (downloads Rust and a portable llvm-mingw into `.tools\`; does
+not touch PATH, the registry, or `C:`; no Visual Studio needed):
+
+```powershell
+.\tools\bootstrap.ps1
+```
+
+Then in each new shell:
+
+```powershell
+. .\tools\env.ps1
+cargo test
+cargo build --release
+```
+
+Output is a single `target\release\btu.exe` with no DLLs to ship alongside it.
+
+The toolchain is Rust's `x86_64-pc-windows-gnu` target. Its bundled `dlltool`
+can't run by itself, so `env.ps1` points rustc at llvm-mingw's `llvm-dlltool`
+instead. Linking still uses Rust's own bundled MinGW linker.
+
+## Using it (so far)
+
+```
+btu drives                 list drives: type, filesystem, size, free space
+btu scan D:\ --top 20      folder size, biggest children, largest files
+btu version
+```
 
 ## Testing
 
