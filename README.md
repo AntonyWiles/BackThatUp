@@ -298,6 +298,18 @@ restored, and compared file by file with SHA-256: no differences.
   .\tools\vm-gui.ps1 -Ctl run_job,name=docs       # any 'btu ctl' command
   .\tools\vm-gui.ps1 -Ctl screenshot -Shot dash   # saved to scratch\vm-dash.png
   ```
+  **VM link**: the VM writes logs straight into `vmlink\test-vm\` here
+  (git-ignored), through a hidden share that only a dedicated local account
+  (`btu-vm`, in no groups) can use, only for that folder, and only from the
+  VM's address. `tools\vmlink-setup.ps1` sets it up (once, elevated);
+  `tools\vmlink-vm.ps1` sets up the VM end. Then long runs don't hold an SSH
+  session open:
+  ```powershell
+  .\tools\vm-run.ps1 -Name preview clean --top 3   # starts on the VM and returns at once
+  .\tools\vm-run.ps1 -Name t -Shell 'C:\btu\tests\clean-*.exe'
+  .\tools\vm-log.ps1 preview                       # follow vmlink\test-vm\logs\preview.log live
+  ```
+  Each log ends with `=== exit N`; `vm-log.ps1` exits with N.
 - **Then the host**, once a feature has passed on the VM and the owner says so.
 - Destructive tests (cleanup, mirror deletions, image restore) refuse to run
   against a system drive unless explicitly forced.
