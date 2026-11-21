@@ -1,6 +1,7 @@
 //! The window: dashboard, jobs, restore, PC map, cleanup and log, drawn with
 //! egui inside the same executable as the command line.
 
+mod api;
 mod editor;
 mod map;
 mod picker;
@@ -21,7 +22,8 @@ use eframe::egui::{self, Color32, RichText};
 
 pub use picker::Target as PickTarget;
 
-pub fn run(store: Store) -> Result<(), String> {
+/// Open the window. With `api`, also serve the control API (see `api.rs`).
+pub fn run(store: Store, api: bool) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("BackThatUp")
@@ -32,7 +34,7 @@ pub fn run(store: Store) -> Result<(), String> {
     eframe::run_native(
         "BackThatUp",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(store, &cc.egui_ctx)))),
+        Box::new(move |cc| Ok(Box::new(App::new(store, &cc.egui_ctx, api)))),
     )
     .map_err(|e| e.to_string())
 }
@@ -83,10 +85,12 @@ pub struct App {
     drives: Vec<drives::Drive>,
     /// Background agent run by this window: stop flag and recent lines.
     agent: Option<Agent>,
+    /// Control API, when started with `--api`.
+    api: Option<api::Server>,
 }
 
 impl App {
-    fn new(store: Store, ctx: &egui::Context) -> App {
+    fn new(store: Store, ctx: &egui::Context, api: bool) -> App {
         ctx.set_pixels_per_point(ctx.pixels_per_point().max(1.0));
         let mut app = App {
             store,
@@ -105,8 +109,15 @@ impl App {
             log_text: String::new(),
             drives: drives::list(),
             agent: None,
+            api: None,
         };
         app.reload();
+        if api {
+            match api::start(&app.store.dir(), ctx) {
+                Ok(s) => app.api = Some(s),
+                Err(e) => app.toast(e, false),
+            }
+        }
         if let Some(j) = app
             .cfg
             .jobs
@@ -279,6 +290,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_task();
+        api::poll(self, &ctx);
         if self.task.is_none() && self.loaded.elapsed() > Duration::from_secs(10) {
             self.reload();
         }
@@ -443,24 +455,7 @@ impl App {
                 )
                 .changed()
             {
-                if agent_on {
-                    let stop = Arc::new(AtomicBool::new(false));
-                    let lines = Arc::new(Mutex::new(Vec::new()));
-                    let (st, ln, store) = (stop.clone(), lines.clone(), self.store.clone());
-                    std::thread::spawn(move || {
-                        runner::agent(&store, &st, &mut |m| {
-                            let mut l = ln.lock().expect("agent log");
-                            l.push(format!("{}  {m}", time::format(now_secs())));
-                            let n = l.len();
-                            if n > 200 {
-                                l.drain(..n - 200);
-                            }
-                        })
-                    });
-                    self.agent = Some((stop, lines));
-                } else if let Some((stop, _)) = self.agent.take() {
-                    stop.store(true, Ordering::Relaxed);
-                }
+                self.set_agent(agent_on);
             }
         });
         if let Some((_, lines)) = &self.agent
@@ -568,6 +563,28 @@ impl App {
             if let Err(e) = self.store.save(&self.cfg) {
                 self.toast(e, false);
             }
+        }
+    }
+
+    /// Start or stop the in-window agent (scheduled and watched jobs).
+    pub fn set_agent(&mut self, on: bool) {
+        if on && self.agent.is_none() {
+            let stop = Arc::new(AtomicBool::new(false));
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let (st, ln, store) = (stop.clone(), lines.clone(), self.store.clone());
+            std::thread::spawn(move || {
+                runner::agent(&store, &st, &mut |m| {
+                    let mut l = ln.lock().expect("agent log");
+                    l.push(format!("{}  {m}", time::format(now_secs())));
+                    let n = l.len();
+                    if n > 200 {
+                        l.drain(..n - 200);
+                    }
+                })
+            });
+            self.agent = Some((stop, lines));
+        } else if !on && let Some((stop, _)) = self.agent.take() {
+            stop.store(true, Ordering::Relaxed);
         }
     }
 

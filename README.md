@@ -132,10 +132,13 @@ edit in the middle of a large file stores roughly one new chunk.
    saved in `%ProgramData%\BackThatUp\config.json`; `btu agent` runs them on
    schedule and when watched folders change. (The NTFS change journal for
    faster change detection is still to do.)
-6. **GUI**: dashboard (last backup, health), picker, treemap.
+6. **GUI** *(done)*: dashboard (job health, run now, agent), job editor,
+   folder picker, restore browser (restore, test restore, verify), PC map
+   treemap, log viewer, and a control API for scripting it.
 7. **Disk cleanup.**
 8. **VSS**: back up open and locked files consistently.
 9. **Full OS image and bare-metal restore**, tested only on throwaway VMs.
+   *(On hold until there is a plan for TPM and Secure Boot.)*
 10. **Compression tuning**: the levels exist but are slow at the top end
     (single-threaded); needs parallel compression and sensible defaults.
     Default is `none` until then.
@@ -173,7 +176,8 @@ Output is a single `target\release\btu.exe` with no DLLs to ship alongside it.
 
 The toolchain is Rust's `x86_64-pc-windows-gnu` target. Its bundled `dlltool`
 can't run by itself, so `env.ps1` points rustc at llvm-mingw's `llvm-dlltool`
-instead. Linking still uses Rust's own bundled MinGW linker.
+instead, and links with llvm-mingw's `ld.lld` (GNU ld mis-links the mix of
+raw-dylib and import-library imports the GUI crates use).
 
 ## Using it (so far)
 
@@ -230,6 +234,25 @@ Files that can't be read (locked, access denied) are listed after the backup
 and recorded in the snapshot; the backup carries on without them. Junctions and
 symlinks are not followed.
 
+The window:
+
+```
+btu                                     open the window (same as 'btu gui')
+btu gui --api                           ...and let scripts drive it with 'btu ctl'
+btu ctl help                            list the API commands
+btu ctl state                           tab, running task, jobs and health, restore and map state (JSON)
+btu ctl run_job name=docs               then 'btu ctl wait' until it finishes
+btu ctl restore_open repo=E:\Backups\repo
+btu ctl screenshot path=D:\shot.png
+```
+
+The control API is off unless the window is started with `--api`. It listens
+on 127.0.0.1 only, on a random port, and every request must carry a random
+token. Both are written to `api.json` next to the job file while the window is
+open. Requests run through the same code as the buttons. The protocol is one
+JSON object per line: `{"token":"...","cmd":"tab","tab":"restore"}` gets back
+`{"ok":true,"result":"restore"}`.
+
 Tested so far: 1,816 files (56 MiB) on the host and 23,406 files (1.4 GiB) on
 test-vm were backed up, re-backed-up with nothing changed, fully verified,
 restored, and compared file by file with SHA-256: no differences.
@@ -247,7 +270,14 @@ restored, and compared file by file with SHA-256: no differences.
   ```
   The VM needs OpenSSH Server with this host's key in
   `C:\ProgramData\ssh\administrators_authorized_keys`, and port 22 open to the LAN.
-- **Then the host**, once a feature has passed on the VM.
+  `tools\vm-test.ps1` builds the test executables here and runs them there.
+  `tools\vm-gui.ps1` opens the window on the VM's desktop and drives it:
+  ```powershell
+  .\tools\vm-gui.ps1 -Start                       # copy the build, open the window with --api
+  .\tools\vm-gui.ps1 -Ctl run_job,name=docs       # any 'btu ctl' command
+  .\tools\vm-gui.ps1 -Ctl screenshot -Shot dash   # saved to scratch\vm-dash.png
+  ```
+- **Then the host**, once a feature has passed on the VM and the owner says so.
 - Destructive tests (cleanup, mirror deletions, image restore) refuse to run
   against a system drive unless explicitly forced.
 

@@ -325,37 +325,103 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         app.editor = None;
         return;
     }
-    if save {
-        let job = match ed.build() {
-            Ok(j) => j,
-            Err(e) => {
-                ed.error = Some(e);
-                return;
-            }
+    if save
+        && let Err(e) = save_editor(app)
+        && let Some(ed) = app.editor.as_mut()
+    {
+        ed.error = Some(e);
+    }
+}
+
+/// Validate and save the job in the open editor, then close it.
+pub fn save_editor(app: &mut App) -> Result<String, String> {
+    let ed = app.editor.as_ref().ok_or("no job editor is open")?;
+    let job = ed.build()?;
+    let original = ed.original.clone();
+    let clash = app
+        .cfg
+        .jobs
+        .iter()
+        .any(|j| j.name.eq_ignore_ascii_case(&job.name) && Some(&j.name) != original.as_ref());
+    if clash {
+        return Err(format!("there is already a job called '{}'", job.name));
+    }
+    match original.and_then(|o| app.cfg.jobs.iter().position(|j| j.name == o)) {
+        Some(i) => app.cfg.jobs[i] = job.clone(),
+        None => app.cfg.jobs.push(job.clone()),
+    }
+    app.store.save(&app.cfg)?;
+    let msg = format!("Saved job '{}'", job.name);
+    app.toast(msg.clone(), true);
+    app.editor = None;
+    Ok(msg)
+}
+
+impl Editor {
+    /// Set fields from JSON (the API's `editor_set`). Unknown keys are errors.
+    pub fn apply(&mut self, v: &serde_json::Value) -> Result<(), String> {
+        let obj = v.as_object().ok_or("expected an object of fields")?;
+        let s = |v: &serde_json::Value| -> Result<String, String> {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{v} is not text"))
         };
-        let original = ed.original.clone();
-        let clash =
-            app.cfg.jobs.iter().any(|j| {
-                j.name.eq_ignore_ascii_case(&job.name) && Some(&j.name) != original.as_ref()
-            });
-        if clash {
-            ed.error = Some(format!("there is already a job called '{}'", job.name));
-            return;
-        }
-        match original.and_then(|o| app.cfg.jobs.iter().position(|j| j.name == o)) {
-            Some(i) => app.cfg.jobs[i] = job.clone(),
-            None => app.cfg.jobs.push(job.clone()),
-        }
-        match app.store.save(&app.cfg) {
-            Ok(()) => {
-                app.toast(format!("Saved job '{}'", job.name), true);
-                app.editor = None;
-            }
-            Err(e) => {
-                if let Some(ed) = app.editor.as_mut() {
-                    ed.error = Some(e);
+        let n = |v: &serde_json::Value| -> Result<u32, String> {
+            v.as_u64()
+                .map(|x| x as u32)
+                .ok_or_else(|| format!("{v} is not a number"))
+        };
+        let b = |v: &serde_json::Value| -> Result<bool, String> {
+            v.as_bool().ok_or_else(|| format!("{v} is not true/false"))
+        };
+        for (k, v) in obj {
+            match k.as_str() {
+                "name" => self.name = s(v)?,
+                "kind" => {
+                    self.kind = Kind::parse(&s(v)?).ok_or("kind is versioned, mirror or sync")?
                 }
+                "sources" => {
+                    self.sources = match v {
+                        serde_json::Value::Array(a) => a.iter().map(s).collect::<Result<_, _>>()?,
+                        other => vec![s(other)?],
+                    }
+                }
+                "destination" => self.destination = s(v)?,
+                "exclude" => {
+                    self.exclude = match v {
+                        serde_json::Value::Array(a) => {
+                            a.iter().map(s).collect::<Result<Vec<_>, _>>()?.join("\n")
+                        }
+                        other => s(other)?,
+                    }
+                }
+                "max_size" => self.max_size = s(v)?,
+                "schedule" => self.schedule = s(v)?,
+                "watch" => self.watch = b(v)?,
+                "keep_last" => self.retention.last = n(v)?,
+                "keep_daily" => self.retention.daily = n(v)?,
+                "keep_weekly" => self.retention.weekly = n(v)?,
+                "keep_monthly" => self.retention.monthly = n(v)?,
+                "keep_yearly" => self.retention.yearly = n(v)?,
+                "keep_deleted" => self.keep_deleted = b(v)?,
+                "test_restore" => self.test_restore = n(v)?,
+                "enabled" => self.enabled = b(v)?,
+                other => return Err(format!("unknown editor field '{other}'")),
             }
         }
+        Ok(())
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn set_error(&mut self, e: String) {
+        self.error = Some(e);
+    }
+
+    /// Name of the job being edited (None for a new job).
+    pub fn original_name(&self) -> Option<&str> {
+        self.original.as_deref()
     }
 }

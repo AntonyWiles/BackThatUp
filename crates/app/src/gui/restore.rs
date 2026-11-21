@@ -16,15 +16,15 @@ use super::{App, Done, PickTarget};
 pub struct View {
     pub repo: String,
     pub target: String,
-    loaded_repo: Option<PathBuf>,
-    snaps: Vec<(String, Snapshot)>,
-    selected: Option<usize>,
+    pub loaded_repo: Option<PathBuf>,
+    pub snaps: Vec<(String, Snapshot)>,
+    pub selected: Option<usize>,
     /// Folder being browsed inside the selected snapshot ("" = top).
-    cwd: String,
+    pub cwd: String,
     /// Parent folder -> indexes of its entries, for the selected snapshot.
-    children: HashMap<String, Vec<usize>>,
+    pub children: HashMap<String, Vec<usize>>,
     /// Entry chosen for a partial restore ("" = everything).
-    pick: String,
+    pub pick: String,
 }
 
 impl View {
@@ -35,7 +35,7 @@ impl View {
         self.select(if self.snaps.is_empty() { None } else { Some(0) });
     }
 
-    fn select(&mut self, i: Option<usize>) {
+    pub fn select(&mut self, i: Option<usize>) {
         self.selected = i;
         self.cwd.clear();
         self.pick.clear();
@@ -151,7 +151,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     };
     let v = &mut app.restore;
     let snap = &v.snaps[sel].1;
-    let snap_id = v.snaps[sel].0.clone();
 
     // Breadcrumb.
     let mut go: Option<String> = None;
@@ -235,7 +234,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     };
     let target = v.target.clone();
     let pick = v.pick.clone();
-    let snap = snap.clone();
     let mut browse = false;
     let mut do_restore = false;
     let mut do_test = false;
@@ -270,71 +268,100 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         ));
     }
     if do_restore {
-        let target = PathBuf::from(target.trim());
-        let repo = repo_path.clone();
-        let snap = snap.clone();
-        app.spawn(ctx, format!("Restoring {what}"), None, move |set, _| {
-            let r = (|| {
-                let repo = Repo::open(&repo).map_err(|e| e.to_string())?;
-                let only = (!pick.is_empty()).then_some(pick.as_str());
-                let st = restore::restore(&repo, &snap, &target, only, &mut |s, cur| {
-                    set(format!(
-                        "{} files, {}  {cur}",
-                        s.files,
-                        human_bytes(s.bytes)
-                    ))
-                })
-                .map_err(|e| e.to_string())?;
-                let msg = format!(
-                    "Restored {} files ({}) from snapshot {} to {}",
-                    st.files,
-                    human_bytes(st.bytes),
-                    &snap_id[..8],
-                    target.display()
-                );
-                if st.errors.is_empty() {
-                    Ok(msg)
-                } else {
-                    Err(format!(
-                        "{msg}, but {} items failed:\n{}",
-                        st.errors.len(),
-                        st.errors
-                            .iter()
-                            .take(20)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    ))
-                }
-            })();
-            Done::Message(r)
-        });
+        let _ = start_restore(app, ctx);
     }
     if do_test {
-        let repo = repo_path;
-        app.spawn(ctx, "Test restore", None, move |set, _| {
-            let r = (|| {
-                let repo = Repo::open(&repo).map_err(|e| e.to_string())?;
-                let t = testrestore::test_restore(&repo, &snap, Some(50), None, false, &mut |i, n, cur| {
-                    set(format!("file {i} of {n}  {cur}"))
-                })
-                .map_err(|e| e.to_string())?;
-                let msg = format!(
-                    "Test restore: {} files checked, {} identical, {} changed since the backup, {} no longer on disk",
-                    t.checked, t.identical, t.changed_since, t.original_gone
-                );
-                if t.ok() {
-                    Ok(msg)
-                } else {
-                    Err(format!("{msg}; {} FAILED:\n{}", t.failures.len(), t.failures.join("\n")))
-                }
-            })();
-            Done::Message(r)
-        });
+        let _ = start_test(app, ctx);
     }
 }
 
-fn load(app: &mut App, ctx: &egui::Context) {
+/// Restore the chosen item (or everything) of the selected snapshot into
+/// the target folder, in the background.
+pub fn start_restore(app: &mut App, ctx: &egui::Context) -> Result<String, String> {
+    let v = &app.restore;
+    let (Some(repo), Some(sel)) = (v.loaded_repo.clone(), v.selected) else {
+        return Err("open a repository and select a snapshot first".into());
+    };
+    if v.target.trim().is_empty() {
+        return Err("choose a folder to restore to".into());
+    }
+    let (snap_id, snap) = v.snaps[sel].clone();
+    let target = PathBuf::from(v.target.trim());
+    let pick = v.pick.clone();
+    let what = if pick.is_empty() {
+        "everything".to_string()
+    } else {
+        format!("'{pick}'")
+    };
+    app.spawn(ctx, format!("Restoring {what}"), None, move |set, _| {
+        let r = (|| {
+            let repo = Repo::open(&repo).map_err(|e| e.to_string())?;
+            let only = (!pick.is_empty()).then_some(pick.as_str());
+            let st = restore::restore(&repo, &snap, &target, only, &mut |s, cur| {
+                set(format!(
+                    "{} files, {}  {cur}",
+                    s.files,
+                    human_bytes(s.bytes)
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+            let msg = format!(
+                "Restored {} files ({}) from snapshot {} to {}",
+                st.files,
+                human_bytes(st.bytes),
+                &snap_id[..8],
+                target.display()
+            );
+            if st.errors.is_empty() {
+                Ok(msg)
+            } else {
+                Err(format!(
+                    "{msg}, but {} items failed:\n{}",
+                    st.errors.len(),
+                    st.errors
+                        .iter()
+                        .take(20)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ))
+            }
+        })();
+        Done::Message(r)
+    });
+    Ok(format!("restoring {what}"))
+}
+
+/// Test-restore 50 random files of the selected snapshot, in the background.
+pub fn start_test(app: &mut App, ctx: &egui::Context) -> Result<String, String> {
+    let v = &app.restore;
+    let (Some(repo), Some(sel)) = (v.loaded_repo.clone(), v.selected) else {
+        return Err("open a repository and select a snapshot first".into());
+    };
+    let snap = v.snaps[sel].1.clone();
+    app.spawn(ctx, "Test restore", None, move |set, _| {
+        let r = (|| {
+            let repo = Repo::open(&repo).map_err(|e| e.to_string())?;
+            let t = testrestore::test_restore(&repo, &snap, Some(50), None, false, &mut |i, n, cur| {
+                set(format!("file {i} of {n}  {cur}"))
+            })
+            .map_err(|e| e.to_string())?;
+            let msg = format!(
+                "Test restore: {} files checked, {} identical, {} changed since the backup, {} no longer on disk",
+                t.checked, t.identical, t.changed_since, t.original_gone
+            );
+            if t.ok() {
+                Ok(msg)
+            } else {
+                Err(format!("{msg}; {} FAILED:\n{}", t.failures.len(), t.failures.join("\n")))
+            }
+        })();
+        Done::Message(r)
+    });
+    Ok("test restore started".into())
+}
+
+pub fn load(app: &mut App, ctx: &egui::Context) {
     let repo = PathBuf::from(app.restore.repo.trim());
     app.spawn(ctx, "Reading snapshots", None, move |_, _| {
         let r = Repo::open(&repo)
@@ -344,7 +371,7 @@ fn load(app: &mut App, ctx: &egui::Context) {
     });
 }
 
-fn verify_repo(app: &mut App, ctx: &egui::Context, repo: PathBuf, full: bool) {
+pub fn verify_repo(app: &mut App, ctx: &egui::Context, repo: PathBuf, full: bool) {
     app.spawn(ctx, if full { "Full check" } else { "Quick check" }, None, move |set, cancel| {
         let r = (|| {
             let mut repo = Repo::open(&repo).map_err(|e| e.to_string())?;

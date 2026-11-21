@@ -1,0 +1,513 @@
+//! Control API, so scripts (and tests on the VM) can drive the window
+//! without clicking screen positions.
+//!
+//! Off unless the window is started with `btu gui --api`. It then listens on
+//! 127.0.0.1 only, on a random port, and writes `api.json` (port, token,
+//! process id) next to the job config. Every request must carry the token.
+//!
+//! Protocol: one JSON object per line in, one per line out.
+//!
+//! ```text
+//! -> {"token":"...","cmd":"tab","tab":"restore"}
+//! <- {"ok":true,"result":"restore"}
+//! ```
+//!
+//! Requests are handled on the UI thread between frames, through the same
+//! functions the buttons call, so the API exercises the real code paths.
+//! `btu ctl` is the command-line client.
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use serde_json::{Value, json};
+
+use super::{App, Tab, editor, job_health, map, now_secs, restore};
+
+pub struct Request {
+    body: Value,
+    reply: Sender<Value>,
+}
+
+pub struct Server {
+    rx: Receiver<Request>,
+    info_path: PathBuf,
+    /// `wait` requests: answered once nothing is running (or on timeout).
+    waiting: Vec<(Instant, Sender<Value>)>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.info_path);
+    }
+}
+
+/// Where the running window's port and token are written.
+pub fn info_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("api.json")
+}
+
+/// A random token from the OS-seeded hasher keys (no extra dependency).
+fn token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = String::new();
+    for _ in 0..2 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
+}
+
+pub fn start(config_dir: &Path, ctx: &egui::Context) -> Result<Server, String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("API: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let token = token();
+    std::fs::create_dir_all(config_dir).map_err(|e| format!("{}: {e}", config_dir.display()))?;
+    let info_path = info_path(config_dir);
+    let info = json!({ "port": port, "token": token, "pid": std::process::id() });
+    std::fs::write(&info_path, info.to_string()).map_err(|e| format!("{}: {e}", info_path.display()))?;
+
+    let (tx, rx) = channel::<Request>();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (tx, ctx, token) = (tx.clone(), ctx.clone(), token.clone());
+            std::thread::spawn(move || serve(stream, &tx, &ctx, &token));
+        }
+    });
+    Ok(Server {
+        rx,
+        info_path,
+        waiting: Vec::new(),
+    })
+}
+
+fn serve(stream: TcpStream, tx: &Sender<Request>, ctx: &egui::Context, token: &str) {
+    let Ok(mut out) = stream.try_clone() else { return };
+    for line in BufReader::new(stream).lines() {
+        let Ok(line) = line else { return };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<Value>(&line) {
+            Err(e) => json!({ "ok": false, "error": format!("bad JSON: {e}") }),
+            Ok(body) if body.get("token").and_then(Value::as_str) != Some(token) => {
+                json!({ "ok": false, "error": "wrong or missing token" })
+            }
+            Ok(body) => {
+                let (reply, wait) = channel();
+                if tx.send(Request { body, reply }).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+                // Long enough for `wait` with its own timeout.
+                match wait.recv_timeout(Duration::from_secs(3600)) {
+                    Ok(v) => v,
+                    Err(_) => json!({ "ok": false, "error": "the window did not answer" }),
+                }
+            }
+        };
+        if writeln!(out, "{resp}").is_err() {
+            return;
+        }
+    }
+}
+
+fn ok(v: impl Into<Value>) -> Value {
+    json!({ "ok": true, "result": v.into() })
+}
+
+fn err(e: impl std::fmt::Display) -> Value {
+    json!({ "ok": false, "error": e.to_string() })
+}
+
+/// Handle pending requests. Called once per frame from `App::ui`.
+pub fn poll(app: &mut App, ctx: &egui::Context) {
+    let Some(server) = app.api.as_mut() else { return };
+    let mut requests = Vec::new();
+    while let Ok(r) = server.rx.try_recv() {
+        requests.push(r);
+    }
+    // Answer `wait`s that are done.
+    let busy = app.task.is_some();
+    let toast = toast_json(app);
+    let server = app.api.as_mut().expect("checked above");
+    server.waiting.retain(|(deadline, reply)| {
+        if !busy {
+            let _ = reply.send(ok(json!({ "idle": true, "toast": toast })));
+            false
+        } else if Instant::now() >= *deadline {
+            let _ = reply.send(err("timed out waiting for the current task"));
+            false
+        } else {
+            true
+        }
+    });
+    if !server.waiting.is_empty() {
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    for r in requests {
+        let cmd = r.body.get("cmd").and_then(Value::as_str).unwrap_or("").to_string();
+        if cmd == "wait" {
+            let ms = r.body.get("timeout_ms").and_then(Value::as_u64).unwrap_or(600_000);
+            app.api
+                .as_mut()
+                .expect("api is running")
+                .waiting
+                .push((Instant::now() + Duration::from_millis(ms), r.reply));
+            ctx.request_repaint();
+            continue;
+        }
+        if cmd == "screenshot" {
+            screenshot(app, ctx, &r.body, r.reply);
+            continue;
+        }
+        let resp = match handle(app, ctx, &cmd, &r.body) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        };
+        let _ = r.reply.send(resp);
+    }
+}
+
+fn arg<'a>(body: &'a Value, key: &str) -> Result<&'a Value, String> {
+    body.get(key).ok_or_else(|| format!("'{key}' is required"))
+}
+
+fn arg_str<'a>(body: &'a Value, key: &str) -> Result<&'a str, String> {
+    arg(body, key)?.as_str().ok_or_else(|| format!("'{key}' must be text"))
+}
+
+fn toast_json(app: &App) -> Value {
+    match &app.toast {
+        Some((text, ok, _)) => json!({ "text": text, "ok": ok }),
+        None => Value::Null,
+    }
+}
+
+fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result<Value, String> {
+    match cmd {
+        "help" => Ok(json!([
+            "state", "tab tab=dashboard|restore|map|log", "reload",
+            "run_job name=", "run_all", "job_toggle name=",
+            "editor_open [name=]", "editor_set <field>=... (name kind sources destination exclude max_size schedule watch keep_last keep_daily keep_weekly keep_monthly keep_yearly keep_deleted test_restore enabled)",
+            "editor_save", "editor_cancel", "editor_delete",
+            "restore_open repo=", "restore_select index=", "restore_cd path=", "restore_pick path=",
+            "restore_target path=", "restore_start", "test_restore", "verify full=",
+            "map_scan path=", "map_zoom path=[names...]", "log_show repo=", "agent on=",
+            "cancel", "wait [timeout_ms=]", "screenshot path=", "quit",
+        ])),
+        "state" => Ok(state(app)),
+        "reload" => {
+            app.reload();
+            Ok(json!("reloaded"))
+        }
+        "tab" => {
+            app.tab = match arg_str(body, "tab")? {
+                "dashboard" => Tab::Dashboard,
+                "restore" => Tab::Restore,
+                "map" => Tab::Map,
+                "log" => Tab::Log,
+                other => return Err(format!("unknown tab '{other}'")),
+            };
+            Ok(json!(arg_str(body, "tab")?))
+        }
+        "run_job" | "run_all" => {
+            if app.busy() {
+                return Err("something is already running".into());
+            }
+            let jobs: Vec<_> = if cmd == "run_all" {
+                app.cfg.jobs.iter().filter(|j| j.enabled).cloned().collect()
+            } else {
+                let name = arg_str(body, "name")?;
+                vec![app
+                    .cfg
+                    .jobs
+                    .iter()
+                    .find(|j| j.name.eq_ignore_ascii_case(name))
+                    .cloned()
+                    .ok_or_else(|| format!("no job called '{name}'"))?]
+            };
+            let n = jobs.len();
+            app.run_jobs(ctx, jobs);
+            Ok(json!(format!("started {n} job(s)")))
+        }
+        "job_toggle" => {
+            let name = arg_str(body, "name")?;
+            let j = app
+                .cfg
+                .jobs
+                .iter_mut()
+                .find(|j| j.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| format!("no job called '{name}'"))?;
+            j.enabled = !j.enabled;
+            let now = j.enabled;
+            app.store.save(&app.cfg)?;
+            Ok(json!({ "enabled": now }))
+        }
+        "editor_open" => {
+            let job = match body.get("name").and_then(Value::as_str) {
+                Some(n) => Some(
+                    app.cfg
+                        .jobs
+                        .iter()
+                        .find(|j| j.name.eq_ignore_ascii_case(n))
+                        .cloned()
+                        .ok_or_else(|| format!("no job called '{n}'"))?,
+                ),
+                None => None,
+            };
+            app.editor = Some(editor::Editor::new(job));
+            Ok(json!("editor open"))
+        }
+        "editor_set" => {
+            let ed = app.editor.as_mut().ok_or("no job editor is open")?;
+            let mut fields = body.clone();
+            if let Some(o) = fields.as_object_mut() {
+                o.remove("cmd");
+                o.remove("token");
+            }
+            ed.apply(&fields)?;
+            Ok(json!("set"))
+        }
+        "editor_save" => editor::save_editor(app).map(Value::from).inspect_err(|e| {
+            if let Some(ed) = app.editor.as_mut() {
+                ed.set_error(e.clone());
+            }
+        }),
+        "editor_cancel" => {
+            app.editor = None;
+            Ok(json!("closed"))
+        }
+        "editor_delete" => {
+            let ed = app.editor.as_ref().ok_or("no job editor is open")?;
+            let name = ed.original_name().ok_or("this is a new job; nothing to delete")?.to_string();
+            app.cfg.jobs.retain(|j| j.name != name);
+            app.store.save(&app.cfg)?;
+            app.editor = None;
+            Ok(json!(format!("removed job '{name}'")))
+        }
+        "restore_open" => {
+            app.restore.repo = arg_str(body, "repo")?.to_string();
+            app.tab = Tab::Restore;
+            restore::load(app, ctx);
+            Ok(json!("opening (use wait)"))
+        }
+        "restore_select" => {
+            let i = arg(body, "index")?.as_u64().ok_or("'index' must be a number")? as usize;
+            if i >= app.restore.snaps.len() {
+                return Err(format!("there are {} snapshots", app.restore.snaps.len()));
+            }
+            app.restore.select(Some(i));
+            Ok(json!(app.restore.snaps[i].0))
+        }
+        "restore_cd" | "restore_pick" => {
+            let p = arg_str(body, "path")?.replace('\\', "/").trim_matches('/').to_string();
+            if cmd == "restore_cd" {
+                app.restore.cwd = p.clone();
+            }
+            app.restore.pick = p.clone();
+            Ok(json!(p))
+        }
+        "restore_target" => {
+            app.restore.target = arg_str(body, "path")?.to_string();
+            Ok(json!(app.restore.target))
+        }
+        "restore_start" => restore::start_restore(app, ctx).map(Value::from),
+        "test_restore" => restore::start_test(app, ctx).map(Value::from),
+        "verify" => {
+            let repo = app.restore.loaded_repo.clone().ok_or("open a repository first")?;
+            let full = body.get("full").and_then(Value::as_bool).unwrap_or(false);
+            restore::verify_repo(app, ctx, repo, full);
+            Ok(json!("check started (use wait)"))
+        }
+        "map_scan" => {
+            app.map.root_path = arg_str(body, "path")?.to_string();
+            app.tab = Tab::Map;
+            map::start_scan(app, ctx).map(Value::from)
+        }
+        "map_zoom" => {
+            let names: Vec<String> = match arg(body, "path")? {
+                Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
+                Value::String(s) => s.split(['/', '\\']).filter(|p| !p.is_empty()).map(str::to_owned).collect(),
+                _ => return Err("'path' must be a list of folder names or a / path".into()),
+            };
+            let root = app.map.root.as_ref().ok_or("scan something first")?;
+            let mut node = root;
+            let mut zoom = Vec::new();
+            for n in &names {
+                let i = node
+                    .children
+                    .iter()
+                    .position(|c| c.dir && c.name.eq_ignore_ascii_case(n))
+                    .ok_or_else(|| format!("no folder '{n}' here"))?;
+                zoom.push(i);
+                node = &node.children[i];
+            }
+            app.map.zoom = zoom;
+            Ok(json!(names))
+        }
+        "log_show" => {
+            app.log_repo = arg_str(body, "repo")?.to_string();
+            app.tab = Tab::Log;
+            let repo = PathBuf::from(&app.log_repo);
+            app.spawn(ctx, "Reading log", None, move |_, _| super::Done::Log(super::read_log(&repo)));
+            Ok(json!("reading (use wait)"))
+        }
+        "agent" => {
+            let on = arg(body, "on")?.as_bool().ok_or("'on' must be true or false")?;
+            app.set_agent(on);
+            Ok(json!({ "agent": on }))
+        }
+        "cancel" => match &app.task {
+            Some(t) => {
+                t.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(sp) = &t.scan {
+                    sp.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(json!("cancel requested"))
+            }
+            None => Ok(json!("nothing running")),
+        },
+        "quit" => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            Ok(json!("closing"))
+        }
+        "" => Err("'cmd' is required; try cmd=help".into()),
+        other => Err(format!("unknown command '{other}'; try help")),
+    }
+}
+
+fn state(app: &App) -> Value {
+    let now = now_secs();
+    let tab = match app.tab {
+        Tab::Dashboard => "dashboard",
+        Tab::Restore => "restore",
+        Tab::Map => "map",
+        Tab::Log => "log",
+    };
+    let jobs: Vec<Value> = app
+        .cfg
+        .jobs
+        .iter()
+        .map(|j| {
+            let (_, health) = job_health(j, &app.state, now);
+            json!({
+                "name": j.name,
+                "kind": j.kind.as_str(),
+                "enabled": j.enabled,
+                "schedule": j.schedule.to_string(),
+                "sources": j.sources,
+                "destination": j.destination,
+                "health": health,
+                "last": app.state.last.get(&j.name).map(|r| json!({"ok": r.ok, "summary": r.summary, "finished": r.finished})),
+            })
+        })
+        .collect();
+    let task = app.task.as_ref().map(|t| {
+        json!({ "title": t.title, "status": *t.status.lock().expect("status lock") })
+    });
+    let r = &app.restore;
+    let restore = json!({
+        "repo": r.repo,
+        "loaded": r.loaded_repo,
+        "snapshots": r.snaps.iter().map(|(id, s)| json!({
+            "id": id, "time": btu_core::time::format(s.time), "source": s.source,
+            "files": s.files, "bytes": s.bytes, "skipped": s.errors.len(),
+        })).collect::<Vec<_>>(),
+        "selected": r.selected,
+        "cwd": r.cwd,
+        "listing": r.selected.map(|sel| {
+            r.children.get(&r.cwd).map(|ix| ix.iter().map(|&i| {
+                let e = &r.snaps[sel].1.entries[i];
+                json!({ "path": e.path, "dir": e.kind == btu_core::snapshot::Kind::Dir, "size": e.size })
+            }).collect::<Vec<_>>()).unwrap_or_default()
+        }),
+        "pick": r.pick,
+        "target": r.target,
+    });
+    let m = &app.map;
+    let map = match &m.root {
+        None => json!({ "root_path": m.root_path, "scanned": false }),
+        Some(root) => {
+            let mut node = root;
+            let mut path = vec![root.name.clone()];
+            for &i in &m.zoom {
+                if let Some(c) = node.children.get(i) {
+                    node = c;
+                    path.push(c.name.clone());
+                }
+            }
+            json!({
+                "root_path": m.root_path,
+                "scanned": true,
+                "path": path,
+                "bytes": node.bytes,
+                "files": node.files,
+                "by_category": {
+                    "irreplaceable": node.by_category[0], "rebuildable": node.by_category[1],
+                    "junk": node.by_category[2], "other": node.by_category[3],
+                },
+                "children": node.children.iter().take(30).map(|c| json!({
+                    "name": c.name, "dir": c.dir, "bytes": c.bytes, "category": c.dominant().as_str(),
+                })).collect::<Vec<_>>(),
+            })
+        }
+    };
+    json!({
+        "tab": tab,
+        "task": task,
+        "toast": toast_json(app),
+        "config": app.store.config_path,
+        "config_error": app.cfg_error,
+        "jobs": jobs,
+        "editor": app.editor.as_ref().map(|e| json!({ "error": e.error() })),
+        "picker_open": app.picker.is_some(),
+        "agent": app.agent.is_some(),
+        "restore": restore,
+        "map": map,
+        "log_chars": app.log_text.len(),
+    })
+}
+
+/// Save a PNG of the window. Replies once the frame has been captured.
+fn screenshot(app: &App, ctx: &egui::Context, body: &Value, reply: Sender<Value>) {
+    let path = match arg_str(body, "path") {
+        Ok(p) => PathBuf::from(p),
+        Err(e) => {
+            let _ = reply.send(err(e));
+            return;
+        }
+    };
+    let _ = app;
+    let ctx2 = ctx.clone();
+    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(
+        move |img| {
+            let r = save_png(&path, img.size[0] as u32, img.size[1] as u32, &img.pixels);
+            let _ = reply.send(match r {
+                Ok(()) => ok(json!(path)),
+                Err(e) => err(e),
+            });
+            ctx2.request_repaint();
+        },
+    )));
+    ctx.request_repaint();
+}
+
+fn save_png(path: &Path, w: u32, h: u32, pixels: &[egui::Color32]) -> Result<(), String> {
+    let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+    let mut data = Vec::with_capacity(pixels.len() * 4);
+    for p in pixels {
+        data.extend_from_slice(&p.to_srgba_unmultiplied());
+    }
+    writer.write_image_data(&data).map_err(|e| e.to_string())
+}

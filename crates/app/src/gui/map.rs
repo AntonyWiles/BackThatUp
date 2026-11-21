@@ -14,9 +14,9 @@ use super::{App, Done, PickTarget};
 #[derive(Default)]
 pub struct View {
     pub root_path: String,
-    root: Option<Node>,
+    pub root: Option<Node>,
     /// Child indexes from the root down to the folder being shown.
-    zoom: Vec<usize>,
+    pub zoom: Vec<usize>,
 }
 
 impl View {
@@ -43,6 +43,30 @@ fn shade(c: Color32, f: f32) -> Color32 {
     )
 }
 
+/// Scan `app.map.root_path` in the background.
+pub fn start_scan(app: &mut App, ctx: &egui::Context) -> Result<String, String> {
+    let root = PathBuf::from(app.map.root_path.trim());
+    if !root.is_dir() {
+        return Err(format!("{} is not a folder", root.display()));
+    }
+    let progress = Arc::new(ScanProgress::default());
+    let (p2, p3, ctx2) = (progress.clone(), progress.clone(), ctx.clone());
+    // A ticker so the status line moves while the scan runs.
+    std::thread::spawn(move || {
+        while Arc::strong_count(&p3) > 2 {
+            ctx2.request_repaint();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    });
+    app.spawn(
+        ctx,
+        format!("Scanning {}", root.display()),
+        Some(progress),
+        move |_, _| Done::Map(Box::new(map::build(&root, &p2))),
+    );
+    Ok("scan started".into())
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let busy = app.busy();
     ui.horizontal(|ui| {
@@ -66,24 +90,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             )
             .clicked()
         {
-            let root = PathBuf::from(app.map.root_path.trim());
-            let progress = Arc::new(ScanProgress::default());
-            let p2 = progress.clone();
-            let p3 = progress.clone();
-            let ctx2 = ctx.clone();
-            // A ticker so the status line moves while the scan runs.
-            std::thread::spawn(move || {
-                while Arc::strong_count(&p3) > 2 {
-                    ctx2.request_repaint();
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-            });
-            app.spawn(
-                ctx,
-                format!("Scanning {}", root.display()),
-                Some(progress),
-                move |_, _| Done::Map(Box::new(map::build(&root, &p2))),
-            );
+            let _ = start_scan(app, ctx);
         }
     });
     if let Some(t) = &app.task

@@ -87,7 +87,13 @@ JOBS (saved backups that can run by themselves):
     --config FILE                   Use this job file instead of
                                     %ProgramData%\\BackThatUp\\config.json (or BTU_CONFIG)
 
-    gui                             Open the window (also what plain 'btu' does)
+    gui [--api]                     Open the window (also what plain 'btu' does).
+                                    --api: let 'btu ctl' drive it (127.0.0.1 only,
+                                    with a token written next to the job file)
+    ctl <command> [key=value...]    Send a command to a window started with --api,
+                                    e.g. 'ctl state', 'ctl tab tab=restore',
+                                    'ctl run_job name=Docs', 'ctl wait'. 'ctl help'
+                                    lists them. Values are JSON or plain text.
     version                         Print version
     help                            Show this help
 ";
@@ -117,10 +123,11 @@ fn main() -> ExitCode {
             println!("btu {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        "gui" => {
+        "gui" => Args::parse(rest, &[], &["--api"]).and_then(|a| {
             hide_own_console();
-            gui::run(store.clone())
-        }
+            gui::run(store.clone(), a.flag("--api"))
+        }),
+        "ctl" => cmd_ctl(&store, rest),
         "drives" => cmd_drives(),
         "scan" => Args::parse(rest, &["--top"], &[]).and_then(|a| cmd_scan(&a)),
         "init" => Args::parse(rest, &["--compression"], &[]).and_then(|a| cmd_init(&a)),
@@ -1072,5 +1079,41 @@ fn hide_own_console() {
         unsafe {
             FreeConsole();
         }
+    }
+}
+
+/// Client for the window's control API (`btu gui --api`).
+fn cmd_ctl(store: &Store, rest: &[String]) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    let (cmd, kv) = rest.split_first().ok_or("usage: btu ctl <command> [key=value...]; try 'btu ctl help'")?;
+    let info_path = store.dir().join("api.json");
+    let info: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&info_path)
+            .map_err(|_| format!("no window with --api is running ({} not found)", info_path.display()))?,
+    )
+    .map_err(|e| format!("{}: {e}", info_path.display()))?;
+    let port = info["port"].as_u64().ok_or("api.json has no port")?;
+    let mut req = serde_json::Map::new();
+    req.insert("token".into(), info["token"].clone());
+    req.insert("cmd".into(), cmd.clone().into());
+    for a in kv {
+        let (k, v) = a.split_once('=').ok_or_else(|| format!("'{a}' is not key=value"))?;
+        let v = serde_json::from_str(v).unwrap_or_else(|_| serde_json::Value::String(v.to_string()));
+        req.insert(k.to_string(), v);
+    }
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port as u16))
+        .map_err(|e| format!("cannot reach the window on port {port}: {e}"))?;
+    writeln!(stream, "{}", serde_json::Value::Object(req)).map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).map_err(|e| e.to_string())?;
+    let resp: serde_json::Value = serde_json::from_str(&line).map_err(|e| format!("bad reply: {e}"))?;
+    if resp["ok"].as_bool() == Some(true) {
+        match &resp["result"] {
+            serde_json::Value::String(s) => println!("{s}"),
+            v => println!("{}", serde_json::to_string_pretty(v).unwrap_or_default()),
+        }
+        Ok(())
+    } else {
+        Err(resp["error"].as_str().unwrap_or("unknown error").to_string())
     }
 }

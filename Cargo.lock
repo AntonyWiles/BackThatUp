@@ -182,6 +182,8 @@ dependencies = [
  "btu-jobs",
  "btu-scan",
  "eframe",
+ "png",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 

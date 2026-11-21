@@ -1,7 +1,10 @@
 # Drive the GUI on the test-vm VM's desktop (the logged-in session), so the
 # window is tested there and never on the host.
 #
-#     .\tools\vm-gui.ps1 -Start                  # copy btu.exe, open the window
+#     .\tools\vm-gui.ps1 -Start                  # copy btu.exe, open the window (with --api)
+#     .\tools\vm-gui.ps1 -Ctl state              # drive it through the control API ('btu ctl')
+#     .\tools\vm-gui.ps1 -Ctl tab,tab=restore    # command plus key=value arguments
+#     .\tools\vm-gui.ps1 -Ctl screenshot -Shot x # API screenshot, fetched to scratch\vm-x.png
 #     .\tools\vm-gui.ps1 -Click 300,47 -Shot tab # click (window coords), screenshot
 #     .\tools\vm-gui.ps1 -Type 'C:\data'         # type text into the focused field
 #     .\tools\vm-gui.ps1 -Stop
@@ -11,6 +14,7 @@
 [CmdletBinding()]
 param(
     [switch]$Start,
+    [string[]]$Ctl,
     [string]$Config = 'C:\btu\cfg\config.json',
     [int[]]$Click,
     [string]$Type,
@@ -72,11 +76,22 @@ if ($Start) {
     # A running window locks btu.exe; close it before copying the new build.
     Invoke-Vm 'Get-Process btu -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 500'
     & (Join-Path $PSScriptRoot 'vm.ps1') version | Out-Null
-    Invoke-Desktop "Get-Process btu -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Process C:\btu\btu.exe -ArgumentList 'gui','--config','$Config'" 10
+    Invoke-Desktop "Get-Process btu -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Process C:\btu\btu.exe -ArgumentList 'gui','--api','--config','$Config'" 10
     Start-Sleep 3
 }
 
-if ($Click -or $Type -or $Keys -or $Shot) {
+if ($Ctl) {
+    $a = ($Ctl | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ' '
+    if ($Ctl[0] -eq 'screenshot') { $a += " 'path=C:\btu\shot.png'" }
+    Invoke-Vm "& C:\btu\btu.exe --config '$Config' ctl $a; exit `$LASTEXITCODE"
+    if ($Ctl[0] -eq 'screenshot') {
+        $name = if ($Shot) { $Shot } else { 'api' }
+        $out = Join-Path $root "scratch\vm-$name.png"
+        scp -q @opts "${target}:/C:/btu/shot.png" $out
+        if ($LASTEXITCODE -ne 0) { throw 'could not fetch the screenshot' }
+        Write-Output $out
+    }
+} elseif ($Click -or $Type -or $Keys -or $Shot) {
     $ps = $win32
     if ($Click) {
         $ps += "`n[W]::SetCursorPos(`$r.L + $($Click[0]), `$r.T + $($Click[1])) | Out-Null; Start-Sleep -Milliseconds 100; [W]::mouse_event(2,0,0,0,0); [W]::mouse_event(4,0,0,0,0); Start-Sleep -Milliseconds 800"
