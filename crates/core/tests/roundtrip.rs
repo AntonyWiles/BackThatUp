@@ -6,7 +6,7 @@ use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use btu_core::{Compression, Repo, backup, restore, verify};
+use btu_core::{Compression, Ignore, Repo, backup, restore, verify};
 
 struct TempDir(PathBuf);
 
@@ -89,7 +89,8 @@ fn backup_change_restore_verify() {
 
     // First backup.
     let mut repo = Repo::init(&repo_dir, Compression::Balanced).unwrap();
-    let (id1, snap1, s1) = backup::backup(&mut repo, &src, &mut no_progress).unwrap();
+    let (id1, snap1, s1) =
+        backup::backup(&mut repo, &src, &Ignore::new(), &mut no_progress).unwrap();
     assert_eq!(s1.files, 6);
     assert_eq!(s1.dirs, 4);
     assert_eq!(s1.errors, 0);
@@ -109,7 +110,7 @@ fn backup_change_restore_verify() {
 
     // Second backup: reuses unchanged files, stores only the changed chunk(s).
     let mut repo = Repo::open(&repo_dir).unwrap();
-    let (id2, _, s2) = backup::backup(&mut repo, &src, &mut no_progress).unwrap();
+    let (id2, _, s2) = backup::backup(&mut repo, &src, &Ignore::new(), &mut no_progress).unwrap();
     assert_eq!(s2.files, 7);
     assert_eq!(
         s2.unchanged_files, 5,

@@ -7,6 +7,8 @@
 //! config              JSON: format version, compression, chunker sizes
 //! chunks/ab/abcd...   content-addressed objects, named by BLAKE3 of their plaintext
 //! snapshots/<id>      one object per backup run: the file tree + chunk references
+//! logs/YYYY-MM.log    what each backup, forget and prune did
+//! lock                held open by the process that is changing the repository
 //! ```
 //!
 //! Every chunk and snapshot is stored as an [`object`]: a small header plus an
@@ -15,13 +17,18 @@
 
 pub mod backup;
 pub mod error;
+pub mod forget;
+pub mod ignore;
 pub mod object;
 pub mod repo;
 pub mod restore;
 pub mod snapshot;
+pub mod testrestore;
+pub mod time;
 pub mod verify;
 
 pub use error::{Error, Result};
+pub use ignore::Ignore;
 pub use object::Compression;
 pub use repo::Repo;
 pub use snapshot::{ChunkId, Snapshot};

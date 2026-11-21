@@ -1,0 +1,229 @@
+//! Ignore rules, locking, interrupted-backup cleanup, forget + prune,
+//! test restore and repair.
+
+use std::fs;
+use std::path::PathBuf;
+
+use btu_core::forget::{self, Policy};
+use btu_core::{Compression, Ignore, Repo, backup, testrestore, verify};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("btu-h-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn none(_: &backup::Progress) {}
+
+fn paths(snap: &btu_core::Snapshot) -> Vec<&str> {
+    snap.entries.iter().map(|e| e.path.as_str()).collect()
+}
+
+#[test]
+fn ignore_rules_leave_things_out() {
+    let t = TempDir::new("ignore");
+    let src = t.0.join("src");
+    fs::create_dir_all(src.join("proj/node_modules/pkg")).unwrap();
+    fs::create_dir_all(src.join("build")).unwrap();
+    fs::write(src.join("proj/node_modules/pkg/index.js"), b"x").unwrap();
+    fs::write(src.join("proj/main.rs"), b"fn main() {}").unwrap();
+    fs::write(src.join("proj/scratch.TMP"), b"t").unwrap();
+    fs::write(src.join("proj/keep.tmp"), b"k").unwrap();
+    fs::write(src.join("build/out.o"), b"o").unwrap();
+    fs::write(src.join("big.bin"), vec![1u8; 5000]).unwrap();
+
+    let mut ig = Ignore::new();
+    ig.add_lines("node_modules/\n*.tmp\n!keep.tmp\n/build\n# comment\n")
+        .unwrap();
+    ig.max_size = Some(4096);
+
+    let mut repo = Repo::init(&t.0.join("repo"), Compression::None).unwrap();
+    let (_, snap, s) = backup::backup(&mut repo, &src, &ig, &mut none).unwrap();
+    assert_eq!(paths(&snap), vec!["proj", "proj/keep.tmp", "proj/main.rs"]);
+    assert_eq!(s.excluded, 4, "node_modules, scratch.TMP, build, big.bin");
+    assert_eq!(snap.ignore, ig, "rules are recorded in the snapshot");
+}
+
+#[test]
+fn lock_is_exclusive_and_released() {
+    let t = TempDir::new("lock");
+    let repo = Repo::init(&t.0.join("repo"), Compression::None).unwrap();
+    let held = repo.lock("backup").unwrap();
+    let err = repo.lock("prune").err().expect("second lock must fail");
+    assert!(err.to_string().contains("busy"), "{err}");
+    assert!(err.to_string().contains("backup by process"), "{err}");
+
+    // A backup can't start while something else holds the lock.
+    let mut repo2 = Repo::open(&t.0.join("repo")).unwrap();
+    let src = t.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    assert!(backup::backup(&mut repo2, &src, &Ignore::new(), &mut none).is_err());
+
+    drop(held);
+    assert!(repo.lock("prune").is_ok());
+}
+
+#[test]
+fn interrupted_backup_leftovers_are_cleaned() {
+    let t = TempDir::new("tmp");
+    let src = t.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), b"aaa").unwrap();
+    let repo_dir = t.0.join("repo");
+    let mut repo = Repo::init(&repo_dir, Compression::None).unwrap();
+    backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+
+    // What a crash mid-write leaves: temp files, and a chunk with no snapshot.
+    fs::create_dir_all(repo_dir.join("chunks/ff")).unwrap();
+    fs::write(repo_dir.join("chunks/ff/half-written.tmp"), b"junk").unwrap();
+    fs::write(repo_dir.join("snapshots/abc.tmp"), b"junk").unwrap();
+    let orphan = btu_core::ChunkId::of(b"orphan");
+    repo.put_chunk(orphan, b"orphan").unwrap();
+
+    let mut repo = Repo::open(&repo_dir).unwrap();
+    let (_, _, s) = backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+    assert_eq!(s.stray_temp_files, 2);
+    assert!(!repo_dir.join("chunks/ff/half-written.tmp").exists());
+
+    let r = verify::verify(&mut repo, true, &mut |_, _| {}).unwrap();
+    assert!(r.ok());
+    assert_eq!(r.unreferenced, 1);
+    let p = forget::prune(&mut repo, false, &mut |_, _| {}).unwrap();
+    assert_eq!(p.chunks_removed, 1);
+    let r = verify::verify(&mut repo, true, &mut |_, _| {}).unwrap();
+    assert!(r.ok());
+    assert_eq!(r.unreferenced, 0);
+
+    let log = fs::read_dir(repo_dir.join("logs")).unwrap().count();
+    assert_eq!(log, 1, "a log file is written");
+}
+
+#[test]
+fn forget_and_prune_reclaim_space() {
+    let t = TempDir::new("forget");
+    let src = t.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    let repo_dir = t.0.join("repo");
+    let mut repo = Repo::init(&repo_dir, Compression::None).unwrap();
+    // Three backups, each with a different file.
+    for i in 0..3 {
+        let _ = fs::remove_file(src.join(format!("v{}.txt", i.max(1) - 1)));
+        fs::write(src.join(format!("v{i}.txt")), format!("version {i}")).unwrap();
+        backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+    }
+    assert_eq!(repo.snapshots().unwrap().len(), 3);
+    assert!(forget::forget(&mut repo, &Policy::default(), false).is_err());
+
+    let keep1 = Policy {
+        last: 1,
+        ..Default::default()
+    };
+    let dry = forget::forget(&mut repo, &keep1, true).unwrap();
+    assert_eq!(dry.forgotten, 0);
+    assert_eq!(dry.decisions.iter().filter(|d| !d.keep()).count(), 2);
+    assert_eq!(
+        repo.snapshots().unwrap().len(),
+        3,
+        "dry run changes nothing"
+    );
+
+    let r = forget::forget(&mut repo, &keep1, false).unwrap();
+    assert_eq!(r.forgotten, 2);
+    let p = forget::prune(&mut repo, true, &mut |_, _| {}).unwrap();
+    assert!(p.chunks_removed >= 1);
+    let p = forget::prune(&mut repo, false, &mut |_, _| {}).unwrap();
+    assert!(p.chunks_removed >= 1);
+    assert!(p.bytes_freed > 0);
+
+    let r = verify::verify(&mut repo, true, &mut |_, _| {}).unwrap();
+    assert!(r.ok(), "{r:?}");
+    assert_eq!(r.unreferenced, 0);
+    assert_eq!(r.snapshots, 1);
+}
+
+#[test]
+fn test_restore_and_repair() {
+    let t = TempDir::new("testrestore");
+    let src = t.0.join("src");
+    fs::create_dir_all(src.join("d")).unwrap();
+    for i in 0..10 {
+        fs::write(
+            src.join(format!("d/f{i}.txt")),
+            format!("file {i} ").repeat(100),
+        )
+        .unwrap();
+    }
+    fs::write(src.join("ro.txt"), b"read only").unwrap();
+    let mut perm = fs::metadata(src.join("ro.txt")).unwrap().permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(src.join("ro.txt"), perm.clone()).unwrap();
+
+    let repo_dir = t.0.join("repo");
+    let mut repo = Repo::init(&repo_dir, Compression::Fast).unwrap();
+    let (_, snap, _) = backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+
+    // In memory, a sample.
+    let r =
+        testrestore::test_restore(&repo, &snap, Some(4), None, false, &mut |_, _, _| {}).unwrap();
+    assert!(r.ok(), "{:?}", r.failures);
+    assert_eq!((r.checked, r.identical), (4, 4));
+
+    // Everything, written to a scratch folder that is removed afterwards.
+    let scratch = t.0.join("scratch");
+    let r = testrestore::test_restore(&repo, &snap, None, Some(&scratch), false, &mut |_, _, _| {})
+        .unwrap();
+    assert!(r.ok(), "{:?}", r.failures);
+    assert_eq!(r.identical, 11);
+    assert!(!scratch.exists(), "scratch folder cleaned up");
+
+    // Change one original, delete another: not failures.
+    fs::write(src.join("d/f0.txt"), b"edited").unwrap();
+    fs::remove_file(src.join("d/f1.txt")).unwrap();
+    let r = testrestore::test_restore(&repo, &snap, None, None, false, &mut |_, _, _| {}).unwrap();
+    assert!(r.ok());
+    assert_eq!((r.identical, r.changed_since, r.original_gone), (9, 1, 1));
+
+    // Damage the chunk of an unchanged file: test restore fails, repair
+    // removes it, and the next backup stores it again.
+    let victim = snap
+        .entries
+        .iter()
+        .find(|e| e.path == "d/f5.txt")
+        .unwrap()
+        .chunks[0];
+    let hex = victim.to_hex();
+    let cf = repo_dir.join("chunks").join(&hex[..2]).join(&hex);
+    let mut b = fs::read(&cf).unwrap();
+    let last = b.len() - 1;
+    b[last] ^= 0xff;
+    fs::write(&cf, b).unwrap();
+    let r = testrestore::test_restore(&repo, &snap, None, None, false, &mut |_, _, _| {}).unwrap();
+    assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+
+    let mut repo = Repo::open(&repo_dir).unwrap();
+    let v = verify::verify(&mut repo, true, &mut |_, _| {}).unwrap();
+    assert_eq!(v.damaged.len(), 1);
+    assert_eq!(verify::remove_damaged(&mut repo, &v).unwrap(), 1);
+    let v = verify::verify(&mut repo, false, &mut |_, _| {}).unwrap();
+    assert_eq!(v.missing, vec![victim]);
+
+    let mut repo = Repo::open(&repo_dir).unwrap();
+    backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+    let v = verify::verify(&mut repo, true, &mut |_, _| {}).unwrap();
+    assert!(v.ok(), "{v:?}");
+
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(false);
+    let _ = fs::set_permissions(src.join("ro.txt"), perm);
+}

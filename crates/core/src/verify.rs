@@ -76,3 +76,22 @@ pub fn verify(
     }
     Ok(report)
 }
+
+/// Delete the damaged chunks a full verify found, so the next backup stores
+/// them again from the original files (where those still exist and are
+/// unchanged). Snapshots that need them stay incomplete until then.
+pub fn remove_damaged(repo: &mut Repo, report: &Report) -> Result<usize> {
+    let _lock = repo.lock("repair")?;
+    let mut n = 0;
+    let mut log = String::from("repair: removed damaged chunks");
+    for (id, why) in &report.damaged {
+        repo.delete_chunk(id)?;
+        n += 1;
+        log.push_str(&format!(
+            "
+  {id}: {why}"
+        ));
+    }
+    repo.log(&log);
+    Ok(n)
+}

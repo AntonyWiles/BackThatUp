@@ -1,7 +1,9 @@
 //! Repository on disk: config, chunk store, snapshot store.
 
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -50,10 +52,33 @@ pub struct Repo {
 
 /// Write via a temporary file and rename, so a crash never leaves a
 /// half-written object under its final name.
+/// The data is flushed to the device before the rename, so after a power cut
+/// a file under its real name is either complete or absent.
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data).ctx(&tmp)?;
+    {
+        let mut f = File::create(&tmp).ctx(&tmp)?;
+        f.write_all(data).ctx(&tmp)?;
+        f.sync_all().ctx(&tmp)?;
+    }
     fs::rename(&tmp, path).ctx(path)
+}
+
+/// Exclusive hold on a repository, for operations that add or remove data
+/// (backup, forget, prune, repair). Released when dropped, and by Windows
+/// if the process dies, so a crash never leaves a stale lock behind.
+pub struct Lock {
+    _file: File,
+}
+
+const ERROR_SHARING_VIOLATION: i32 = 32;
+const ERROR_LOCK_VIOLATION: i32 = 33;
+
+pub(crate) fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
 }
 
 pub(crate) fn now_secs() -> u64 {
@@ -123,6 +148,125 @@ impl Repo {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Take the repository lock. Fails at once, saying who holds it, if
+    /// another backup, forget or prune is running.
+    pub fn lock(&self, purpose: &str) -> Result<Lock> {
+        let path = self.root.join("lock");
+        // Others may read the holder's details but not open it for writing.
+        const FILE_SHARE_READ: u32 = 1;
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                let info = format!(
+                    "{purpose} by process {} on {} since {}
+",
+                    std::process::id(),
+                    std::env::var("COMPUTERNAME").unwrap_or_default(),
+                    crate::time::format(now_secs())
+                );
+                f.set_len(0).ctx(&path)?;
+                f.write_all(info.as_bytes()).ctx(&path)?;
+                f.flush().ctx(&path)?;
+                Ok(Lock { _file: f })
+            }
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                ) =>
+            {
+                let mut holder = String::new();
+                if let Ok(mut f) = File::open(&path) {
+                    let _ = f.read_to_string(&mut holder);
+                }
+                let holder = holder.trim();
+                Err(Error::Invalid(format!(
+                    "the repository is busy: {}",
+                    if holder.is_empty() {
+                        "another operation is running"
+                    } else {
+                        holder
+                    }
+                )))
+            }
+            Err(e) => Err(Error::io(&path, e)),
+        }
+    }
+
+    /// Remove temporary files left by an interrupted run. Call with the lock
+    /// held. Returns how many were removed.
+    pub fn remove_stray_temp_files(&mut self) -> Result<usize> {
+        let mut n = 0;
+        let mut dirs = vec![self.root.join("snapshots"), self.root.clone()];
+        let chunks = self.root.join("chunks");
+        for sub in fs::read_dir(&chunks).ctx(&chunks)? {
+            let sub = sub.ctx(&chunks)?.path();
+            if sub.is_dir() {
+                dirs.push(sub);
+            }
+        }
+        for d in dirs {
+            for f in fs::read_dir(&d).ctx(&d)? {
+                let p = f.ctx(&d)?.path();
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("tmp")) && p.is_file() {
+                    fs::remove_file(&p).ctx(&p)?;
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    /// Append a line to this month's log in `logs/`. Logging must never stop
+    /// a backup, so failures are ignored.
+    pub fn log(&self, msg: &str) {
+        let now = now_secs();
+        let stamp = crate::time::format(now);
+        let dir = self.root.join("logs");
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join(format!("{}.log", &stamp[..7]));
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(file) {
+            let mut text = String::new();
+            for line in msg.lines() {
+                text.push_str(&format!(
+                    "{stamp}  {line}
+"
+                ));
+            }
+            let _ = f.write_all(text.as_bytes());
+        }
+    }
+
+    /// Delete a snapshot file (its chunks stay until a prune).
+    pub fn delete_snapshot(&self, id: &str) -> Result<()> {
+        if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Error::Invalid(format!("'{id}' is not a snapshot id")));
+        }
+        let p = self.root.join("snapshots").join(id);
+        fs::remove_file(&p).ctx(&p)
+    }
+
+    /// Delete a stored chunk. Returns its size on disk.
+    pub fn delete_chunk(&mut self, id: &ChunkId) -> Result<u64> {
+        let p = self.chunk_path(id);
+        let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        match fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io(&p, e)),
+        }
+        if let Some(k) = self.known.as_mut() {
+            k.remove(id);
+        }
+        Ok(size)
     }
 
     pub fn set_compression(&mut self, c: Compression) {
@@ -235,7 +379,7 @@ impl Repo {
             let snap = self.load_snapshot(&name)?;
             out.push((name, snap));
         }
-        out.sort_by(|a, b| a.1.time.cmp(&b.1.time).then_with(|| a.0.cmp(&b.0)));
+        out.sort_by(|a, b| a.1.order().cmp(&b.1.order()).then_with(|| a.0.cmp(&b.0)));
         Ok(out)
     }
 

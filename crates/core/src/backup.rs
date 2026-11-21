@@ -10,6 +10,7 @@ use std::time::UNIX_EPOCH;
 use fastcdc::v2020::StreamCDC;
 
 use crate::error::{Error, Result};
+use crate::ignore::Ignore;
 use crate::repo::{Repo, now_secs};
 use crate::snapshot::{ChunkId, Entry, Kind, Snapshot};
 
@@ -30,7 +31,11 @@ pub struct Stats {
     /// Bytes written to the repository (after dedup and compression).
     pub bytes_stored: u64,
     pub skipped_links: u64,
+    /// Files and folders left out by ignore rules or the size limit.
+    pub excluded: u64,
     pub errors: u64,
+    /// Temporary files from an earlier, interrupted run that were cleaned up.
+    pub stray_temp_files: usize,
 }
 
 pub struct Progress<'a> {
@@ -40,11 +45,68 @@ pub struct Progress<'a> {
 
 /// Back up `source` into `repo`. Unchanged files (same size and modified
 /// time as in the previous snapshot of the same source) are not re-read.
+/// Anything `ignore` matches is left out.
 pub fn backup(
     repo: &mut Repo,
     source: &Path,
+    ignore: &Ignore,
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<(String, Snapshot, Stats)> {
+    let _lock = repo.lock("backup")?;
+    let mut stats = Stats {
+        stray_temp_files: repo.remove_stray_temp_files()?,
+        ..Default::default()
+    };
+    match run(repo, source, ignore, &mut stats, progress) {
+        Ok((id, snap)) => {
+            repo.log(&summary(&id, &snap, &stats));
+            Ok((id, snap, stats))
+        }
+        Err(e) => {
+            repo.log(&format!("backup of {} FAILED: {e}", source.display()));
+            Err(e)
+        }
+    }
+}
+
+fn summary(id: &str, snap: &Snapshot, s: &Stats) -> String {
+    let mut m = format!(
+        "backup {} of {}: {} files, {} folders, {} bytes; {} unchanged, {} bytes read, {} new chunks, {} bytes written, {} excluded, {} errors",
+        &id[..12],
+        snap.source,
+        s.files,
+        s.dirs,
+        s.bytes,
+        s.unchanged_files,
+        s.bytes_read,
+        s.new_chunks,
+        s.bytes_stored,
+        s.excluded,
+        snap.errors.len()
+    );
+    if s.stray_temp_files > 0 {
+        m.push_str(&format!(
+            "
+  cleaned up {} temporary files from an interrupted run",
+            s.stray_temp_files
+        ));
+    }
+    for e in &snap.errors {
+        m.push_str(&format!(
+            "
+  skipped: {e}"
+        ));
+    }
+    m
+}
+
+fn run(
+    repo: &mut Repo,
+    source: &Path,
+    ignore: &Ignore,
+    stats: &mut Stats,
+    progress: &mut dyn FnMut(&Progress),
+) -> Result<(String, Snapshot)> {
     let source = std::path::absolute(source).map_err(|e| Error::io(source, e))?;
     let source_md = fs::metadata(&source).map_err(|e| Error::io(&source, e))?;
     if !source_md.is_dir() {
@@ -71,15 +133,17 @@ pub fn backup(
 
     let mut snap = Snapshot {
         time: now_secs(),
+        time_ns: crate::repo::now_ns(),
         host: std::env::var("COMPUTERNAME").unwrap_or_default(),
         source: source_str,
         files: 0,
         dirs: 0,
         bytes: 0,
+        excluded: 0,
+        ignore: ignore.clone(),
         errors: Vec::new(),
         entries: Vec::new(),
     };
-    let mut stats = Stats::default();
     let params = repo.config.chunker;
 
     let mut stack: Vec<PathBuf> = vec![source.clone()];
@@ -120,6 +184,10 @@ pub fn backup(
                 ));
                 continue;
             };
+            if ignore.excluded(&rel, md.is_dir(), md.len()) {
+                stats.excluded += 1;
+                continue;
+            }
             let mtime_ns = mtime_ns(&md);
             let attrs = md.file_attributes();
 
@@ -157,7 +225,7 @@ pub fn backup(
                     stats.unchanged_files += 1;
                     c
                 }
-                None => match store_file(repo, &path, size, params, &mut stats) {
+                None => match store_file(repo, &path, size, params, stats) {
                     Ok(c) => c,
                     Err(e) => {
                         stats.errors += 1;
@@ -178,7 +246,7 @@ pub fn backup(
                 chunks,
             });
             progress(&Progress {
-                stats: &stats,
+                stats,
                 current: &path,
             });
         }
@@ -189,8 +257,9 @@ pub fn backup(
     snap.files = stats.files;
     snap.dirs = stats.dirs;
     snap.bytes = stats.bytes;
+    snap.excluded = stats.excluded;
     let id = repo.save_snapshot(&snap)?;
-    Ok((id, snap, stats))
+    Ok((id, snap))
 }
 
 fn store_file(
@@ -248,7 +317,7 @@ fn relative(base: &Path, path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn mtime_ns(md: &Metadata) -> i64 {
+pub(crate) fn mtime_ns(md: &Metadata) -> i64 {
     match md.modified() {
         Ok(t) => match t.duration_since(UNIX_EPOCH) {
             Ok(d) => d.as_nanos().min(i64::MAX as u128) as i64,

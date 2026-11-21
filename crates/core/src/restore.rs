@@ -94,7 +94,7 @@ pub fn restore(
     Ok(stats)
 }
 
-fn restore_file(repo: &Repo, entry: &Entry, dest: &Path) -> Result<()> {
+pub(crate) fn restore_file(repo: &Repo, entry: &Entry, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).ctx(parent)?;
     }

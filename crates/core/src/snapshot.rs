@@ -4,6 +4,8 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::ignore::Ignore;
+
 /// BLAKE3 hash of a chunk's plaintext. Also its file name in the repository.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChunkId(pub [u8; 32]);
@@ -94,16 +96,37 @@ fn is_zero_u32(n: &u32) -> bool {
 pub struct Snapshot {
     /// Unix seconds when the backup started.
     pub time: u64,
+    /// The same, in nanoseconds, so two snapshots in one second still sort
+    /// correctly. 0 in snapshots made before this field existed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub time_ns: u64,
     pub host: String,
     /// Absolute path that was backed up.
     pub source: String,
     pub files: u64,
     pub dirs: u64,
     pub bytes: u64,
+    /// Files and folders left out by ignore rules.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded: u64,
+    /// The ignore rules this backup used.
+    #[serde(default, skip_serializing_if = "Ignore::is_empty")]
+    pub ignore: Ignore,
     /// Paths that were skipped, with the reason (locked, access denied...).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
     pub entries: Vec<Entry>,
+}
+
+impl Snapshot {
+    /// Sort key: when the backup started, as precisely as is known.
+    pub fn order(&self) -> u128 {
+        if self.time_ns > 0 {
+            self.time_ns as u128
+        } else {
+            self.time as u128 * 1_000_000_000
+        }
+    }
 }
 
 #[cfg(test)]

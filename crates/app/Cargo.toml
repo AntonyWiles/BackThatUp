@@ -8,4 +8,3 @@ publish.workspace = true
 [dependencies]
 btu-core = { version = "0.1.0", path = "../core" }
 btu-scan = { path = "../scan" }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Time"] }
