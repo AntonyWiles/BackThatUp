@@ -97,7 +97,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                     .map(|mut d| d.next().is_none())
                     .unwrap_or(false);
             let mut repo = if empty {
-                Repo::init(dest, Compression::None)
+                Repo::init(dest, Compression::DEFAULT)
             } else {
                 Repo::open(dest)
             }

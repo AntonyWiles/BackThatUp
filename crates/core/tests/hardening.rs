@@ -266,3 +266,45 @@ fn test_restore_and_repair() {
     perm.set_readonly(false);
     let _ = fs::set_permissions(src.join("ro.txt"), perm);
 }
+
+#[test]
+fn a_failed_chunk_write_fails_the_backup() {
+    use btu_core::snapshot::ChunkId;
+    let t = TempDir::new("writefail");
+    let src = t.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    // Many small files (one chunk each); the last one's chunk can't be
+    // written. Written in the background, the error may surface while a
+    // later file is stored, or only at the end: either way the backup must
+    // fail rather than save a snapshot naming a chunk that isn't there.
+    for i in 0..40 {
+        fs::write(src.join(format!("f{i:02}.txt")), format!("file {i}")).unwrap();
+    }
+    let doomed = ChunkId::of(b"file 39").to_hex();
+    let repo_dir = t.0.join("repo");
+    let mut repo = Repo::init(&repo_dir, Compression::Max).unwrap();
+    // A file where the chunk's folder should be.
+    fs::write(repo_dir.join("chunks").join(&doomed[..2]), b"in the way").unwrap();
+
+    let r = backup::backup(&mut repo, &src, &Ignore::new(), &mut none);
+    assert!(r.is_err(), "backup should fail");
+    assert!(repo.snapshots().unwrap().is_empty(), "no snapshot saved");
+
+    // With the obstacle gone, the same repo object backs up fine.
+    fs::remove_file(repo_dir.join("chunks").join(&doomed[..2])).unwrap();
+    let (_, snap, s) = backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+    assert_eq!(snap.files, 40);
+    assert!(s.bytes_stored > 0);
+    assert!(verify::verify(&mut repo, true, &mut |_, _| {}).unwrap().ok());
+
+    // Queued chunks are deduplicated, and a snapshot can't be saved until
+    // they are flushed.
+    let data = b"queued".to_vec();
+    let id = ChunkId::of(&data);
+    assert!(repo.queue_chunk(id, data.clone()).unwrap());
+    assert!(!repo.queue_chunk(id, data).unwrap(), "already queued");
+    assert!(repo.save_snapshot(&snap).is_err());
+    assert!(repo.flush().unwrap() > 0);
+    assert_eq!(repo.get_chunk(&id).unwrap(), b"queued");
+    repo.save_snapshot(&snap).unwrap();
+}

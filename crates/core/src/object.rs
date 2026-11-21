@@ -33,14 +33,24 @@ pub enum Compression {
 
 impl Compression {
     /// zstd level, or `None` for no compression.
+    ///
+    /// Measured on 1 MiB chunks (one thread; backups use one per core):
+    /// level 1 runs at 600-800 MB/s, level 3 at 370-460 MB/s and stores 1-5
+    /// points less, level 6 halves the speed again for 1-2 points more, and
+    /// level 19 manages 6-12 MB/s for another 1-5 points. Hence 1, 3 and 19.
     pub fn level(self) -> Option<i32> {
         match self {
             Compression::None => None,
             Compression::Fast => Some(1),
-            Compression::Balanced => Some(6),
+            Compression::Balanced => Some(3),
             Compression::Max => Some(19),
         }
     }
+
+    /// For new repositories: costs little CPU (the backup reads files far
+    /// slower than one core compresses them at this level) and usually saves
+    /// a third or more of the space.
+    pub const DEFAULT: Compression = Compression::Balanced;
 
     pub fn as_str(self) -> &'static str {
         match self {

@@ -30,7 +30,9 @@ no installer, no background bloat.
 - **File watcher**: picks up changes as they happen (NTFS change journal +
   directory notifications) so backups are incremental and near-instant.
 - **Ignore rules**: folders, files, glob patterns, extensions, size limits.
-- **Compression**: `none`, `fast`, `balanced`, `max` (zstd levels underneath).
+- **Compression**: `none`, `fast`, `balanced` (default for new repositories),
+  `max` (zstd levels 1, 3 and 19). Chunks are compressed and written on one
+  thread per core while the next files are read.
 - **Encryption**: none, or authenticated encryption (XChaCha20-Poly1305) with a
   key derived from a passphrase (Argon2id). Optional key file.
 - **Deduplication**: content-defined chunking, so a 1 KB change to a 4 GB file
@@ -98,7 +100,7 @@ crates/
 ### Repository format
 A backup destination is a folder (local disk, USB, network share) holding:
 - `config`: JSON with format version, repository id, compression, chunk sizes
-- `chunks/ab/abcd…`: file contents split into chunks of 256 KiB–4 MiB
+- `chunks/ab/abcdâ€¦`: file contents split into chunks of 256 KiBâ€“4 MiB
   (about 1 MiB on average) at content-defined boundaries (FastCDC). Each chunk
   is named by the BLAKE3 hash of its contents, so identical data is stored
   once, even across files and snapshots.
@@ -143,9 +145,8 @@ edit in the middle of a large file stores roughly one new chunk.
    file is from the same moment.
 9. **Full OS image and bare-metal restore**, tested only on throwaway VMs.
    *(On hold until there is a plan for TPM and Secure Boot.)*
-10. **Compression tuning**: the levels exist but are slow at the top end
-    (single-threaded); needs parallel compression and sensible defaults.
-    Default is `none` until then.
+10. **Compression tuning** *(done)*: chunks are compressed and written in
+    parallel; `balanced` (zstd 3) is the default for new repositories.
 11. **Encryption.** The storage format already reserves a flag for it.
 12. Windows service, polish, installer-free release.
 

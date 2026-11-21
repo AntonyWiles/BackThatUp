@@ -5,6 +5,10 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -46,8 +50,104 @@ pub struct Config {
 pub struct Repo {
     root: PathBuf,
     pub config: Config,
-    /// Chunk ids present on disk. Loaded on first use.
+    /// Chunk ids present on disk, or queued to be written. Loaded on first use.
     known: Option<HashSet<ChunkId>>,
+    /// Background threads compressing and writing queued chunks.
+    writer: Option<Writer>,
+}
+
+/// A chunk waiting to be compressed and written.
+struct Job {
+    data: Vec<u8>,
+    path: PathBuf,
+    compression: Compression,
+}
+
+/// What the writer threads report back.
+#[derive(Default)]
+struct WriterState {
+    /// Bytes written to disk so far.
+    written: AtomicU64,
+    failed: AtomicBool,
+    /// The first error; later chunks are dropped once one is set.
+    error: Mutex<Option<Error>>,
+}
+
+/// A pool of threads that compress and write chunks while the caller keeps
+/// reading and hashing. Compression (zstd at the higher levels especially)
+/// and the flush-to-disk per chunk are the slow parts of a backup.
+struct Writer {
+    tx: SyncSender<Job>,
+    threads: Vec<JoinHandle<()>>,
+    state: Arc<WriterState>,
+}
+
+impl Writer {
+    fn start() -> Writer {
+        // Leave one core for the thread that reads, chunks and hashes.
+        let n = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .saturating_sub(1)
+            .clamp(1, 16);
+        // A couple of chunks waiting per thread keeps them busy; the bound
+        // caps memory at a few dozen chunks (each at most 4 MiB).
+        let (tx, rx) = sync_channel::<Job>(n * 2);
+        let rx = Arc::new(Mutex::new(rx));
+        let state = Arc::new(WriterState::default());
+        let threads = (0..n)
+            .map(|_| {
+                let rx = Arc::clone(&rx);
+                let state = Arc::clone(&state);
+                std::thread::spawn(move || {
+                    loop {
+                        // The lock is held only while waiting for the next job.
+                        let job = rx.lock().expect("writer queue").recv();
+                        let Ok(job) = job else { break };
+                        if state.failed.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        match write_chunk(&job) {
+                            Ok(n) => {
+                                state.written.fetch_add(n, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                let mut first = state.error.lock().expect("writer error");
+                                if first.is_none() {
+                                    *first = Some(e);
+                                }
+                                state.failed.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        Writer { tx, threads, state }
+    }
+
+    /// Wait for every queued chunk. Returns the bytes written, or the first
+    /// error.
+    fn finish(self) -> Result<u64> {
+        drop(self.tx);
+        for t in self.threads {
+            if t.join().is_err() {
+                return Err(Error::Invalid("a chunk writer thread crashed".into()));
+            }
+        }
+        match self.state.error.lock().expect("writer error").take() {
+            Some(e) => Err(e),
+            None => Ok(self.state.written.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+fn write_chunk(job: &Job) -> Result<u64> {
+    let obj = object::encode(&job.data, job.compression);
+    let parent = job.path.parent().expect("chunk path has a parent");
+    fs::create_dir_all(parent).ctx(parent)?;
+    write_atomic(&job.path, &obj)?;
+    Ok(obj.len() as u64)
 }
 
 /// Write via a temporary file and rename, so a crash never leaves a
@@ -88,6 +188,13 @@ pub(crate) fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+impl Drop for Repo {
+    /// Wait for chunks still being written, so no writer outlives the repo.
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
 impl Repo {
     /// Create a new, empty repository. `path` must not exist or be empty.
     pub fn init(path: &Path, compression: Compression) -> Result<Repo> {
@@ -119,6 +226,7 @@ impl Repo {
             root: path.to_path_buf(),
             config,
             known: Some(HashSet::new()),
+            writer: None,
         })
     }
 
@@ -143,6 +251,7 @@ impl Repo {
             root: path.to_path_buf(),
             config,
             known: None,
+            writer: None,
         })
     }
 
@@ -319,6 +428,59 @@ impl Repo {
         Ok(obj.len() as u64)
     }
 
+    /// Queue a chunk to be compressed and written in the background, if it
+    /// isn't already stored or queued. Returns whether it was queued.
+    ///
+    /// Call [`Repo::flush`] before saving a snapshot that uses the chunk: until
+    /// then it may not be on disk. A write error comes back from a later call
+    /// to this or from `flush`.
+    pub fn queue_chunk(&mut self, id: ChunkId, data: Vec<u8>) -> Result<bool> {
+        if self
+            .writer
+            .as_ref()
+            .is_some_and(|w| w.state.failed.load(Ordering::Relaxed))
+        {
+            self.flush()?;
+        }
+        if self.has_chunk(&id)? {
+            return Ok(false);
+        }
+        let job = Job {
+            data,
+            path: self.chunk_path(&id),
+            compression: self.config.compression,
+        };
+        let writer = self.writer.get_or_insert_with(Writer::start);
+        if writer.tx.send(job).is_err() {
+            // Only if every writer thread has died; flush says why.
+            self.flush()?;
+            return Err(Error::Invalid("the chunk writers stopped".into()));
+        }
+        self.known.as_mut().expect("loaded by has_chunk").insert(id);
+        Ok(true)
+    }
+
+    /// Bytes the background writers have written since the last flush.
+    pub fn written_in_background(&self) -> u64 {
+        self.writer
+            .as_ref()
+            .map_or(0, |w| w.state.written.load(Ordering::Relaxed))
+    }
+
+    /// Wait until every queued chunk is on disk. Returns the bytes they took.
+    /// After an error, which chunks made it is unknown, so the list of stored
+    /// chunks is read from disk again on next use.
+    pub fn flush(&mut self) -> Result<u64> {
+        let Some(w) = self.writer.take() else {
+            return Ok(0);
+        };
+        let r = w.finish();
+        if r.is_err() {
+            self.known = None;
+        }
+        r
+    }
+
     /// Read a chunk and check it hashes to its id.
     pub fn get_chunk(&self, id: &ChunkId) -> Result<Vec<u8>> {
         let path = self.chunk_path(id);
@@ -337,8 +499,14 @@ impl Repo {
         fs::metadata(self.chunk_path(id)).ok().map(|m| m.len())
     }
 
-    /// Save a snapshot. Returns its id (hex).
+    /// Save a snapshot. Returns its id (hex). Every chunk it uses must be on
+    /// disk first, so this refuses while queued chunks haven't been flushed.
     pub fn save_snapshot(&self, snap: &Snapshot) -> Result<String> {
+        if self.writer.is_some() {
+            return Err(Error::Invalid(
+                "chunks are still being written; flush before saving a snapshot".into(),
+            ));
+        }
         let json = serde_json::to_vec(snap).expect("snapshot serializes");
         // Snapshot lists compress very well, so always compress them.
         let level = match self.config.compression {

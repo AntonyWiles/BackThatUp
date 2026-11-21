@@ -96,6 +96,9 @@ pub fn backup_with(
             Ok((id, snap, stats))
         }
         Err(e) => {
+            // Let queued chunks finish while the lock is still held. They
+            // are unused now; a prune removes them.
+            let _ = repo.flush();
             repo.log(&format!("backup of {} FAILED: {e}", source.display()));
             Err(e)
         }
@@ -294,16 +297,20 @@ fn run(
                 }
                 None => match store_file(repo, &path, &shown(&path), size, params, stats) {
                     Ok(c) => c,
-                    Err(e) => {
+                    Err(StoreError::Source(e)) => {
                         stats.errors += 1;
                         snap.errors.push(e.to_string());
                         continue;
                     }
+                    // A failed write may belong to an earlier file's chunk,
+                    // so no file can be trusted to be complete: stop.
+                    Err(StoreError::Repo(e)) => return Err(e),
                 },
             };
 
             stats.files += 1;
             stats.bytes += size;
+            stats.bytes_stored = repo.written_in_background();
             snap.entries.push(Entry {
                 path: rel,
                 kind: Kind::File,
@@ -325,8 +332,24 @@ fn run(
     snap.dirs = stats.dirs;
     snap.bytes = stats.bytes;
     snap.excluded = stats.excluded;
+    // Every chunk must be on disk before a snapshot refers to it.
+    stats.bytes_stored = repo.flush()?;
     let id = repo.save_snapshot(&snap)?;
     Ok((id, snap))
+}
+
+/// Why a file couldn't be stored.
+enum StoreError {
+    /// Reading the file failed: skip it, carry on.
+    Source(Error),
+    /// Writing to the repository failed: the backup can't go on.
+    Repo(Error),
+}
+
+impl From<Error> for StoreError {
+    fn from(e: Error) -> Self {
+        StoreError::Source(e)
+    }
 }
 
 /// Store the file at `path`; errors name it `shown`.
@@ -337,17 +360,19 @@ fn store_file(
     size: u64,
     params: crate::repo::ChunkerParams,
     stats: &mut Stats,
-) -> Result<Vec<ChunkId>> {
+) -> std::result::Result<Vec<ChunkId>, StoreError> {
     let mut file = File::open(path).map_err(|e| Error::io(shown, e))?;
     let mut chunks = Vec::new();
     let mut read = 0u64;
 
-    let put = |repo: &mut Repo, data: &[u8], stats: &mut Stats| -> Result<ChunkId> {
-        let id = ChunkId::of(data);
-        let written = repo.put_chunk(id, data)?;
-        if written > 0 {
+    // Compressing and writing happen on the repo's writer threads.
+    let put = |repo: &mut Repo,
+               data: Vec<u8>,
+               stats: &mut Stats|
+     -> std::result::Result<ChunkId, StoreError> {
+        let id = ChunkId::of(&data);
+        if repo.queue_chunk(id, data).map_err(StoreError::Repo)? {
             stats.new_chunks += 1;
-            stats.bytes_stored += written;
         }
         Ok(id)
     };
@@ -357,7 +382,7 @@ fn store_file(
         let mut buf = Vec::with_capacity(size as usize);
         file.read_to_end(&mut buf).map_err(|e| Error::io(shown, e))?;
         read += buf.len() as u64;
-        chunks.push(put(repo, &buf, stats)?);
+        chunks.push(put(repo, buf, stats)?);
     } else {
         let cdc = StreamCDC::new(
             file,
@@ -369,7 +394,7 @@ fn store_file(
             let chunk =
                 chunk.map_err(|e| Error::io(shown, std::io::Error::other(format!("{e:?}"))))?;
             read += chunk.length as u64;
-            chunks.push(put(repo, &chunk.data, stats)?);
+            chunks.push(put(repo, chunk.data, stats)?);
         }
     }
     stats.bytes_read += read;

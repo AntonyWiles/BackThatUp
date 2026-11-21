@@ -28,7 +28,7 @@ LOOK AROUND:
 
 BACK UP:
     init <repo> [--compression C]   Create an empty repository in <repo>
-                                    C = none (default) | fast | balanced | max
+                                    C = none | fast | balanced (default) | max
     backup <repo> <folder> [options]
                                     Back up <folder> as a new snapshot
         --exclude PATTERN           Leave out matching files/folders (repeatable):
@@ -356,7 +356,7 @@ fn open_repo(path: &str) -> Result<Repo, String> {
 
 fn cmd_init(a: &Args) -> Result<(), String> {
     let p = a.positional(1, 0, "init <repo> [--compression C]")?;
-    let c = a.compression()?.unwrap_or(Compression::None);
+    let c = a.compression()?.unwrap_or(Compression::DEFAULT);
     let repo = Repo::init(Path::new(&p[0]), c).map_err(|e| e.to_string())?;
     println!(
         "Created repository {} (id {}, compression {})",
