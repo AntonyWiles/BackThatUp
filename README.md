@@ -324,11 +324,11 @@ restored, and compared file by file with SHA-256: no differences.
   .\tools\vm-log.ps1 preview                       # follow vmlink\test-vm\logs\preview.log live
   ```
   Each log ends with `=== exit N`; `vm-log.ps1` exits with N.
-  **Repository share**: `toolsmrepo-setup.ps1` (once, elevated, after
+  **Repository share**: `tools\vmrepo-setup.ps1` (once, elevated, after
   vmlink-setup) shares this folder to the same account as `btu-repo$`, with
   `.tools\` denied, so work can be done inside the VM on this checkout
   without cloning it. The VM keeps its own toolchain and build output on its
-  own disk (`BTU_TOOLS=C:tu\.tools`, `CARGO_TARGET_DIR=C:tu	arget`).
+  own disk (`BTU_TOOLS=C:\btu\.tools`, `CARGO_TARGET_DIR=C:\btu\target`).
 - **Then the host**, once a feature has passed on the VM and the owner says so.
 - Destructive tests (cleanup, mirror deletions, image restore) refuse to run
   against a system drive unless explicitly forced.
