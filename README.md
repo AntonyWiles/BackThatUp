@@ -136,7 +136,9 @@ edit in the middle of a large file stores roughly one new chunk.
    faster change detection is still to do.)
 6. **GUI** *(done)*: dashboard (job health, run now, agent), job editor,
    folder picker, restore browser (restore, test restore, verify), PC map
-   treemap, log viewer, and a control API for scripting it.
+   treemap, log viewer, and a control API for scripting it. Where there is
+   no GPU (VMs, Remote Desktop) it draws itself on the CPU instead of going
+   through Windows' software rasterizer, which is many times slower.
 7. **Disk cleanup** *(done)*: temp files, crash dumps, thumbnail and browser
    caches, Windows Update downloads, old logs, recycle bin; previewed with
    sizes, then deleted only from those places, leaving in-use files alone.

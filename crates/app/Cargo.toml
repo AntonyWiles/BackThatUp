@@ -15,5 +15,9 @@ eframe = { version = "0.37.0", default-features = false, features = ["default_fo
 png = "0.18.1"
 serde_json = "1.0.154"
 windows-sys = { version = "0.61.2", features = ["Win32_System_Console"] }
-# The same winit eframe uses, to run eframe in our own event loop (gui/mod.rs).
+# The same winit and egui-winit eframe uses: to run eframe in our own event
+# loop, and for the software renderer (gui/soft.rs), which shows its pixels
+# with softbuffer.
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+egui-winit = { version = "0.37.0", default-features = false }
+softbuffer = { version = "0.4.8", default-features = false }

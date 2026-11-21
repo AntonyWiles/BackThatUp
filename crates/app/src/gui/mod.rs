@@ -6,7 +6,9 @@ mod clean;
 mod editor;
 mod map;
 mod picker;
+mod raster;
 mod restore;
+mod soft;
 mod treemap;
 
 use std::path::PathBuf;
@@ -25,7 +27,24 @@ use winit::event_loop::ActiveEventLoop;
 pub use picker::Target as PickTarget;
 
 /// Open the window. With `api`, also serve the control API (see `api.rs`).
+///
+/// Draws with the GPU through wgpu, unless the only adapter wgpu finds is a
+/// software one (VMs, Remote Desktop): then egui is drawn on the CPU by our
+/// own renderer (`soft.rs`), which is many times faster there.
+/// `BTU_RENDERER=software` or `=gpu` overrides the choice.
 pub fn run(store: Store, api: bool) -> Result<(), String> {
+    let software = match std::env::var("BTU_RENDERER").as_deref() {
+        Ok("software") => Some("BTU_RENDERER=software".to_string()),
+        Ok("gpu") => None,
+        _ => soft::wgpu_is_software(),
+    };
+    if let Some(why) = software {
+        return soft::run(Box::new(move |ctx| {
+            let mut app = App::new(store, ctx, api);
+            app.perf.renderer = format!("software, drawn by btu (instead of: {why})");
+            app
+        }));
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("BackThatUp")
@@ -180,9 +199,31 @@ struct Perf {
     renderer: String,
     /// Our own UI code in the last frame.
     ui_ms: f32,
-    /// The whole last frame as eframe measured it (UI, layout, painting).
+    /// The renderer's cost for the previous frame. With wgpu this is
+    /// eframe's CPU figure, which leaves out the GPU (or software
+    /// rasterizer) and can be far below the real cost; with our software
+    /// renderer it is the whole frame, drawing and showing included.
     frame_ms: f32,
     frames: u64,
+    /// `bench_frames`: frames still to draw back to back.
+    bench_left: u32,
+    bench_last: Option<Instant>,
+    /// Wall-clock time from one frame to the next, painting included:
+    /// what each step of dragging a window inside ours costs.
+    bench_ms: Vec<f32>,
+}
+
+impl Perf {
+    /// Median, 90th percentile and worst of the last `bench_frames` run.
+    pub fn bench_summary(&self) -> Option<[f32; 3]> {
+        if self.bench_left > 0 || self.bench_ms.is_empty() {
+            return None;
+        }
+        let mut v = self.bench_ms.clone();
+        v.sort_by(f32::total_cmp);
+        let at = |q: f32| v[((v.len() - 1) as f32 * q) as usize];
+        Some([at(0.5), at(0.9), v[v.len() - 1]])
+    }
 }
 
 impl App {
@@ -410,11 +451,7 @@ fn now_secs() -> u64 {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let t0 = Instant::now();
-        self.perf.frame_ms = frame.info().cpu_usage.unwrap_or(0.0) * 1000.0;
-        self.perf.frames += 1;
-        self.draw(ui);
-        self.perf.ui_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.frame(ui, frame.info().cpu_usage.unwrap_or(0.0) * 1000.0);
     }
 
     fn on_exit(&mut self) {
@@ -425,6 +462,27 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// One frame, for either renderer. `frame_ms` is what the previous
+    /// frame cost the renderer, for the control API.
+    fn frame(&mut self, ui: &mut egui::Ui, frame_ms: f32) {
+        let t0 = Instant::now();
+        self.perf.frame_ms = frame_ms;
+        self.perf.frames += 1;
+        if self.perf.bench_left > 0 {
+            let now = Instant::now();
+            if let Some(last) = self.perf.bench_last {
+                self.perf
+                    .bench_ms
+                    .push((now - last).as_secs_f32() * 1000.0);
+            }
+            self.perf.bench_last = Some(now);
+            self.perf.bench_left -= 1;
+            ui.ctx().request_repaint();
+        }
+        self.draw(ui);
+        self.perf.ui_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.poll_task();

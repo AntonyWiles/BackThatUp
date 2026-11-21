@@ -203,7 +203,25 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "clean_scan", "clean_select id= on=", "clean_delete confirm=true",
             "log_show repo=", "agent on=",
             "cancel", "wait [timeout_ms=]", "screenshot path=", "quit",
+            "picker_open [path=]", "picker_close", "bench_frames [n=60]",
         ])),
+        "picker_open" => {
+            let start = body.get("path").and_then(Value::as_str).unwrap_or("");
+            app.picker = Some(super::picker::Picker::new(super::PickTarget::MapRoot, start));
+            Ok(json!("open"))
+        }
+        "picker_close" => {
+            app.picker = None;
+            Ok(json!("closed"))
+        }
+        "bench_frames" => {
+            let n = body.get("n").and_then(Value::as_u64).unwrap_or(60).clamp(2, 1000) as u32;
+            app.perf.bench_left = n + 1;
+            app.perf.bench_last = None;
+            app.perf.bench_ms.clear();
+            ctx.request_repaint();
+            Ok(json!(format!("drawing {n} frames; read state.perf.bench_ms")))
+        }
         "state" => Ok(state(app)),
         "reload" => {
             app.reload();
@@ -521,6 +539,7 @@ fn state(app: &App) -> Value {
             "ui_ms": app.perf.ui_ms,
             "frame_ms": app.perf.frame_ms,
             "frames": app.perf.frames,
+            "bench_ms": app.perf.bench_summary().map(|[m, p90, max]| json!({"median": m, "p90": p90, "max": max})),
         },
     })
 }
