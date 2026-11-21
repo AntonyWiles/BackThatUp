@@ -193,9 +193,11 @@ fn toast_json(app: &App) -> Value {
 fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result<Value, String> {
     match cmd {
         "help" => Ok(json!([
-            "state", "tab tab=dashboard|jobs|restore|map|clean|log", "reload",
+            "state", "tab tab=dashboard|jobs|skip|schedule|restore|map|clean|log", "reload",
             "run_job name=", "run_all", "job_toggle name=",
-            "editor_open [name=]", "editor_set <field>=... (name kind sources skip skip_types destination exclude max_size schedule watch keep_last keep_daily keep_weekly keep_monthly keep_yearly keep_deleted test_restore vss enabled)",
+            "editor_open [name=] [section=]", "editor_set <field>=... (name kind sources skip skip_types destination exclude max_size schedule watch catch_up skip_on_battery shared_skip section keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly keep_deleted test_restore vss enabled)",
+            "type_scan", "shared_scan", "shared_set [types=] [exclude=] [paths=] [max_size=]",
+            "drop_files paths=",
             "editor_save", "editor_cancel", "editor_delete",
             "tree_tick path= on=", "tree_open path= [open=] [files=]",
             "restore_open repo=", "restore_select index=", "restore_cd path=", "restore_pick path=",
@@ -232,6 +234,8 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             app.tab = match arg_str(body, "tab")? {
                 "dashboard" => Tab::Dashboard,
                 "jobs" => Tab::Jobs,
+                "skip" => Tab::Skip,
+                "schedule" => Tab::Schedule,
                 "restore" => Tab::Restore,
                 "map" => Tab::Map,
                 "clean" => Tab::Clean,
@@ -285,7 +289,11 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
                 ),
                 None => None,
             };
-            app.editor = Some(editor::Editor::new(job));
+            let mut ed = editor::Editor::new(job);
+            if let Some(sec) = body.get("section").and_then(Value::as_str) {
+                ed.section = editor::Section::parse(sec).ok_or("unknown section")?;
+            }
+            app.editor = Some(ed);
             app.tab = Tab::Jobs;
             Ok(json!("editor open"))
         }
@@ -309,6 +317,68 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             Ok(json!("closed"))
         }
         "editor_delete" => editor::delete_job(app).map(Value::from),
+        "type_scan" => editor::start_scan(app, ctx).map(Value::from),
+        "shared_scan" => {
+            app.tab = Tab::Skip;
+            let mut roots = Vec::new();
+            for j in &app.cfg.jobs {
+                roots.extend(editor::roots(&j.selection()));
+            }
+            if roots.is_empty() {
+                return Err("no jobs with folders".into());
+            }
+            editor::spawn_scan(app, ctx, roots, super::TypesFor::Shared);
+            Ok(json!("scanning"))
+        }
+        "shared_set" => {
+            // Text is split at commas, except for paths.
+            let list = |k: &str| -> Result<Option<Vec<String>>, String> {
+                match body.get(k) {
+                    Some(Value::String(t)) if k != "paths" && !t.is_empty() => Ok(Some(
+                        t.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_owned).collect(),
+                    )),
+                    None => Ok(None),
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .map(|v| v.as_str().map(str::to_owned).ok_or(format!("'{k}' must be text")))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(Some),
+                    Some(Value::String(t)) if t.is_empty() => Ok(Some(Vec::new())),
+                    Some(Value::String(t)) => Ok(Some(vec![t.clone()])),
+                    Some(_) => Err(format!("'{k}' must be text")),
+                }
+            };
+            let mut s = app.cfg.skip.clone();
+            if let Some(v) = list("types")? {
+                s.types = v;
+            }
+            if let Some(v) = list("exclude")? {
+                s.exclude = v;
+            }
+            if let Some(v) = list("paths")? {
+                s.paths = v;
+            }
+            if let Some(m) = body.get("max_size").and_then(Value::as_str) {
+                s.max_size = match m.trim() {
+                    "" | "none" => None,
+                    x => Some(btu_core::ignore::parse_size(x).ok_or(format!("can't read size '{x}'"))?),
+                };
+            }
+            s.validate()?;
+            app.shared.set(&s);
+            app.tab = Tab::Skip;
+            Ok(json!("set; saved on the next frame"))
+        }
+        "drop_files" => {
+            let paths = match arg(body, "paths")? {
+                Value::Array(a) => a.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+                Value::String(t) => vec![t.clone()],
+                _ => return Err("'paths' must be text or a list".into()),
+            };
+            app.drops.extend(paths);
+            ctx.request_repaint();
+            Ok(json!("dropped"))
+        }
         "tree_tick" => {
             let ed = app.editor.as_mut().ok_or("no job editor is open")?;
             let on = arg(body, "on")?.as_bool().ok_or("'on' must be true or false")?;
@@ -445,6 +515,8 @@ fn state(app: &App) -> Value {
     let tab = match app.tab {
         Tab::Dashboard => "dashboard",
         Tab::Jobs => "jobs",
+        Tab::Skip => "skip",
+        Tab::Schedule => "schedule",
         Tab::Restore => "restore",
         Tab::Map => "map",
         Tab::Clean => "clean",
@@ -475,6 +547,10 @@ fn state(app: &App) -> Value {
                 "kind": j.kind.as_str(),
                 "enabled": j.enabled,
                 "schedule": j.schedule.to_string(),
+                "schedule_words": j.schedule.describe(),
+                "next_run": btu_jobs::next_run(j, &app.state, now).map(btu_core::time::format),
+                "shared_skip": j.shared_skip,
+                "exclude": j.exclude,
                 "sources": j.sources,
                 "skip": j.skip,
                 "skip_types": j.skip_types,
@@ -541,10 +617,12 @@ fn state(app: &App) -> Value {
         "config": app.store.config_path,
         "config_error": app.cfg_error,
         "jobs": jobs,
-        "editor": app.editor.as_ref().map(|e| json!({
-            "job": e.original_name(), "error": e.error(), "dirty": e.dirty(),
-            "sources": e.sel.sources, "skip": e.sel.skip,
-        })),
+        "editor": app.editor.as_ref().map(|e| e.state()),
+        "shared_skip": {
+            "saved": app.cfg.skip,
+            "error": app.shared.error(),
+            "found_types": app.shared.found.as_ref().map(|f| f.len()),
+        },
         "picker_open": app.picker.is_some(),
         "agent": app.agent.is_some(),
         "restore": restore,

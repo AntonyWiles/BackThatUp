@@ -2,6 +2,7 @@
 //! egui inside the same executable as the command line.
 
 mod api;
+mod calendar;
 mod clean;
 mod editor;
 mod files;
@@ -9,7 +10,11 @@ mod map;
 mod picker;
 mod raster;
 mod restore;
+mod schedule;
+mod skip;
+mod skiplist;
 mod soft;
+mod style;
 mod treemap;
 
 use std::path::PathBuf;
@@ -19,13 +24,14 @@ use std::time::{Duration, Instant};
 
 use btu_core::Snapshot;
 use btu_core::time;
-use btu_jobs::{Config, Job, Schedule, State, Store, runner};
+use btu_jobs::{Config, Job, Schedule, State, Store, TypeStat, runner};
 use btu_scan::map::{Node, ScanProgress};
 use btu_scan::{drives, human_bytes};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, Margin, RichText, Sense, Stroke};
 use winit::event_loop::ActiveEventLoop;
 
 pub use picker::Target as PickTarget;
+use style::{ACCENT, ACCENT_BG, AMBER, GREEN, MUTED, RED, SURFACE, icon};
 
 /// Window size at start and the smallest it can be made. Laid out for
 /// 1920x1080 and larger screens.
@@ -147,6 +153,8 @@ impl winit::application::ApplicationHandler<eframe::UserEvent> for NoRepaintOnMo
 enum Tab {
     Dashboard,
     Jobs,
+    Skip,
+    Schedule,
     Restore,
     Map,
     Clean,
@@ -161,6 +169,14 @@ pub enum Done {
     Log(Result<String, String>),
     CleanPreview(Box<btu_clean::Preview>),
     CleanReport(btu_clean::Report),
+    Types(TypesFor, Vec<TypeStat>),
+}
+
+/// Where a file-type count goes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TypesFor {
+    Job,
+    Shared,
 }
 
 /// One background operation at a time, so the window never freezes.
@@ -197,6 +213,11 @@ pub struct App {
     /// Control API, when started with `--api`.
     api: Option<api::Server>,
     perf: Perf,
+    /// Files and folders dropped on the window this frame (from Explorer,
+    /// or the API's `drop_files`).
+    drops: Vec<String>,
+    /// The shared skip list tab.
+    shared: skiplist::View,
 }
 
 /// How expensive drawing is, for the control API.
@@ -236,6 +257,7 @@ impl Perf {
 impl App {
     fn new(store: Store, ctx: &egui::Context, api: bool) -> App {
         ctx.set_pixels_per_point(ctx.pixels_per_point().max(1.0));
+        style::install(ctx);
         let mut app = App {
             store,
             tab: Tab::Dashboard,
@@ -256,6 +278,8 @@ impl App {
             agent: None,
             api: None,
             perf: Perf::default(),
+            drops: Vec::new(),
+            shared: skiplist::View::default(),
         };
         app.reload();
         if api {
@@ -363,6 +387,12 @@ impl App {
                 self.clean.report = Some(r);
                 self.drives = drives::list();
             }
+            Done::Types(TypesFor::Job, found) => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.found = Some(found);
+                }
+            }
+            Done::Types(TypesFor::Shared, found) => self.shared.found = Some(found),
         }
         self.reload();
     }
@@ -412,40 +442,42 @@ fn job_health(job: &Job, state: &State, now: u64) -> (Color32, String) {
     let last = state.last.get(&job.name);
     let ok = state.last_ok.get(&job.name);
     if !job.enabled {
-        return (Color32::GRAY, "disabled".into());
+        return (Color32::GRAY, "Off".into());
     }
     if let Some(r) = last
         && !r.ok
     {
-        return (
-            Color32::from_rgb(220, 70, 60),
-            format!("last run failed {}", time::ago(r.finished, now)),
-        );
+        return (RED, format!("Last run failed {}", time::ago(r.finished, now)));
     }
     let Some(ok) = ok else {
-        return (Color32::from_rgb(230, 170, 40), "never run".into());
+        return (AMBER, "Never run".into());
     };
-    let allowed = match &job.schedule {
-        Schedule::Manual => None,
-        Schedule::Every { minutes } => Some(*minutes as u64 * 60 * 3),
-        Schedule::Daily { .. } => Some(2 * 86_400 + 3600),
-        Schedule::Weekly { .. } => Some(8 * 86_400),
+    // Overdue once more runs were due since the last good one than a busy
+    // or sleeping PC explains.
+    let allowed = match job.schedule {
+        Schedule::Manual => usize::MAX,
+        Schedule::Every { .. } => 3,
+        _ => 2,
     };
-    let age = now.saturating_sub(ok.finished);
-    let text = format!("last good run {}", time::ago(ok.finished, now));
-    match allowed {
-        Some(a) if age > a => (Color32::from_rgb(230, 170, 40), format!("overdue: {text}")),
-        _ => match last {
-            Some(r) if r.unreadable > 0 => (
-                Color32::from_rgb(230, 170, 40),
-                format!(
-                    "{text}, but {} {} could not be backed up",
-                    r.unreadable,
-                    if r.unreadable == 1 { "file" } else { "files" }
-                ),
+    let missed = if allowed == usize::MAX {
+        0
+    } else {
+        job.schedule.runs_between(ok.finished + 1, now).len()
+    };
+    let text = format!("Last good run {}", time::ago(ok.finished, now));
+    if missed >= allowed {
+        return (AMBER, format!("Overdue: {text}"));
+    }
+    match last {
+        Some(r) if r.unreadable > 0 => (
+            AMBER,
+            format!(
+                "{text}, but {} {} could not be backed up",
+                r.unreadable,
+                if r.unreadable == 1 { "file" } else { "files" }
             ),
-            _ => (Color32::from_rgb(70, 170, 90), text),
-        },
+        ),
+        _ => (GREEN, text),
     }
 }
 
@@ -505,26 +537,17 @@ impl App {
         // Keep "x minutes ago" and the agent fresh.
         ctx.request_repaint_after(Duration::from_secs(if self.task.is_some() { 1 } else { 5 }));
 
-        egui::Panel::top("tabs").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.heading(RichText::new("BackThatUp").strong());
-                ui.add_space(16.0);
-                for (t, label) in [
-                    (Tab::Dashboard, "Dashboard"),
-                    (Tab::Jobs, "Jobs"),
-                    (Tab::Restore, "Restore"),
-                    (Tab::Map, "PC map"),
-                    (Tab::Clean, "Cleanup"),
-                    (Tab::Log, "Log"),
-                ] {
-                    if ui.selectable_label(self.tab == t, label).clicked() {
-                        self.tab = t;
-                    }
-                }
-            });
-            ui.add_space(4.0);
+        let dropped: Vec<String> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_string_lossy().into_owned())
+                .filter(|p| !p.is_empty())
+                .collect()
         });
+        self.drops.extend(dropped);
+
+        self.nav(ui);
 
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -562,20 +585,82 @@ impl App {
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Dashboard => self.dashboard(ui, &ctx),
             Tab::Jobs => editor::show(self, ui, &ctx),
+            Tab::Skip => skiplist::show(self, ui, &ctx),
+            Tab::Schedule => calendar::show(self, ui, &ctx),
             Tab::Restore => restore::show(self, ui, &ctx),
             Tab::Map => map::show(self, ui, &ctx),
             Tab::Clean => clean::show(self, ui, &ctx),
             Tab::Log => self.log_tab(ui, &ctx),
         });
+        // Drops only count on the tab they were made on.
+        self.drops.clear();
+    }
+
+    /// The menu down the left side, with the scheduler switch at the bottom.
+    fn nav(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("nav")
+            .exact_size(200.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(style::NAV)
+                    .inner_margin(Margin::symmetric(10, 12)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon::SHIELD).size(22.0).color(ACCENT));
+                    ui.label(
+                        RichText::new("BackThatUp")
+                            .family(style::semibold())
+                            .size(18.0),
+                    );
+                });
+                ui.add_space(16.0);
+                for (t, ic, label) in [
+                    (Tab::Dashboard, icon::HOME, "Home"),
+                    (Tab::Jobs, icon::LIBRARY, "Jobs"),
+                    (Tab::Skip, icon::BLOCK, "Skip list"),
+                    (Tab::Schedule, icon::CALENDAR, "Schedule"),
+                    (Tab::Restore, icon::HISTORY, "Restore"),
+                    (Tab::Map, icon::LAYERS, "PC map"),
+                    (Tab::Clean, icon::BROOM, "Cleanup"),
+                    (Tab::Log, icon::LIST, "Log"),
+                ] {
+                    if nav_item(ui, self.tab == t, ic, label).clicked() {
+                        self.tab = t;
+                    }
+                }
+                ui.add_space((ui.available_height() - 86.0).max(8.0));
+                {
+                    let mut on = self.agent.is_some();
+                    egui::Frame::new()
+                        .fill(if on { Color32::from_rgb(24, 52, 36) } else { SURFACE })
+                        .corner_radius(10)
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                style::dot(ui, if on { GREEN } else { Color32::GRAY }, 5.0);
+                                ui.label(
+                                    RichText::new(if on { "Scheduler on" } else { "Scheduler off" })
+                                        .family(style::semibold()),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                if style::switch(ui, &mut on).changed() {
+                                    self.set_agent(on);
+                                }
+                                ui.label(RichText::new("Run on schedule").size(12.5).color(MUTED));
+                            });
+                        });
+                }
+            });
     }
 
     fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let now = now_secs();
         if let Some(e) = &self.cfg_error {
-            ui.colored_label(
-                Color32::from_rgb(220, 70, 60),
-                format!("Can't read jobs: {e}"),
-            );
+            ui.colored_label(RED, style::label(icon::ERROR, &format!("Can't read jobs: {e}")));
         }
 
         // Overall health banner.
@@ -586,94 +671,74 @@ impl App {
             .filter(|j| j.enabled)
             .map(|j| job_health(j, &self.state, now))
             .collect();
-        let red = healths
-            .iter()
-            .filter(|h| h.0 == Color32::from_rgb(220, 70, 60))
-            .count();
-        let amber = healths
-            .iter()
-            .filter(|h| h.0 == Color32::from_rgb(230, 170, 40))
-            .count();
+        let red = healths.iter().filter(|h| h.0 == RED).count();
+        let amber = healths.iter().filter(|h| h.0 == AMBER).count();
         let newest = self.state.last_ok.values().map(|r| r.finished).max();
-        let (color, headline) = if self.cfg.jobs.is_empty() {
-            (Color32::GRAY, "No backups set up yet".to_string())
+        let (color, ic, headline) = if self.cfg.jobs.is_empty() {
+            (Color32::GRAY, icon::INFO, "No backups set up yet".to_string())
         } else if red > 0 {
-            (
-                Color32::from_rgb(220, 70, 60),
-                format!("{red} job(s) failed"),
-            )
+            (RED, icon::ERROR, format!("{red} {} failed", if red == 1 { "job" } else { "jobs" }))
         } else if amber > 0 {
             (
-                Color32::from_rgb(230, 170, 40),
-                format!("{amber} job(s) need attention"),
+                AMBER,
+                icon::WARNING,
+                format!("{amber} {} a look", if amber == 1 { "job needs" } else { "jobs need" }),
             )
         } else {
-            (Color32::from_rgb(70, 170, 90), "All backups OK".to_string())
+            (GREEN, icon::DONE, "All backups OK".to_string())
         };
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                dot(ui, color, 11.0);
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(headline).size(20.0).strong());
-                    ui.label(match newest {
-                        Some(t) => {
-                            format!("Last backup {} ({})", time::ago(t, now), time::format(t))
+        ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(color.gamma_multiply(0.16))
+            .stroke(Stroke::new(1.0, color.gamma_multiply(0.6)))
+            .corner_radius(12)
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(ic).size(34.0).color(color));
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(headline).size(22.0).family(style::semibold()));
+                        ui.label(RichText::new(match newest {
+                            Some(t) => format!(
+                                "Last backup {} ({})",
+                                time::ago(t, now),
+                                time::format(t)
+                            ),
+                            None => "No backup has finished yet".into(),
+                        }).color(MUTED));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let enabled: Vec<Job> =
+                            self.cfg.jobs.iter().filter(|j| j.enabled).cloned().collect();
+                        if style::primary(
+                            ui,
+                            !self.busy() && !enabled.is_empty(),
+                            icon::PLAY,
+                            "Run all now",
+                        )
+                        .clicked()
+                        {
+                            self.run_jobs(ctx, enabled);
                         }
-                        None => "No backup has finished yet".into(),
+                        if style::button(ui, icon::ADD, "New job").clicked() {
+                            editor::open(self, None);
+                        }
                     });
                 });
             });
-        });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
-        ui.horizontal(|ui| {
-            if ui.button("+ New job").clicked() {
-                editor::open(self, None);
-            }
-            let enabled: Vec<Job> = self
-                .cfg
-                .jobs
-                .iter()
-                .filter(|j| j.enabled)
-                .cloned()
-                .collect();
-            if ui
-                .add_enabled(
-                    !self.busy() && !enabled.is_empty(),
-                    egui::Button::new("Run all now"),
-                )
-                .clicked()
-            {
-                self.run_jobs(ctx, enabled);
-            }
-            ui.separator();
-            let mut agent_on = self.agent.is_some();
-            if ui
-                .checkbox(
-                    &mut agent_on,
-                    "Run scheduled and watched jobs while this window is open",
-                )
-                .changed()
-            {
-                self.set_agent(agent_on);
-            }
-        });
-        if let Some((_, lines)) = &self.agent
-            && let Some(l) = lines.lock().expect("agent log").last()
-        {
-            ui.weak(format!("Agent: {l}"));
-        }
-        ui.add_space(8.0);
-
-        // Drives and the agent's latest activity beside the jobs.
+        // Drives and the scheduler's latest activity beside the jobs.
         egui::Panel::right("dash_side")
-            .default_size(460.0)
+            .default_size(420.0)
             .min_size(320.0)
             .show(ui, |ui| {
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.heading("Drives");
-                    if ui.small_button("Refresh").clicked() {
+                    style::title(ui, icon::DRIVE, "Drives");
+                    if style::icon_button(ui, icon::REFRESH, "Refresh").clicked() {
                         self.drives = drives::list();
                     }
                 });
@@ -685,30 +750,43 @@ impl App {
                         continue;
                     }
                     let used = 1.0 - free as f32 / total as f32;
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&d.root).monospace().strong());
-                        ui.add(
-                            egui::ProgressBar::new(used)
-                                .desired_width(220.0)
-                                .text(format!(
-                                    "{} free of {}",
-                                    human_bytes(free),
-                                    human_bytes(total)
+                    style::card(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icon::DRIVE).size(18.0).color(ACCENT));
+                            ui.label(RichText::new(&d.root).family(style::semibold()));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {}",
+                                    if d.label.is_empty() { d.kind.as_str() } else { &d.label },
+                                    d.filesystem
                                 ))
-                                .fill(if used > 0.9 {
-                                    Color32::from_rgb(200, 80, 60)
-                                } else {
-                                    Color32::from_rgb(70, 110, 170)
-                                }),
+                                .color(MUTED),
+                            );
+                        });
+                        style::bar(
+                            ui,
+                            ui.available_width(),
+                            used,
+                            if used > 0.9 { RED } else { ACCENT },
                         );
-                        ui.weak(format!("{} {} {}", d.kind.as_str(), d.filesystem, d.label));
+                        ui.label(
+                            RichText::new(format!(
+                                "{} free of {}",
+                                human_bytes(free),
+                                human_bytes(total)
+                            ))
+                            .size(12.5)
+                            .color(MUTED),
+                        );
                     });
+                    ui.add_space(6.0);
                 }
                 if let Some((_, lines)) = &self.agent {
-                    ui.add_space(12.0);
-                    ui.heading("Agent activity");
+                    ui.add_space(10.0);
+                    style::title(ui, icon::TIMER, "Scheduler");
                     for l in lines.lock().expect("agent log").iter().rev().take(20) {
-                        ui.weak(l);
+                        ui.label(RichText::new(l).size(12.5).color(MUTED));
                     }
                 }
             });
@@ -719,56 +797,74 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (i, job) in self.cfg.jobs.iter().enumerate() {
                 let (color, text) = job_health(job, &self.state, now);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
+                style::card(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        dot(ui, color, 7.0);
-                        ui.label(RichText::new(&job.name).size(16.0).strong());
-                        ui.weak(format!(
-                            "{}  |  {}{}",
-                            job.kind.as_str(),
-                            job.schedule,
-                            if job.watch { " + on change" } else { "" }
-                        ));
+                        style::dot(ui, color, 6.0);
+                        ui.label(RichText::new(&job.name).size(17.0).family(style::semibold()));
+                        let (kic, kword) = match job.kind {
+                            btu_jobs::Kind::Versioned => (icon::LIBRARY, "Keeps versions"),
+                            btu_jobs::Kind::Mirror => (icon::COPY, "Exact copy"),
+                            btu_jobs::Kind::Sync => (icon::SYNC, "Two-way sync"),
+                        };
+                        style::badge(ui, &style::label(kic, kword), MUTED, style::SURFACE2);
+                        style::badge(
+                            ui,
+                            &style::label(icon::CALENDAR, &job.schedule.describe()),
+                            MUTED,
+                            style::SURFACE2,
+                        );
+                        if job.watch {
+                            style::badge(ui, &style::label(icon::EYE, "On change"), MUTED, style::SURFACE2);
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .button(if job.enabled { "Disable" } else { "Enable" })
-                                .clicked()
-                            {
-                                toggle = Some(i);
+                            if style::primary(ui, self.task.is_none(), icon::PLAY, "Run now").clicked() {
+                                run = Some(i);
                             }
-                            if ui.button("Edit").clicked() {
+                            if style::button(ui, icon::EDIT, "Edit").clicked() {
                                 edit = Some(i);
                             }
-                            if ui
-                                .add_enabled(!self.task.is_some(), egui::Button::new("Run now"))
-                                .clicked()
-                            {
-                                run = Some(i);
+                            let mut on = job.enabled;
+                            if style::switch(ui, &mut on).on_hover_text(if on { "On" } else { "Off" }).changed() {
+                                toggle = Some(i);
                             }
                         });
                     });
-                    ui.label(format!(
-                        "{}{}  ->  {}",
-                        job.sources.join(", "),
-                        match (job.skip.len(), job.skip_types.len()) {
-                            (0, 0) => String::new(),
-                            (n, 0) => format!("  ({n} left out)"),
-                            (0, _) => format!("  (without {})", job.skip_types.join(" ")),
-                            (n, _) => format!(
-                                "  ({n} left out, without {})",
-                                job.skip_types.join(" ")
-                            ),
-                        },
-                        job.destination
-                    ));
-                    ui.colored_label(color, text);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon::FOLDER).color(AMBER));
+                        ui.label(job.sources.join(", "));
+                        ui.label(RichText::new(icon::FORWARD).color(MUTED));
+                        ui.label(RichText::new(icon::DRIVE).color(ACCENT));
+                        ui.label(&job.destination);
+                        let n = job.skip.len() + job.skip_types.len() + job.exclude.len();
+                        if n > 0 {
+                            style::badge(
+                                ui,
+                                &style::label(icon::BLOCK, &format!("{n} skipped")),
+                                MUTED,
+                                style::SURFACE2,
+                            );
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&text).color(color));
+                        if let Some(t) = btu_jobs::next_run(job, &self.state, now) {
+                            ui.label(RichText::new("·").color(MUTED));
+                            ui.label(
+                                RichText::new(style::label(
+                                    icon::CLOCK,
+                                    &schedule::next_words(t, now),
+                                ))
+                                .color(MUTED),
+                            );
+                        }
+                    });
                     if let Some(r) = self.state.last.get(&job.name) {
                         // The summary names the unreadable files itself.
-                        ui.weak(&r.summary);
+                        ui.add(egui::Label::new(RichText::new(&r.summary).size(12.5).color(MUTED)).truncate());
                     }
                 });
-                ui.add_space(4.0);
+                ui.add_space(8.0);
             }
         });
 
@@ -901,11 +997,39 @@ pub fn busy_marker(ui: &mut egui::Ui) {
     ui.ctx().request_repaint_after(STEP);
 }
 
-/// A filled circle, for status colours (the built-in fonts have no bullet).
+/// A filled circle, for status colours.
 pub fn dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
-    let (r, _) = ui.allocate_exact_size(
-        egui::vec2(radius * 2.0 + 4.0, radius * 2.0),
-        egui::Sense::hover(),
+    style::dot(ui, color, radius);
+}
+
+/// One entry in the menu on the left.
+fn nav_item(ui: &mut egui::Ui, selected: bool, ic: &str, text: &str) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 8, ACCENT_BG);
+        p.rect_filled(
+            egui::Rect::from_min_size(rect.left_top() + egui::vec2(0.0, 9.0), egui::vec2(3.0, 20.0)),
+            2,
+            ACCENT,
+        );
+    } else if r.hovered() {
+        p.rect_filled(rect, 8, SURFACE);
+    }
+    let fg = if selected { Color32::WHITE } else { style::TEXT };
+    p.text(
+        rect.left_center() + egui::vec2(14.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        ic,
+        egui::FontId::proportional(17.0),
+        if selected { Color32::WHITE } else { MUTED },
     );
-    ui.painter().circle_filled(r.center(), radius, color);
+    p.text(
+        rect.left_center() + egui::vec2(42.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::new(15.0, if selected { style::semibold() } else { egui::FontFamily::Proportional }),
+        fg,
+    );
+    r
 }

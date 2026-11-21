@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use btu_scan::{drives, human_bytes};
 use eframe::egui;
 
+use super::style::{self, icon};
+
 /// Which field the chosen folder goes into.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(clippy::enum_variant_names)]
@@ -19,6 +21,12 @@ pub enum Target {
     RestoreTarget,
     MapRoot,
     LogRepo,
+    /// A folder the open job leaves out.
+    JobSkip,
+    /// A folder the shared skip list leaves out.
+    SharedSkip,
+    /// A folder the open job backs up.
+    JobSource,
 }
 
 pub struct Picker {
@@ -33,6 +41,10 @@ pub struct Picker {
 }
 
 impl Picker {
+    pub fn target(&self) -> Target {
+        self.target
+    }
+
     pub fn new(target: Target, start: &str) -> Picker {
         let mut p = Picker {
             target,
@@ -84,8 +96,7 @@ impl Picker {
 pub fn button(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target, start: &str) {
     let open = slot.as_ref().is_some_and(|p| p.target == target);
     if ui
-        .add(egui::Button::new("Browse...").selected(open))
-        .on_hover_text("Choose a folder")
+        .add(egui::Button::new(style::label(icon::OPEN_FOLDER, "Browse")).selected(open))
         .clicked()
     {
         *slot = if open {
@@ -104,14 +115,14 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
     let mut close = false;
     let mut nav: Option<Option<PathBuf>> = None;
 
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    style::card_frame().show(ui, |ui| {
         ui.set_max_width(640.0);
         ui.horizontal(|ui| {
-            if ui.button("Drives").clicked() {
+            if style::button(ui, icon::DRIVE, "Drives").clicked() {
                 nav = Some(None);
             }
             if let Some(d) = &p.dir
-                && ui.button("Up").clicked()
+                && style::button(ui, icon::UP, "Up").clicked()
             {
                 nav = Some(d.parent().map(Path::to_path_buf));
             }
@@ -126,7 +137,7 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
             }
         });
         if let Some(e) = &p.error {
-            ui.colored_label(egui::Color32::from_rgb(220, 70, 60), e);
+            ui.colored_label(style::RED, e);
         }
         egui::ScrollArea::vertical()
             .id_salt("picker")
@@ -152,7 +163,10 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
                             d.filesystem,
                             free
                         );
-                        if ui.selectable_label(false, text).clicked() {
+                        if ui
+                            .selectable_label(false, style::label(icon::DRIVE, &text))
+                            .clicked()
+                        {
                             nav = Some(Some(PathBuf::from(&d.root)));
                         }
                     }
@@ -162,7 +176,10 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
                         ui.weak("(no folders here)");
                     }
                     for f in &p.folders {
-                        if ui.selectable_label(false, format!("{f}/")).clicked() {
+                        if ui
+                            .selectable_label(false, style::label(icon::FOLDER, f))
+                            .clicked()
+                        {
                             nav = Some(Some(dir.join(f)));
                         }
                     }
@@ -170,12 +187,19 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
             });
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(p.dir.is_some(), egui::Button::new("Use this folder"))
+                .add_enabled(
+                    p.dir.is_some(),
+                    egui::Button::new(
+                        egui::RichText::new(style::label(icon::CHECK, "Use this folder"))
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(style::ACCENT),
+                )
                 .clicked()
             {
                 chosen = p.dir.clone();
             }
-            if ui.button("Cancel").clicked() {
+            if style::button(ui, icon::CLOSE, "Cancel").clicked() {
                 close = true;
             }
             if let Some(dir) = p.dir.clone() {
@@ -188,7 +212,7 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
                 if ui
                     .add_enabled(
                         !p.new_folder.trim().is_empty(),
-                        egui::Button::new("Create folder"),
+                        egui::Button::new(style::label(icon::ADD, "New folder")),
                     )
                     .clicked()
                 {

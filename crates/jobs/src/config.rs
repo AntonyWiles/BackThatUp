@@ -157,10 +157,29 @@ pub struct Job {
     pub vss: Vss,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Run a missed scheduled run (the PC was off or asleep) as soon as the
+    /// PC is back on. Off: a run more than a few minutes late is skipped.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub catch_up: bool,
+    /// Don't start scheduled or watched runs while the PC runs on battery;
+    /// they run once it is plugged in.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_on_battery: bool,
+    /// Also leave out what the shared skip list ([`Config::skip`]) names.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub shared_skip: bool,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -186,6 +205,17 @@ impl Job {
         let mut ig = self.ignore()?;
         for r in self.selection().rules_for(source) {
             ig.add(&r)?;
+        }
+        Ok(ig)
+    }
+
+    /// [`Job::ignore_for`] plus, if the job uses it, the shared skip list:
+    /// its file types and rules, its paths inside `source`, and the smaller
+    /// of the two size limits.
+    pub fn ignore_with(&self, source: &str, shared: &SkipList) -> btu_core::Result<Ignore> {
+        let mut ig = self.ignore_for(source)?;
+        if self.shared_skip {
+            shared.add_to(&mut ig, source)?;
         }
         Ok(ig)
     }
@@ -247,6 +277,64 @@ impl Job {
 pub struct Config {
     #[serde(default)]
     pub jobs: Vec<Job>,
+    /// What every job leaves out (unless it turns `shared_skip` off).
+    #[serde(default, skip_serializing_if = "SkipList::is_empty")]
+    pub skip: SkipList,
+}
+
+/// The shared skip list: file types, rules, paths and a size limit that
+/// apply to every job that uses it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkipList {
+    /// File types: extensions, lowercase, without the dot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<String>,
+    /// Ignore rules, the same as [`Job::exclude`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// Full paths of folders and files; each applies to the job sources
+    /// that contain it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<u64>,
+}
+
+impl SkipList {
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty()
+            && self.exclude.is_empty()
+            && self.paths.is_empty()
+            && self.max_size.is_none()
+    }
+
+    /// Check the rules and types can be read.
+    pub fn validate(&self) -> Result<(), String> {
+        self.add_to(&mut Ignore::new(), "")
+            .map_err(|e| e.to_string())
+    }
+
+    /// Add the list to `ig`, for the backup source `source`: the paths
+    /// inside it become rules anchored to it, as a job's own skips do.
+    fn add_to(&self, ig: &mut Ignore, source: &str) -> btu_core::Result<()> {
+        for t in &self.types {
+            ig.add_type(t)?;
+        }
+        for r in &self.exclude {
+            ig.add(r)?;
+        }
+        if !source.is_empty() {
+            let sources = [source.to_string()];
+            for r in Selection::new(&sources, &self.paths).rules_for(source) {
+                ig.add(&r)?;
+            }
+        }
+        ig.max_size = match (ig.max_size, self.max_size) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        Ok(())
+    }
 }
 
 /// What happened the last time a job ran.
@@ -359,4 +447,83 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Str
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, json).map_err(|e| format!("{}: {e}", tmp.display()))?;
     fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job_json(extra: &str) -> String {
+        format!(
+            r#"{{"name":"a","kind":"versioned","sources":["C:\\a"],"destination":"D:\\r"{extra}}}"#
+        )
+    }
+
+    #[test]
+    fn new_fields_default_and_stay_out_of_the_file() {
+        let j: Job = serde_json::from_str(&job_json("")).unwrap();
+        assert!(j.catch_up && j.shared_skip && !j.skip_on_battery);
+        let out = serde_json::to_string(&j).unwrap();
+        for k in ["catch_up", "skip_on_battery", "shared_skip"] {
+            assert!(!out.contains(k), "{out}");
+        }
+        let j: Job = serde_json::from_str(&job_json(
+            r#","catch_up":false,"skip_on_battery":true,"shared_skip":false"#,
+        ))
+        .unwrap();
+        assert!(!j.catch_up && !j.shared_skip && j.skip_on_battery);
+        let back: Job = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
+        assert_eq!(back, j);
+
+        // A config without a skip list loads, and an empty one isn't written.
+        let c: Config = serde_json::from_str(r#"{"jobs":[]}"#).unwrap();
+        assert!(c.skip.is_empty());
+        assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"jobs":[]}"#);
+        let c: Config =
+            serde_json::from_str(r#"{"skip":{"types":["iso"],"max_size":10}}"#).unwrap();
+        assert_eq!(c.skip.types, ["iso"]);
+        assert_eq!(c.skip.max_size, Some(10));
+        assert!(c.skip.exclude.is_empty() && c.skip.paths.is_empty());
+        assert_eq!(
+            serde_json::to_string(&c.skip).unwrap(),
+            r#"{"types":["iso"],"max_size":10}"#
+        );
+    }
+
+    #[test]
+    fn shared_skip_list_joins_the_jobs_rules() {
+        let mut j: Job = serde_json::from_str(&job_json(r#","max_size":100"#)).unwrap();
+        let shared = SkipList {
+            types: vec!["iso".into()],
+            exclude: vec!["node_modules/".into()],
+            paths: vec![r"C:\a\cache".into(), r"C:\b\cache".into(), r"C:\a".into()],
+            max_size: Some(50),
+        };
+        shared.validate().unwrap();
+        let ig = j.ignore_with(r"C:\a", &shared).unwrap();
+        assert!(ig.excluded("x.iso", false, 1));
+        assert!(ig.excluded("p/node_modules", true, 0));
+        assert!(ig.excluded("cache", true, 0));
+        assert!(!ig.excluded("other/cache", true, 0), "anchored");
+        assert!(ig.excluded("big.bin", false, 60), "smaller limit wins");
+        assert!(!ig.excluded("ok.bin", false, 40));
+
+        j.shared_skip = false;
+        let ig = j.ignore_with(r"C:\a", &shared).unwrap();
+        assert!(!ig.excluded("x.iso", false, 1));
+        assert!(!ig.excluded("cache", true, 0));
+        assert!(!ig.excluded("big.bin", false, 60));
+        assert!(ig.excluded("big.bin", false, 160));
+
+        let bad = SkipList {
+            types: vec!["*/x".into()],
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+        let bad = SkipList {
+            exclude: vec!["/".into()],
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+    }
 }

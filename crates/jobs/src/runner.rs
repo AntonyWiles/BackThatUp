@@ -1,6 +1,6 @@
 //! Run a job, and the agent loop that runs jobs on schedule and on change.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use btu_core::{Compression, Repo, backup, forget, testrestore};
 
-use crate::config::{Job, Kind, RunRecord, Store, Vss};
+use crate::config::{Job, Kind, RunRecord, State, Store, Vss};
 use crate::watch::Watch;
 use crate::{mirror, sync};
 
@@ -88,8 +88,11 @@ impl Outcome {
 
 fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, String> {
     job.validate()?;
+    let shared = store.load()?.skip;
     // Each source has its own skipped paths; mirror and sync have one source.
-    let ignore = job.ignore_for(&job.sources[0]).map_err(|e| e.to_string())?;
+    let ignore = job
+        .ignore_with(&job.sources[0], &shared)
+        .map_err(|e| e.to_string())?;
     match job.kind {
         Kind::Versioned => {
             let dest = Path::new(&job.destination);
@@ -147,7 +150,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                     },
                     None => backup::Options::default(),
                 };
-                let ignore = job.ignore_for(src).map_err(|e| e.to_string())?;
+                let ignore = job.ignore_with(src, &shared).map_err(|e| e.to_string())?;
                 let r = backup::backup_with(&mut repo, Path::new(src), &ignore, &opts, &mut |p| {
                     progress(&format!(
                         "{} files, {} read  {}",
@@ -251,20 +254,43 @@ fn btu_core_human(n: u64) -> String {
     }
 }
 
-/// Jobs whose schedule says they should run now.
+/// Is the PC running on battery? `false` when plugged in, without a
+/// battery, or when Windows can't say.
+pub fn on_battery() -> bool {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    // SAFETY: SYSTEM_POWER_STATUS is plain data; all-zero is a valid value,
+    // and the pointer is to a live local of the right type.
+    let mut st: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    (unsafe { GetSystemPowerStatus(&mut st) } != 0) && st.ACLineStatus == 0
+}
+
+/// Jobs whose schedule says they should run now. Jobs that wait for mains
+/// power are left out while the PC runs on battery.
 pub fn due_jobs(store: &Store) -> Result<Vec<Job>, String> {
     let cfg = store.load()?;
     let state = store.load_state();
     let t = now();
+    let battery = on_battery();
     Ok(cfg
         .jobs
         .into_iter()
         .filter(|j| {
             j.enabled
+                && !(j.skip_on_battery && battery)
                 && j.schedule
-                    .is_due(state.last.get(&j.name).map(|r| r.started), t)
+                    .is_due(state.last.get(&j.name).map(|r| r.started), t, j.catch_up)
         })
         .collect())
+}
+
+/// When `job` will next start by its schedule (`now` if it is due now).
+/// `None` for disabled and manual jobs.
+pub fn next_run(job: &Job, state: &State, now: u64) -> Option<u64> {
+    if !job.enabled {
+        return None;
+    }
+    let last = state.last.get(&job.name).map(|r| r.started);
+    job.schedule.next_run(last, now, job.catch_up)
 }
 
 /// How long to wait after the last change before running a watched job, and
@@ -285,6 +311,8 @@ pub fn agent(store: &Store, stop: &AtomicBool, log: &mut dyn FnMut(&str)) {
     // Job name -> (first change, last change) not yet acted on.
     let mut pending: HashMap<String, (Instant, Instant)> = HashMap::new();
     let mut last_cfg_check = Instant::now() - Duration::from_secs(3600);
+    // Watched jobs held back until the PC is plugged in (logged once).
+    let mut waiting_for_power: HashSet<String> = HashSet::new();
     let mut jobs: Vec<Job> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
@@ -324,9 +352,25 @@ pub fn agent(store: &Store, stop: &AtomicBool, log: &mut dyn FnMut(&str)) {
             .filter(|(_, (first, last))| last.elapsed() >= QUIET || first.elapsed() >= MAX_DELAY)
             .map(|(n, _)| n.clone())
             .collect();
+        let battery = !ready.is_empty() && on_battery();
         for name in ready {
+            let job = jobs.iter().find(|j| j.name == name && j.enabled);
+            if let Some(job) = job
+                && job.skip_on_battery
+                && battery
+            {
+                // Keep it pending: it runs once the PC is plugged in.
+                if waiting_for_power.insert(name.clone()) {
+                    log(&format!(
+                        "'{}' waits for mains power (files changed)",
+                        job.name
+                    ));
+                }
+                continue;
+            }
+            waiting_for_power.remove(&name);
             pending.remove(&name);
-            if let Some(job) = jobs.iter().find(|j| j.name == name && j.enabled) {
+            if let Some(job) = job {
                 log(&format!("running '{}' (files changed)", job.name));
                 run_logged(store, job, log);
                 // The job's own writes (sync) shouldn't trigger it again.

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use btu_core::Ignore;
-use btu_jobs::{Job, Kind, Retention, Schedule, Store, mirror, runner, sync};
+use btu_jobs::{Job, Kind, Retention, Schedule, SkipList, Store, mirror, runner, sync};
 
 struct TempDir(PathBuf);
 
@@ -298,6 +298,9 @@ fn skipped_paths_and_types_are_left_out() {
         test_restore: 0,
         vss: btu_jobs::Vss::Off,
         enabled: true,
+        catch_up: true,
+        skip_on_battery: false,
+        shared_skip: true,
     };
     job.validate().unwrap();
     let rec = runner::run_job(&store, &job, &mut |_| {});
@@ -340,7 +343,11 @@ fn saved_jobs_run_and_record_history() {
         skip_types: Vec::new(),
         exclude: vec!["*.tmp".into()],
         max_size: None,
-        schedule: Schedule::Every { minutes: 60 },
+        schedule: Schedule::Every {
+            minutes: 60,
+            days: Vec::new(),
+            window: None,
+        },
         watch: false,
         retention: Retention {
             last: 2,
@@ -350,6 +357,9 @@ fn saved_jobs_run_and_record_history() {
         test_restore: 5,
         vss: btu_jobs::Vss::Off,
         enabled: true,
+        catch_up: true,
+        skip_on_battery: false,
+        shared_skip: true,
     };
     job.validate().unwrap();
     let mut cfg = store.load().unwrap();
@@ -390,4 +400,100 @@ fn saved_jobs_run_and_record_history() {
     let rec = runner::run_job(&store, &m, &mut |_| {});
     assert!(rec.ok, "{}", rec.summary);
     assert_eq!(read(&t.0.join("copy/doc.txt")), "v2");
+}
+
+#[test]
+fn the_shared_skip_list_applies_to_jobs_that_use_it() {
+    let t = TempDir::new("shared-skip");
+    let store = Store::new(Some(t.0.join("cfg/config.json")));
+    let src = t.0.join("src");
+    for f in [
+        "keep.txt",
+        "disc.iso",
+        "app/node_modules/m.js",
+        "cache/c.bin",
+        "sub/cache/kept.bin",
+        "big.bin",
+    ] {
+        write(&src.join(f), if f == "big.bin" { "0123456789" } else { "x" });
+    }
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let mut cfg = store.load().unwrap();
+    cfg.skip = SkipList {
+        types: vec!["iso".into()],
+        exclude: vec!["node_modules/".into()],
+        // One path in this job's source, one elsewhere.
+        paths: vec![s(&src.join("cache")), s(&t.0.join("elsewhere"))],
+        max_size: Some(5),
+    };
+    store.save(&cfg).unwrap();
+
+    let job = Job {
+        name: "v".into(),
+        kind: Kind::Versioned,
+        sources: vec![s(&src)],
+        destination: s(&t.0.join("repo")),
+        skip: Vec::new(),
+        skip_types: Vec::new(),
+        exclude: Vec::new(),
+        max_size: None,
+        schedule: Schedule::Manual,
+        watch: false,
+        retention: Retention::default(),
+        keep_deleted: true,
+        test_restore: 0,
+        vss: btu_jobs::Vss::Off,
+        enabled: true,
+        catch_up: true,
+        skip_on_battery: false,
+        shared_skip: true,
+    };
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    let repo = btu_core::Repo::open(&t.0.join("repo")).unwrap();
+    let snaps = repo.snapshots().unwrap();
+    let mut paths: Vec<String> = snaps[0].1.entries.iter().map(|e| e.path.clone()).collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        ["app", "keep.txt", "sub", "sub/cache", "sub/cache/kept.bin"]
+    );
+
+    // A mirror job that turns the shared list off copies everything.
+    let all = Job {
+        name: "m".into(),
+        kind: Kind::Mirror,
+        destination: s(&t.0.join("copy")),
+        shared_skip: false,
+        ..job.clone()
+    };
+    let rec = runner::run_job(&store, &all, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    let copy = listing(&t.0.join("copy"));
+    assert_eq!(copy.len(), 11, "{copy:?}");
+    assert!(copy.contains(&"disc.iso=x".to_string()));
+
+    // ...and with it on, the mirror leaves the same things out.
+    let some = Job {
+        name: "m2".into(),
+        kind: Kind::Mirror,
+        destination: s(&t.0.join("copy2")),
+        ..job.clone()
+    };
+    let rec = runner::run_job(&store, &some, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    assert_eq!(
+        listing(&t.0.join("copy2")),
+        ["app/", "keep.txt=x", "sub/", "sub/cache/", "sub/cache/kept.bin=x"]
+    );
+
+    // A shared list that can't be read fails the run.
+    let mut cfg = store.load().unwrap();
+    cfg.skip.exclude = vec!["/".into()];
+    store.save(&cfg).unwrap();
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(!rec.ok);
+    std::fs::write(&store.config_path, "{ not json").unwrap();
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(!rec.ok, "an unreadable config fails the run");
 }

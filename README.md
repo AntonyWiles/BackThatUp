@@ -134,11 +134,14 @@ edit in the middle of a large file stores roughly one new chunk.
    saved in `%ProgramData%\BackThatUp\config.json`; `btu agent` runs them on
    schedule and when watched folders change. (The NTFS change journal for
    faster change detection is still to do.)
-6. **GUI** *(done)*: dashboard (job health, run now, agent), job editor,
-   folder picker, restore browser (restore, test restore, verify), PC map
-   treemap, log viewer, and a control API for scripting it. Where there is
-   no GPU (VMs, Remote Desktop) it draws itself on the CPU instead of going
-   through Windows' software rasterizer, which is many times slower.
+6. **GUI** *(done)*: home page (job health, run now), job editor in
+   sections (destination, files, skip, schedule, options), the shared skip
+   list, a week view of every job's schedule, folder picker, restore browser
+   (restore, test restore, verify), PC map treemap, log viewer, and a
+   control API for scripting it. It uses Windows' own Segoe UI font and
+   Fluent icons. Where there is no GPU (VMs, Remote Desktop) it draws itself
+   on the CPU instead of going through Windows' software rasterizer, which
+   is many times slower.
 7. **Disk cleanup** *(done)*: temp files, crash dumps, thumbnail and browser
    caches, Windows Update downloads, old logs, recycle bin; previewed with
    sizes, then deleted only from those places, leaving in-use files alone.
@@ -222,18 +225,47 @@ btu job add photos --kind mirror --source D:\Photos --dest F:\PhotosCopy --watch
 btu job add work --kind sync --source C:\Work --dest \\nas\share\Work --schedule "every 30m"
 btu job add pc --kind versioned --source C:\Users --dest E:\Backups\repo ^
     --skip C:\Users\me\AppData\Local\Temp --skip-type iso --skip-type tmp
-btu job list                            jobs, schedules, last good run, failures
+btu job add laptop --kind versioned --source C:\Users\me --dest E:\Backups\repo ^
+    --schedule "every 1h mon-fri 08:00-18:00" --skip-on-battery
+btu job list                            jobs, schedules, next run, last good run, failures
 btu run docs | btu run --due | btu run --all
 btu agent                               keep running; start jobs on schedule and on change
 ```
 
+Schedules: `manual`, `every 30m` / `every 2h` (optionally only on some days
+and between two times: `every 1h mon-fri 08:00-18:00`), `daily 02:30,14:00`,
+`weekly mon,thu 21:00` (day ranges such as `mon-fri`, or `weekdays` and
+`weekends`), and `monthly 1,15,last 03:00` (`last` is the last day of the
+month; a day a month doesn't have is skipped). A run that was missed while
+the PC was off or asleep runs as soon as it is back, unless the job was
+added with `--no-catch-up`. `--skip-on-battery` holds scheduled and watched
+runs until the PC is plugged in.
+
+The shared skip list is left out of every job that uses it (all jobs,
+unless added with `--no-shared-skip`): file types, ignore rules, files and
+folders (each applies to the sources it is inside) and a size limit. It is
+kept in the job file next to the jobs.
+
+```
+btu skip                                show the shared list and which jobs don't use it
+btu skip add-type iso tmp               remove-type to take one off
+btu skip add-rule node_modules/ .git/   remove-rule
+btu skip add-path C:\Users\me\Downloads remove-path
+btu skip max-size 4GiB                  max-size none to drop the limit
+```
+
 What a job backs up is a set of ticked folders (its sources), minus the
 files and folders inside them that are unticked again (`skip`), minus file
-types (`skip_types`, which match files only, never folders) and ignore rules.
-In the window this is the tree in the Jobs tab: tick a folder to take it with
-everything in it, untick what to leave out, and tick a file deep inside an
-unticked folder to take just that file. Each source only uses the skips that
-are inside it.
+types (`skip_types`, which match files only, never folders), ignore rules
+and the shared skip list. In the window this is the tree in a job's Files
+section: tick a folder to take it with everything in it, untick what to
+leave out, and tick a file deep inside an unticked folder to take just that
+file. Each source only uses the skips that are inside it. The Skip section
+shows everything a job leaves out, with ready-made file types (videos, disk
+images, archives...), folders (`node_modules`, `.git`...) and junk files to
+click or drag across, the file types found in the job's own folders sorted
+by size, and folders dropped straight from Explorer. The Skip list page
+edits the shared list the same way and saves each change at once.
 
 Mirror and sync move files they replace or delete into `.btu-deleted\<time>\`
 in that folder (unless `--no-keep-deleted`), so a mistake can be undone.
@@ -257,7 +289,7 @@ backup software's history is left alone. Without administrator rights, or on
 drives that can't be shadow-copied (network shares, FAT), the live files are
 read and the run says so. `--vss off` never uses a copy, `--vss require`
 fails instead of falling back (`btu job add ... --vss MODE` for jobs; the
-"Open files" row in the Jobs tab).
+"Open and locked files" in a job's Options section).
 
 Files that can't be read (locked, access denied) are listed after the backup
 and recorded in the snapshot; the backup carries on without them. Junctions and
@@ -290,6 +322,9 @@ btu gui --api                           ...and let scripts drive it with 'btu ct
 btu ctl help                            list the API commands
 btu ctl state                           tab, running task, jobs and health, restore and map state (JSON)
 btu ctl run_job name=docs               then 'btu ctl wait' until it finishes
+btu ctl editor_open name=docs section=skip
+btu ctl shared_set types=iso,tmp exclude=node_modules/ max_size=4GiB
+btu ctl drop_files paths=C:\Users\me\Downloads   as if dropped from Explorer
 btu ctl restore_open repo=E:\Backups\repo
 btu ctl screenshot path=D:\shot.png
 ```

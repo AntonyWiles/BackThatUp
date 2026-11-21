@@ -8,7 +8,9 @@ use std::path::Path;
 
 use btu_jobs::selection::{Check, Selection, norm};
 use btu_scan::{drives, human_bytes};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
+
+use super::style::{self, ACCENT, MUTED, icon};
 
 /// One folder's contents, as read from disk.
 struct Listing {
@@ -193,7 +195,7 @@ impl Tree {
                                 false,
                             ),
                             Row::Note(depth, text) => {
-                                ui.add_space(*depth as f32 * 18.0 + 18.0 + 22.0);
+                                ui.add_space(*depth as f32 * 18.0 + 18.0 + 30.0);
                                 ui.weak(text);
                                 return;
                             }
@@ -208,15 +210,21 @@ impl Tree {
                             ui.add_space(18.0);
                         }
                         let state = sel.check(path);
-                        let mut on = state == Check::On;
-                        let r = ui.add(
-                            egui::Checkbox::without_text(&mut on)
-                                .indeterminate(state == Check::Partial),
-                        );
-                        if r.clicked() {
+                        let m = match state {
+                            Check::On => Mark::On,
+                            Check::Partial => Mark::Partial,
+                            Check::Off => Mark::Off,
+                        };
+                        if tick_box(ui, m, true).clicked() {
                             // Part-ticked becomes fully ticked.
                             actions.push(Action::Set(path.to_string(), state != Check::On));
                         }
+                        let (ic, color) = match row {
+                            Row::Drive(..) => (icon::DRIVE, MUTED),
+                            Row::File(..) => (icon::FILE, MUTED),
+                            _ => (icon::FOLDER, if state == Check::Off { MUTED } else { AMBER }),
+                        };
+                        ui.label(RichText::new(ic).color(color));
                         let text = match state {
                             Check::Off => label.color(ui.visuals().weak_text_color()),
                             _ => label,
@@ -266,5 +274,53 @@ fn arrow(ui: &mut egui::Ui, open: bool) -> egui::Response {
     resp
 }
 
-/// Colour for "left out" notes.
-pub const AMBER: Color32 = Color32::from_rgb(230, 170, 40);
+/// Colour for folders and "left out" notes.
+pub const AMBER: Color32 = style::AMBER;
+
+/// How a tick box looks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    On,
+    Partial,
+    Off,
+}
+
+/// A tick box: filled with a tick, filled with a dash, or empty.
+pub fn tick_box(ui: &mut egui::Ui, m: Mark, interactive: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(
+        Vec2::splat(18.0),
+        if interactive { Sense::click() } else { Sense::hover() },
+    );
+    let p = ui.painter();
+    let b = r.shrink(1.0);
+    let hover = interactive && resp.hovered();
+    match m {
+        Mark::Off => {
+            p.rect(
+                b,
+                4,
+                style::FIELD,
+                Stroke::new(1.5, if hover { Color32::WHITE } else { Color32::from_gray(110) }),
+                egui::StrokeKind::Inside,
+            );
+        }
+        Mark::On | Mark::Partial => {
+            let fill = if hover { Color32::from_rgb(110, 165, 255) } else { ACCENT };
+            p.rect_filled(b, 4, fill);
+            let st = Stroke::new(2.0, Color32::WHITE);
+            let at = |x: f32, y: f32| egui::pos2(b.left() + b.width() * x, b.top() + b.height() * y);
+            if m == Mark::On {
+                p.line_segment([at(0.24, 0.52), at(0.43, 0.70)], st);
+                p.line_segment([at(0.43, 0.70), at(0.77, 0.32)], st);
+            } else {
+                p.line_segment([at(0.26, 0.5), at(0.74, 0.5)], st);
+            }
+        }
+    }
+    resp
+}
+
+/// A tick box that only shows (for legends).
+pub fn mark(ui: &mut egui::Ui, m: Mark) {
+    tick_box(ui, m, false);
+}

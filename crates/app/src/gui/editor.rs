@@ -1,16 +1,49 @@
-//! The Jobs tab: the list of jobs on the left, the chosen job's settings in
-//! the middle and what it backs up (a tree of tick boxes) on the right.
-//! Everything is in the window itself; nothing floats over it.
+//! The Jobs tab: the jobs on the left; the chosen job on the right, split
+//! into sections (files, skip, schedule, destination, options) picked from
+//! a row of tabs. Everything is in the window itself; nothing floats over it.
 
+use btu_core::Ignore;
 use btu_core::ignore::parse_size;
 use btu_jobs::selection::{Selection, within};
+use btu_jobs::typescan::TypeStat;
 use btu_jobs::{Job, Kind, Retention, Schedule, Vss};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, Margin, RichText, Sense, Stroke};
 
 use super::files::{self, Action};
-use super::{App, PickTarget, dot, job_health, now_secs, picker};
+use super::style::{self, ACCENT, ACCENT_BG, MUTED, RED, SURFACE, SURFACE2, icon};
+use super::{App, Done, PickTarget, TypesFor, job_health, now_secs, picker, schedule, skip};
 
-const RED: Color32 = Color32::from_rgb(220, 70, 60);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Section {
+    Files,
+    Skip,
+    Schedule,
+    Destination,
+    Options,
+}
+
+impl Section {
+    pub fn parse(s: &str) -> Option<Section> {
+        Some(match s {
+            "files" => Section::Files,
+            "skip" => Section::Skip,
+            "schedule" => Section::Schedule,
+            "destination" => Section::Destination,
+            "options" => Section::Options,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Section::Files => "files",
+            Section::Skip => "skip",
+            Section::Schedule => "schedule",
+            Section::Destination => "destination",
+            Section::Options => "options",
+        }
+    }
+}
 
 pub struct Editor {
     /// The job as saved (`None` for a new job), to tell unsaved changes.
@@ -20,11 +53,12 @@ pub struct Editor {
     /// Sources and skipped paths, edited in the tree.
     pub sel: Selection,
     pub destination: String,
-    skip_types: String,
-    exclude: String,
-    max_size: String,
-    schedule: String,
+    pub skip: skip::Edit,
+    pub sched: schedule::Edit,
     watch: bool,
+    catch_up: bool,
+    skip_on_battery: bool,
+    shared_skip: bool,
     retention: Retention,
     keep_deleted: bool,
     test_restore: u32,
@@ -35,6 +69,9 @@ pub struct Editor {
     /// Another job was clicked while this one has unsaved changes.
     switch_to: Option<Option<String>>,
     tree: files::Tree,
+    pub section: Section,
+    /// File types found in the job's folders.
+    pub found: Option<Vec<TypeStat>>,
 }
 
 impl Editor {
@@ -46,11 +83,12 @@ impl Editor {
                 kind: j.kind,
                 sel: j.selection(),
                 destination: j.destination,
-                skip_types: j.skip_types.join(" "),
-                exclude: j.exclude.join("\n"),
-                max_size: j.max_size.map(|m| m.to_string()).unwrap_or_default(),
-                schedule: j.schedule.to_string(),
+                skip: skip::Edit::new(&j.skip_types, &j.exclude, j.max_size),
+                sched: schedule::Edit::new(&j.schedule),
                 watch: j.watch,
+                catch_up: j.catch_up,
+                skip_on_battery: j.skip_on_battery,
+                shared_skip: j.shared_skip,
                 retention: j.retention,
                 keep_deleted: j.keep_deleted,
                 test_restore: j.test_restore,
@@ -60,6 +98,8 @@ impl Editor {
                 confirm_delete: false,
                 switch_to: None,
                 tree: files::Tree::default(),
+                section: Section::Files,
+                found: None,
             },
             None => Editor {
                 saved: None,
@@ -67,11 +107,12 @@ impl Editor {
                 kind: Kind::Versioned,
                 sel: Selection::default(),
                 destination: String::new(),
-                skip_types: String::new(),
-                exclude: String::new(),
-                max_size: String::new(),
-                schedule: "daily 02:00".into(),
+                skip: skip::Edit::new(&[], &[], None),
+                sched: schedule::Edit::new(&Schedule::Daily { times: vec![2 * 60] }),
                 watch: false,
+                catch_up: true,
+                skip_on_battery: false,
+                shared_skip: true,
                 retention: Retention {
                     daily: 7,
                     weekly: 4,
@@ -86,6 +127,8 @@ impl Editor {
                 confirm_delete: false,
                 switch_to: None,
                 tree: files::Tree::default(),
+                section: Section::Destination,
+                found: None,
             },
         };
         // Compare against the job as this editor would write it, so an
@@ -113,41 +156,23 @@ impl Editor {
     }
 
     fn build(&self) -> Result<Job, String> {
-        let max_size = match self.max_size.trim() {
-            "" => None,
-            s => Some(parse_size(s).ok_or_else(|| format!("can't read size '{s}' (try 4GiB)"))?),
-        };
+        self.skip.check()?;
         let versioned = self.kind == Kind::Versioned;
         let job = Job {
             name: self.name.trim().to_string(),
             kind: self.kind,
             sources: self.sel.sources.clone(),
             // Only skips inside a source mean anything.
-            skip: self
-                .sel
-                .skip
-                .iter()
-                .filter(|k| self.sel.sources.iter().any(|s| within(k, s)))
-                .cloned()
-                .collect(),
-            skip_types: self
-                .skip_types
-                .split([' ', ',', ';'])
-                .map(|t| t.trim().trim_start_matches('*').trim_start_matches('.'))
-                .filter(|t| !t.is_empty())
-                .map(str::to_lowercase)
-                .collect(),
+            skip: self.skips(),
+            skip_types: self.skip.types.clone(),
             destination: self.destination.trim().to_string(),
-            exclude: self
-                .exclude
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .map(str::to_owned)
-                .collect(),
-            max_size,
-            schedule: Schedule::parse(&self.schedule)?,
+            exclude: self.skip.rules(),
+            max_size: self.skip.max_size(),
+            schedule: self.sched.build()?,
             watch: self.watch,
+            catch_up: self.catch_up,
+            skip_on_battery: self.skip_on_battery,
+            shared_skip: self.shared_skip,
             retention: if versioned {
                 self.retention
             } else {
@@ -162,6 +187,16 @@ impl Editor {
         Ok(job)
     }
 
+    /// Skipped paths that are inside a source.
+    fn skips(&self) -> Vec<String> {
+        self.sel
+            .skip
+            .iter()
+            .filter(|k| self.sel.sources.iter().any(|s| within(k, s)))
+            .cloned()
+            .collect()
+    }
+
     /// Tick or untick a path in the tree. Mirror and sync jobs have exactly
     /// one source, so ticking a folder outside it makes that the source.
     pub fn tick(&mut self, path: &str, on: bool) {
@@ -170,6 +205,35 @@ impl Editor {
         }
         self.sel.set(path, on, &files::children);
     }
+
+    /// Leave a path out. It has to be inside a folder the job backs up.
+    pub fn skip_path(&mut self, path: &str) -> Result<(), String> {
+        if self.sel.source_of(path).is_none() {
+            return Err(format!("{path} isn't inside a folder this job backs up"));
+        }
+        self.sel.set(path, false, &files::children);
+        Ok(())
+    }
+
+    /// The folders to look for file types in, each with its skipped paths.
+    pub fn scan_roots(&self) -> Vec<(std::path::PathBuf, Ignore)> {
+        roots(&self.sel)
+    }
+}
+
+/// Each source with only its skipped paths as rules (file types and
+/// patterns are left in, so the scan shows them too).
+pub fn roots(sel: &Selection) -> Vec<(std::path::PathBuf, Ignore)> {
+    sel.sources
+        .iter()
+        .map(|s| {
+            let mut ig = Ignore::new();
+            for r in sel.rules_for(s) {
+                let _ = ig.add(&r);
+            }
+            (std::path::PathBuf::from(s), ig)
+        })
+        .collect()
 }
 
 /// Open the Jobs tab on a job (`None`: a new one), unless the open one has
@@ -187,12 +251,47 @@ pub fn open(app: &mut App, name: Option<&str>) {
     app.editor = Some(Editor::new(job));
 }
 
+/// Open a job straight at one section.
+pub fn open_at(app: &mut App, name: &str, section: Section) {
+    open(app, Some(name));
+    if let Some(ed) = app.editor.as_mut()
+        && ed.original_name() == Some(name)
+    {
+        ed.section = section;
+    }
+}
+
+pub const SCAN_TITLE: &str = "Looking for file types";
+
+/// Count the file types in the open job's folders, in the background.
+pub fn start_scan(app: &mut App, ctx: &egui::Context) -> Result<String, String> {
+    let ed = app.editor.as_ref().ok_or("no job is open")?;
+    let roots = ed.scan_roots();
+    if roots.is_empty() {
+        return Err("Tick some folders first".into());
+    }
+    spawn_scan(app, ctx, roots, TypesFor::Job);
+    Ok("scanning".into())
+}
+
+pub fn spawn_scan(
+    app: &mut App,
+    ctx: &egui::Context,
+    roots: Vec<(std::path::PathBuf, Ignore)>,
+    target: TypesFor,
+) {
+    app.spawn(ctx, SCAN_TITLE, None, move |set, cancel| {
+        let found = btu_jobs::typescan::scan_types(&roots, cancel, &mut |n| {
+            set(format!("{n} files looked at"))
+        });
+        Done::Types(target, found)
+    });
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if app.editor.is_none() {
-        let first = app.cfg.jobs.first().map(|j| j.name.clone());
-        app.editor = Some(Editor::new(
-            first.and_then(|n| app.cfg.jobs.iter().find(|j| j.name == n).cloned()),
-        ));
+        let first = app.cfg.jobs.first().cloned();
+        app.editor = Some(Editor::new(first));
     }
     job_list(app, ui);
 
@@ -200,100 +299,263 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut revert = false;
     let mut delete = false;
     let mut run = false;
+    let mut scan = false;
+    let mut open_shared = false;
     let busy = app.busy();
+    let scanning = app.task.as_ref().is_some_and(|t| t.title == SCAN_TITLE);
+    let shared_n = app.cfg.skip.types.len()
+        + app.cfg.skip.exclude.len()
+        + app.cfg.skip.paths.len()
+        + usize::from(app.cfg.skip.max_size.is_some());
+    let last = app
+        .editor
+        .as_ref()
+        .and_then(|e| e.original_name())
+        .and_then(|n| app.state.last.get(n))
+        .map(|r| r.started);
+    let drops = std::mem::take(&mut app.drops);
     let Some(ed) = app.editor.as_mut() else { return };
 
     // Unsaved changes and another job was clicked.
     let mut switch: Option<(Option<String>, bool)> = None;
     if let Some(to) = ed.switch_to.clone() {
-        egui::Frame::group(ui.style())
-            .fill(ui.visuals().extreme_bg_color)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "'{}' has unsaved changes.",
-                            if ed.name.is_empty() { "New job" } else { &ed.name }
-                        ))
-                        .strong(),
-                    );
-                    if ui.button("Save them").clicked() {
-                        switch = Some((to.clone(), true));
-                    }
-                    if ui.button("Throw them away").clicked() {
-                        switch = Some((to.clone(), false));
-                    }
-                    if ui.button("Keep editing").clicked() {
-                        ed.switch_to = None;
-                    }
+        egui::Panel::top("unsaved_prompt").show(ui, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(70, 54, 20))
+                .corner_radius(8)
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon::WARNING).color(style::AMBER).size(18.0));
+                        ui.label(
+                            RichText::new(format!(
+                                "Unsaved changes in '{}'",
+                                if ed.name.is_empty() { "New job" } else { &ed.name }
+                            ))
+                            .strong(),
+                        );
+                        if style::primary(ui, true, icon::SAVE, "Save").clicked() {
+                            switch = Some((to.clone(), true));
+                        }
+                        if style::danger(ui, false, icon::DELETE, "Throw away").clicked() {
+                            switch = Some((to.clone(), false));
+                        }
+                        if style::button(ui, icon::EDIT, "Keep editing").clicked() {
+                            ed.switch_to = None;
+                        }
+                    });
                 });
-            });
-        ui.add_space(4.0);
+            ui.add_space(6.0);
+        });
     }
 
-    // Bottom bar: the actions for this job.
+    // Bottom bar: save, undo, remove.
     egui::Panel::bottom("job_actions").show(ui, |ui| {
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             let dirty = ed.dirty();
-            if ui
-                .add_enabled(dirty, egui::Button::new(RichText::new("Save").strong()))
-                .clicked()
-            {
+            if style::primary(ui, dirty, icon::SAVE, "Save").clicked() {
                 save = true;
             }
             if !ed.is_new()
                 && ui
-                    .add_enabled(dirty, egui::Button::new("Undo changes"))
+                    .add_enabled(dirty, egui::Button::new(style::label(icon::UNDO, "Undo changes")))
                     .clicked()
             {
                 revert = true;
             }
-            if !ed.is_new()
-                && ui
-                    .add_enabled(!busy && !dirty, egui::Button::new("Run now"))
-                    .on_disabled_hover_text("Save the changes first")
-                    .clicked()
-            {
-                run = true;
-            }
             if let Some(e) = &ed.error {
-                ui.colored_label(RED, e);
+                ui.colored_label(RED, style::label(icon::WARNING, e));
+            } else if let Err(e) = ed.build() {
+                ui.colored_label(style::AMBER, style::label(icon::WARNING, &e));
             } else if dirty && !ed.is_new() {
-                ui.weak("Unsaved changes");
+                style::badge(ui, "Unsaved", Color32::WHITE, Color32::from_rgb(120, 90, 30));
             }
             if !ed.is_new() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ed.confirm_delete {
-                        if ui.button("Cancel").clicked() {
+                        if style::button(ui, icon::CLOSE, "Cancel").clicked() {
                             ed.confirm_delete = false;
                         }
-                        if ui
-                            .button(RichText::new("Really remove").color(RED))
+                        if style::danger(ui, true, icon::DELETE, "Remove job (backups stay)")
                             .clicked()
                         {
                             delete = true;
                         }
-                        ui.weak("The backups themselves are not deleted.");
-                    } else if ui.button("Remove job").clicked() {
+                    } else if style::danger(ui, false, icon::DELETE, "Remove job").clicked() {
                         ed.confirm_delete = true;
                     }
                 });
             }
         });
-        ui.add_space(2.0);
+        ui.add_space(4.0);
     });
 
-    // Settings on the left of the job area, the file tree on the right.
-    egui::Panel::left("job_settings")
-        .default_size(620.0)
-        .min_size(520.0)
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("job_settings_scroll")
-                .show(ui, |ui| settings(ed, &mut app.picker, ui));
+    // Header: name, on/off, run; then the section tabs.
+    egui::Panel::top("job_header").show(ui, |ui| {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut ed.name)
+                    .hint_text("Job name")
+                    .font(egui::FontId::new(20.0, style::semibold()))
+                    .desired_width(340.0)
+                    .margin(Margin::symmetric(8, 4)),
+            );
+            ui.add_space(8.0);
+            let (ic, word) = kind_word(ed.kind);
+            style::badge(ui, &style::label(ic, word), MUTED, SURFACE2);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !ed.is_new() {
+                    let can = !busy && !ed.dirty();
+                    if style::primary(ui, can, icon::PLAY, "Run now")
+                        .on_disabled_hover_text(if busy { "Busy" } else { "Save first" })
+                        .clicked()
+                    {
+                        run = true;
+                    }
+                }
+                ui.add_space(8.0);
+                style::switch_row(ui, &mut ed.enabled, icon::POWER, "On");
+            });
         });
-    egui::CentralPanel::default().show(ui, |ui| what_to_back_up(ed, ui));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let files_sub = match ed.sel.sources.len() {
+                0 => ("Nothing ticked".to_string(), true),
+                1 => ("1 folder".to_string(), false),
+                n => (format!("{n} folders"), false),
+            };
+            let skip_n = ed.skip.count() + ed.skips().len();
+            let skip_sub = if ed.shared_skip && shared_n > 0 {
+                format!("{skip_n} + {shared_n} shared")
+            } else {
+                format!("{skip_n} things")
+            };
+            let sched_sub = ed
+                .sched
+                .build()
+                .map(|s| s.describe())
+                .unwrap_or_else(|e| e.trim_start_matches("Schedule: ").to_string());
+            let dest_sub = if ed.destination.trim().is_empty() {
+                ("Not set".to_string(), true)
+            } else {
+                (short_path(&ed.destination), false)
+            };
+            let opt_sub = match ed.kind {
+                Kind::Versioned => {
+                    let r = ed.retention;
+                    let mut parts = Vec::new();
+                    for (n, w) in [
+                        (r.last, "last"),
+                        (r.hourly, "hourly"),
+                        (r.daily, "daily"),
+                        (r.weekly, "weekly"),
+                        (r.monthly, "monthly"),
+                        (r.yearly, "yearly"),
+                    ] {
+                        if n > 0 {
+                            parts.push(format!("{n} {w}"));
+                        }
+                    }
+                    if parts.is_empty() {
+                        "Keep all versions".to_string()
+                    } else {
+                        format!("Keep {}", parts.join(", "))
+                    }
+                }
+                _ if ed.keep_deleted => "Undo bin on".to_string(),
+                _ => "Undo bin off".to_string(),
+            };
+            for (s, ic, title, (sub, warn)) in [
+                (Section::Destination, icon::DRIVE, "Destination", dest_sub),
+                (Section::Files, icon::FOLDER, "Files", files_sub),
+                (Section::Skip, icon::BLOCK, "Skip", (skip_sub, false)),
+                (Section::Schedule, icon::CALENDAR, "Schedule", (sched_sub, false)),
+                (Section::Options, icon::SETTINGS, "Options", (opt_sub, false)),
+            ] {
+                if section_tab(ui, ed.section == s, ic, title, &sub, warn).clicked() {
+                    ed.section = s;
+                }
+            }
+        });
+        ui.add_space(8.0);
+    });
+
+    egui::CentralPanel::default().show(ui, |ui| {
+        ui.add_space(4.0);
+        match ed.section {
+            Section::Files => {
+                for p in &drops {
+                    ed.tick(p, true);
+                }
+                what_to_back_up(ed, &mut app.picker, ui);
+            }
+            Section::Skip => {
+                let mut errors = Vec::new();
+                let paths = ed.skips();
+                let mut acts = skip::show(
+                    ui,
+                    &mut ed.skip,
+                    skip::Ctx {
+                        paths: &paths,
+                        shared: Some((&mut ed.shared_skip, shared_n)),
+                        found: ed.found.as_deref(),
+                        scanning,
+                        picker: &mut app.picker,
+                        target: PickTarget::JobSkip,
+                        start: ed.sel.sources.first().map_or("", String::as_str),
+                        scan_label: "Found in this job",
+                    },
+                );
+                acts.extend(drops.iter().cloned().map(skip::Act::AddPath));
+                for a in acts {
+                    match a {
+                        skip::Act::AddPath(p) => {
+                            if let Err(e) = ed.skip_path(&p) {
+                                errors.push(e);
+                            }
+                        }
+                        skip::Act::RemovePath(p) => ed.tick(&p, true),
+                        skip::Act::Scan => scan = true,
+                        skip::Act::OpenShared => open_shared = true,
+                    }
+                }
+                if let Some(e) = errors.pop() {
+                    ed.error = Some(e);
+                }
+            }
+            Section::Schedule => {
+                egui::ScrollArea::vertical()
+                    .id_salt("schedule_scroll")
+                    .show(ui, |ui| {
+                        schedule::show(
+                            ui,
+                            &mut ed.sched,
+                            schedule::Extras {
+                                watch: &mut ed.watch,
+                                catch_up: &mut ed.catch_up,
+                                skip_on_battery: &mut ed.skip_on_battery,
+                                last,
+                            },
+                            now_secs(),
+                        );
+                    });
+            }
+            Section::Destination => {
+                egui::ScrollArea::vertical()
+                    .id_salt("dest_scroll")
+                    .show(ui, |ui| destination(ed, &mut app.picker, ui));
+            }
+            Section::Options => {
+                egui::ScrollArea::vertical()
+                    .id_salt("options_scroll")
+                    .show(ui, |ui| options(ed, ui));
+            }
+        }
+    });
 
     if let Some((to, keep)) = switch {
         if keep && let Err(e) = save_editor(app) {
@@ -309,9 +571,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
     if revert {
         let saved = app.editor.as_ref().and_then(|e| e.saved.clone());
+        let section = app.editor.as_ref().map(|e| e.section);
         let name = saved.map(|j| j.name);
         let job = name.and_then(|n| app.cfg.jobs.iter().find(|j| j.name == n).cloned());
-        app.editor = Some(Editor::new(job));
+        let mut ed = Editor::new(job);
+        if let Some(s) = section {
+            ed.section = s;
+        }
+        app.editor = Some(ed);
     }
     if delete && let Err(e) = delete_job(app) {
         app.toast(e, false);
@@ -325,9 +592,88 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if run && let Some(job) = app.editor.as_ref().and_then(|e| e.saved.clone()) {
         app.run_jobs(ctx, vec![job]);
     }
+    if scan && let Err(e) = start_scan(app, ctx) {
+        app.toast(e, false);
+    }
+    if open_shared {
+        app.tab = super::Tab::Skip;
+    }
 }
 
-/// The jobs, with their health, and "+ New job".
+fn kind_word(k: Kind) -> (&'static str, &'static str) {
+    match k {
+        Kind::Versioned => (icon::LIBRARY, "Keeps versions"),
+        Kind::Mirror => (icon::COPY, "Exact copy"),
+        Kind::Sync => (icon::SYNC, "Two-way sync"),
+    }
+}
+
+/// `E:\Backups\docs` -> `E:\…\docs`.
+fn short_path(p: &str) -> String {
+    let p = p.trim();
+    let parts: Vec<&str> = p.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 2 {
+        p.to_string()
+    } else {
+        format!("{}\\…\\{}", parts[0], parts[parts.len() - 1])
+    }
+}
+
+/// One of the section tabs: an icon, a word and a short summary below.
+fn section_tab(
+    ui: &mut egui::Ui,
+    selected: bool,
+    ic: &str,
+    title: &str,
+    sub: &str,
+    warn: bool,
+) -> egui::Response {
+    let fill = if selected { ACCENT_BG } else { SURFACE };
+    let resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(
+            1.0,
+            if selected { ACCENT } else { style::BORDER },
+        ))
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(14, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(150.0);
+            ui.set_max_width(260.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(ic).size(16.0).color(if selected {
+                        Color32::WHITE
+                    } else {
+                        ACCENT
+                    }));
+                    ui.label(RichText::new(title).family(style::semibold()).size(15.0));
+                });
+                ui.add(
+                    egui::Label::new(RichText::new(sub).size(12.5).color(if warn {
+                        style::AMBER
+                    } else {
+                        MUTED
+                    }))
+                    .truncate(),
+                );
+            });
+        })
+        .response
+        .interact(Sense::click());
+    if resp.hovered() && !selected {
+        ui.painter().rect_stroke(
+            resp.rect,
+            10,
+            Stroke::new(1.0, MUTED),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp
+}
+
+/// The jobs, with their health, and "New job".
 fn job_list(app: &mut App, ui: &mut egui::Ui) {
     let now = now_secs();
     let current = app
@@ -336,33 +682,54 @@ fn job_list(app: &mut App, ui: &mut egui::Ui) {
         .map(|e| e.saved.as_ref().map(|j| j.name.clone()));
     let mut pick: Option<Option<String>> = None;
     egui::Panel::left("job_list")
-        .default_size(260.0)
-        .min_size(200.0)
+        .default_size(270.0)
+        .min_size(220.0)
         .show(ui, |ui| {
-            ui.add_space(4.0);
-            if ui
-                .selectable_label(current == Some(None), RichText::new("+ New job").strong())
-                .clicked()
-            {
-                pick = Some(None);
-            }
-            ui.separator();
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Jobs").family(style::semibold()).size(18.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if style::primary(ui, true, icon::ADD, "New job").clicked() {
+                        pick = Some(None);
+                    }
+                });
+            });
+            ui.add_space(6.0);
             egui::ScrollArea::vertical()
                 .id_salt("job_list_scroll")
                 .show(ui, |ui| {
+                    if current == Some(None) {
+                        job_card(
+                            ui,
+                            true,
+                            MUTED,
+                            "New job",
+                            icon::ADD,
+                            "Not saved yet",
+                            None,
+                        );
+                    }
                     for j in &app.cfg.jobs {
                         let (color, health) = job_health(j, &app.state, now);
                         let selected = current.as_ref() == Some(&Some(j.name.clone()));
-                        let r = ui
-                            .horizontal(|ui| {
-                                dot(ui, color, 6.0);
-                                ui.selectable_label(
-                                    selected,
-                                    format!("{}\n{}", j.name, j.kind.as_str()),
-                                )
-                            })
-                            .inner
-                            .on_hover_text(health);
+                        let next = btu_jobs::next_run(j, &app.state, now).map(|t| {
+                            if t <= now + 30 {
+                                "Due now".to_string()
+                            } else {
+                                format!("Next: {}", schedule::when(t, now))
+                            }
+                        });
+                        let (ic, _) = kind_word(j.kind);
+                        let r = job_card(
+                            ui,
+                            selected,
+                            color,
+                            &j.name,
+                            ic,
+                            &j.schedule.describe(),
+                            next.as_deref(),
+                        )
+                        .on_hover_text(health);
                         if r.clicked() && !selected {
                             pick = Some(Some(j.name.clone()));
                         }
@@ -374,160 +741,309 @@ fn job_list(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn settings(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui::Ui) {
-    ui.add_space(4.0);
-    ui.heading(if ed.is_new() {
-        "New job"
-    } else {
-        "Job settings"
-    });
-    ui.add_space(4.0);
-    egui::Grid::new("job")
-        .num_columns(2)
-        .spacing([12.0, 8.0])
+fn job_card(
+    ui: &mut egui::Ui,
+    selected: bool,
+    dot: Color32,
+    name: &str,
+    ic: &str,
+    line: &str,
+    next: Option<&str>,
+) -> egui::Response {
+    let r = egui::Frame::new()
+        .fill(if selected { ACCENT_BG } else { SURFACE })
+        .stroke(Stroke::new(
+            1.0,
+            if selected { ACCENT } else { style::BORDER },
+        ))
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.label("Name");
-            ui.add(egui::TextEdit::singleline(&mut ed.name).desired_width(320.0));
-            ui.end_row();
-
-            ui.label("Type");
-            ui.vertical(|ui| {
-                ui.radio_value(
-                    &mut ed.kind,
-                    Kind::Versioned,
-                    "Versioned: keep every version, deduplicated",
-                );
-                ui.radio_value(
-                    &mut ed.kind,
-                    Kind::Mirror,
-                    "Mirror: destination becomes an exact copy",
-                );
-                ui.radio_value(&mut ed.kind, Kind::Sync, "Sync: two-way, changes on either side");
-            });
-            ui.end_row();
-
-            ui.label("Destination").on_hover_text(match ed.kind {
-                Kind::Versioned => "The folder the backups are kept in (every version)",
-                Kind::Mirror => "The folder that becomes an exact copy of the source",
-                Kind::Sync => "The folder kept in step with the source, both ways",
-            });
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut ed.destination).desired_width(320.0));
-                    picker::button(pick, ui, PickTarget::EditorDest, &ed.destination);
-                });
-                if let Some(p) = picker::inline(pick, ui, PickTarget::EditorDest) {
-                    ed.destination = p;
-                }
-            });
-            ui.end_row();
-
-            ui.label("When");
-            ui.vertical(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut ed.schedule).desired_width(200.0));
-                ui.weak("manual, every 30m, every 2h, daily 02:30, weekly mon,thu 21:00");
-                ui.checkbox(&mut ed.watch, "Also run shortly after files change");
-            });
-            ui.end_row();
-
-            ui.label("Leave out");
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label("File types");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ed.skip_types)
-                            .hint_text("e.g. iso tmp bak")
-                            .desired_width(220.0),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Files larger than");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ed.max_size)
-                            .hint_text("e.g. 4GiB")
-                            .desired_width(80.0),
-                    );
-                });
-                ui.label("Patterns, one per line")
-                    .on_hover_text("node_modules/  a folder with this name anywhere\n*.tmp  files whose name matches\n/build  only at the top of a source\n**/cache/**  any depth\n!keep.tmp  take back an earlier rule");
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal(|ui| {
+                style::dot(ui, dot, 5.0);
                 ui.add(
-                    egui::TextEdit::multiline(&mut ed.exclude)
-                        .hint_text("node_modules/\n*.tmp")
-                        .desired_rows(3)
-                        .desired_width(320.0)
-                        .font(egui::TextStyle::Monospace),
+                    egui::Label::new(RichText::new(name).family(style::semibold()).size(15.0))
+                        .truncate(),
                 );
             });
-            ui.end_row();
-
-            if ed.kind == Kind::Versioned {
-                ui.label("Keep");
-                ui.horizontal(|ui| {
-                    for (label, v) in [
-                        ("last", &mut ed.retention.last),
-                        ("daily", &mut ed.retention.daily),
-                        ("weekly", &mut ed.retention.weekly),
-                        ("monthly", &mut ed.retention.monthly),
-                        ("yearly", &mut ed.retention.yearly),
-                    ] {
-                        ui.add(egui::DragValue::new(v).range(0..=999));
-                        ui.label(label);
-                    }
-                });
-                ui.end_row();
-                ui.label("Check");
-                ui.horizontal(|ui| {
-                    ui.label("Test-restore");
-                    ui.add(egui::DragValue::new(&mut ed.test_restore).range(0..=10_000));
-                    ui.label("random files after each run");
-                });
-                ui.end_row();
-                ui.label("Open files");
-                ui.vertical(|ui| {
-                    for (v, label, tip) in [
-                        (
-                            Vss::Auto,
-                            "Shadow copy if possible",
-                            "Read from a Volume Shadow Copy when running as administrator, so open and locked files are included and all files are from one moment. Otherwise read the live files.",
-                        ),
-                        (Vss::Require, "Always shadow copy", "Fail the run if no shadow copy can be made."),
-                        (Vss::Off, "Never: read the live files", "Always read the live files."),
-                    ] {
-                        ui.radio_value(&mut ed.vss, v, label).on_hover_text(tip);
-                    }
-                });
-                ui.end_row();
-            } else {
-                ui.label("Safety");
-                ui.checkbox(
-                    &mut ed.keep_deleted,
-                    "Keep replaced and deleted files in .btu-deleted",
+            ui.add(
+                egui::Label::new(RichText::new(style::label(ic, line)).size(12.5).color(MUTED))
+                    .truncate(),
+            );
+            if let Some(n) = next {
+                ui.label(
+                    RichText::new(style::label(icon::CLOCK, n))
+                        .size(12.5)
+                        .color(MUTED),
                 );
-                ui.end_row();
             }
-            ui.label("");
-            ui.checkbox(&mut ed.enabled, "Enabled");
-            ui.end_row();
-        });
+        })
+        .response
+        .interact(Sense::click());
+    if r.hovered() && !selected {
+        ui.painter()
+            .rect_stroke(r.rect, 10, Stroke::new(1.0, MUTED), egui::StrokeKind::Inside);
+    }
+    ui.add_space(4.0);
+    r
 }
 
-/// The tree, with a summary of what is in and what is left out.
-fn what_to_back_up(ed: &mut Editor, ui: &mut egui::Ui) {
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.heading("Source");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Refresh").on_hover_text("Read the folders again").clicked() {
-                ed.tree.refresh();
+/// Type and destination.
+fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui::Ui) {
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        style::title(ui, icon::SLIDERS, "Kind of backup");
+        ui.horizontal(|ui| {
+            for (k, ic, title, sub) in [
+                (Kind::Versioned, icon::LIBRARY, "Keep versions", "Every change kept, go back to any day"),
+                (Kind::Mirror, icon::COPY, "Exact copy", "Destination matches the source"),
+                (Kind::Sync, icon::SYNC, "Two-way sync", "Changes go both ways"),
+            ] {
+                let sel = ed.kind == k;
+                let r = egui::Frame::new()
+                    .fill(if sel { ACCENT_BG } else { style::FIELD })
+                    .stroke(Stroke::new(
+                        if sel { 2.0 } else { 1.0 },
+                        if sel { ACCENT } else { style::BORDER },
+                    ))
+                    .corner_radius(10)
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(230.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(ic).size(28.0).color(if sel {
+                                Color32::WHITE
+                            } else {
+                                ACCENT
+                            }));
+                            ui.label(RichText::new(title).family(style::semibold()).size(16.0));
+                            ui.label(RichText::new(sub).size(12.5).color(MUTED));
+                        });
+                    })
+                    .response
+                    .interact(Sense::click());
+                if r.hovered() && !sel {
+                    ui.painter().rect_stroke(
+                        r.rect,
+                        10,
+                        Stroke::new(1.0, MUTED),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if r.clicked() {
+                    ed.kind = k;
+                    if k != Kind::Versioned && ed.sel.sources.len() > 1 {
+                        ed.sel.sources.truncate(1);
+                    }
+                }
             }
-            ui.checkbox(&mut ed.tree.show_files, "Show files");
         });
     });
-    ui.weak(if ed.kind == Kind::Versioned {
-        "Tick a folder to back it up with everything in it; untick what to leave out inside it."
-    } else {
-        "Tick the one folder this job copies; untick what to leave out inside it."
+    ui.add_space(10.0);
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        style::title(
+            ui,
+            icon::DRIVE,
+            match ed.kind {
+                Kind::Versioned => "Save backups in",
+                Kind::Mirror => "Copy to",
+                Kind::Sync => "Keep in sync with",
+            },
+        );
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut ed.destination)
+                    .hint_text(r"E:\Backups")
+                    .desired_width(460.0)
+                    .margin(Margin::symmetric(8, 5)),
+            );
+            picker::button(pick, ui, PickTarget::EditorDest, &ed.destination);
+        });
+        if let Some(p) = picker::inline(pick, ui, PickTarget::EditorDest) {
+            ed.destination = p;
+        }
+        let free = free_space(&ed.destination);
+        if let Some((free, total)) = free {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::DRIVE).color(MUTED));
+                style::bar(ui, 220.0, 1.0 - free as f32 / total.max(1) as f32, ACCENT);
+                ui.label(
+                    RichText::new(format!(
+                        "{} free of {}",
+                        btu_scan::human_bytes(free),
+                        btu_scan::human_bytes(total)
+                    ))
+                    .color(MUTED),
+                );
+            });
+        }
     });
+}
+
+/// Free and total bytes on the drive holding `path`, if it can be found.
+fn free_space(path: &str) -> Option<(u64, u64)> {
+    let p = path.trim();
+    if p.len() < 2 {
+        return None;
+    }
+    let drives = btu_scan::drives::list();
+    let d = drives
+        .iter()
+        .filter(|d| p.to_lowercase().starts_with(&d.root.to_lowercase()))
+        .max_by_key(|d| d.root.len())?;
+    Some((d.free?, d.total?))
+}
+
+/// Versions kept, checks, open files, safety.
+fn options(ed: &mut Editor, ui: &mut egui::Ui) {
+    if ed.kind == Kind::Versioned {
+        style::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            style::title(ui, icon::HISTORY, "Versions to keep");
+            ui.horizontal(|ui| {
+                for (label, v) in [
+                    ("Latest", &mut ed.retention.last),
+                    ("Hourly", &mut ed.retention.hourly),
+                    ("Daily", &mut ed.retention.daily),
+                    ("Weekly", &mut ed.retention.weekly),
+                    ("Monthly", &mut ed.retention.monthly),
+                    ("Yearly", &mut ed.retention.yearly),
+                ] {
+                    egui::Frame::new()
+                        .fill(style::FIELD)
+                        .corner_radius(10)
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(72.0);
+                                style::caption(ui, label);
+                                ui.add(
+                                    egui::DragValue::new(v)
+                                        .range(0..=999)
+                                        .speed(0.2)
+                                        .custom_formatter(|n, _| {
+                                            if n == 0.0 { "–".into() } else { format!("{n}") }
+                                        }),
+                                );
+                            });
+                        });
+                }
+            });
+            ui.horizontal(|ui| {
+                for (text, r) in [
+                    (
+                        "A week",
+                        Retention {
+                            daily: 7,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "A month",
+                        Retention {
+                            daily: 7,
+                            weekly: 4,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "A year",
+                        Retention {
+                            daily: 7,
+                            weekly: 4,
+                            monthly: 12,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "Years",
+                        Retention {
+                            daily: 7,
+                            weekly: 4,
+                            monthly: 12,
+                            yearly: 10,
+                            ..Default::default()
+                        },
+                    ),
+                    ("Everything", Retention::default()),
+                ] {
+                    if ui
+                        .add(egui::Button::new(text).selected(ed.retention == r))
+                        .clicked()
+                    {
+                        ed.retention = r;
+                    }
+                }
+            });
+        });
+        ui.add_space(10.0);
+        style::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            style::title(ui, icon::DONE, "Check after each run");
+            ui.horizontal(|ui| {
+                let mut on = ed.test_restore > 0;
+                if style::switch_row(ui, &mut on, "", "Test-restore").changed() {
+                    ed.test_restore = if on { 20 } else { 0 };
+                }
+                ui.add_enabled_ui(on, |ui| {
+                    ui.add(egui::DragValue::new(&mut ed.test_restore).range(0..=10_000));
+                    ui.label(RichText::new("random files").color(MUTED));
+                });
+            });
+        });
+        ui.add_space(10.0);
+        style::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            style::title(ui, icon::KEY, "Open and locked files");
+            style::segmented(
+                ui,
+                &mut ed.vss,
+                &[
+                    (Vss::Auto, icon::SHIELD, "Shadow copy when possible"),
+                    (Vss::Require, icon::SHIELD, "Always shadow copy"),
+                    (Vss::Off, icon::CLOSE, "Never"),
+                ],
+            );
+        });
+    } else {
+        style::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            style::title(ui, icon::SHIELD, "Safety");
+            style::switch_row(
+                ui,
+                &mut ed.keep_deleted,
+                icon::DELETE,
+                "Keep replaced and deleted files in .btu-deleted",
+            );
+        });
+    }
+}
+
+/// The tree, with what is in and what is left out underneath.
+fn what_to_back_up(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        legend(ui, files::Mark::On, "Backed up");
+        legend(ui, files::Mark::Partial, "Partly");
+        legend(ui, files::Mark::Off, "Skipped");
+        if ed.kind != Kind::Versioned {
+            style::badge(ui, "One folder", Color32::WHITE, ACCENT_BG);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if style::button(ui, icon::REFRESH, "Refresh").clicked() {
+                ed.tree.refresh();
+            }
+            style::switch_row(ui, &mut ed.tree.show_files, icon::FILE, "Show files");
+            picker_button(ui, pick, PickTarget::JobSource, "Add a folder");
+        });
+    });
+    if let Some(p) = picker::inline(pick, ui, PickTarget::JobSource) {
+        ed.tick(&p, true);
+        ed.tree.reveal(&ed.sel);
+    }
     ui.add_space(2.0);
 
     // What is ticked, and what is left out, under the tree.
@@ -541,37 +1057,82 @@ fn what_to_back_up(ed: &mut Editor, ui: &mut egui::Ui) {
                 .id_salt("selection_summary_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     if ed.sel.sources.is_empty() {
-                        ui.colored_label(RED, "Nothing ticked yet.");
+                        ui.colored_label(
+                            style::AMBER,
+                            style::label(icon::WARNING, "Nothing ticked yet"),
+                        );
                     }
                     for s in &ed.sel.sources {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Backed up").strong());
-                            ui.monospace(s);
-                            if ui.small_button("x").on_hover_text("Untick").clicked() {
+                            ui.label(RichText::new(icon::CHECK).color(style::GREEN));
+                            ui.label(RichText::new(icon::FOLDER).color(ACCENT));
+                            ui.label(RichText::new(s).monospace());
+                            if style::icon_button(ui, icon::CLOSE, "Untick").clicked() {
                                 actions.push(Action::Set(s.clone(), false));
                             }
                         });
                     }
                     for k in &ed.sel.skip {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Left out").color(files::AMBER));
-                            ui.monospace(k);
-                            if ui
-                                .small_button("x")
-                                .on_hover_text("Back it up after all")
-                                .clicked()
-                            {
+                            ui.label(RichText::new(icon::BLOCK).color(style::AMBER));
+                            ui.label(RichText::new(k).monospace().color(MUTED));
+                            if style::icon_button(ui, icon::UNDO, "Back it up again").clicked() {
                                 actions.push(Action::Set(k.clone(), true));
                             }
                         });
                     }
                 });
         });
+    let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+    let rect = ui.available_rect_before_wrap();
     actions.extend(ed.tree.show(ui, &ed.sel));
     for Action::Set(p, on) in actions {
         ed.tick(&p, on);
+    }
+    if hovering {
+        let r = rect.shrink(6.0);
+        ui.painter().rect(
+            r,
+            10,
+            ACCENT.gamma_multiply(0.18),
+            Stroke::new(2.0, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            r.center(),
+            egui::Align2::CENTER_CENTER,
+            style::label(icon::DOWN, "Drop to back up"),
+            egui::FontId::new(22.0, style::semibold()),
+            Color32::WHITE,
+        );
+    }
+}
+
+/// A tick box drawn as in the tree, with what it means.
+fn legend(ui: &mut egui::Ui, m: files::Mark, text: &str) {
+    files::mark(ui, m);
+    ui.label(RichText::new(text).color(MUTED).size(13.0));
+    ui.add_space(6.0);
+}
+
+fn picker_button(
+    ui: &mut egui::Ui,
+    slot: &mut Option<picker::Picker>,
+    target: PickTarget,
+    text: &str,
+) {
+    let open = slot.as_ref().is_some_and(|p| p.target() == target);
+    if ui
+        .add(egui::Button::new(style::label(icon::ADD, text)).selected(open))
+        .clicked()
+    {
+        *slot = if open {
+            None
+        } else {
+            Some(picker::Picker::new(target, ""))
+        };
     }
 }
 
@@ -630,6 +1191,7 @@ impl Editor {
         let list = |v: &serde_json::Value| -> Result<Vec<String>, String> {
             match v {
                 serde_json::Value::Array(a) => a.iter().map(s).collect(),
+                serde_json::Value::String(t) if t.is_empty() => Ok(Vec::new()),
                 other => Ok(vec![s(other)?]),
             }
         };
@@ -649,13 +1211,40 @@ impl Editor {
                 }
                 "sources" => self.sel = Selection::new(&list(v)?, &self.sel.skip),
                 "skip" => self.sel = Selection::new(&self.sel.sources, &list(v)?),
-                "skip_types" => self.skip_types = list(v)?.join(" "),
+                "skip_types" => {
+                    let types: Vec<String> = list(v)?
+                        .iter()
+                        .flat_map(|t| t.split([' ', ',', ';']).map(str::to_owned).collect::<Vec<_>>())
+                        .collect();
+                    self.skip = skip::Edit::new(&[], &self.skip.rules(), self.skip.max_size());
+                    for t in types {
+                        self.skip.add_type(&t);
+                    }
+                }
                 "destination" => self.destination = s(v)?,
-                "exclude" => self.exclude = list(v)?.join("\n"),
-                "max_size" => self.max_size = s(v)?,
-                "schedule" => self.schedule = s(v)?,
+                "exclude" => {
+                    self.skip =
+                        skip::Edit::new(&self.skip.types, &list(v)?, self.skip.max_size())
+                }
+                "max_size" => {
+                    let t = s(v)?;
+                    let size = match t.trim() {
+                        "" | "none" => None,
+                        x => Some(parse_size(x).ok_or_else(|| format!("can't read size '{x}'"))?),
+                    };
+                    self.skip = skip::Edit::new(&self.skip.types, &self.skip.rules(), size);
+                }
+                "schedule" => self.sched = schedule::Edit::new(&Schedule::parse(&s(v)?)?),
                 "watch" => self.watch = b(v)?,
+                "catch_up" => self.catch_up = b(v)?,
+                "skip_on_battery" => self.skip_on_battery = b(v)?,
+                "shared_skip" => self.shared_skip = b(v)?,
+                "section" => {
+                    self.section = Section::parse(&s(v)?)
+                        .ok_or("section is files, skip, schedule, destination or options")?
+                }
                 "keep_last" => self.retention.last = n(v)?,
+                "keep_hourly" => self.retention.hourly = n(v)?,
                 "keep_daily" => self.retention.daily = n(v)?,
                 "keep_weekly" => self.retention.weekly = n(v)?,
                 "keep_monthly" => self.retention.monthly = n(v)?,
@@ -672,8 +1261,28 @@ impl Editor {
         Ok(())
     }
 
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+    /// The fields as the API reports them.
+    pub fn state(&self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.name,
+            "original": self.original_name(),
+            "section": self.section.as_str(),
+            "dirty": self.dirty(),
+            "error": self.error,
+            "problem": self.build().err(),
+            "sources": self.sel.sources,
+            "skip": self.sel.skip,
+            "skip_types": self.skip.types,
+            "exclude": self.skip.rules(),
+            "max_size": self.skip.max_size(),
+            "schedule": self.sched.build().ok().map(|s| s.to_string()),
+            "schedule_words": self.sched.build().ok().map(|s| s.describe()),
+            "watch": self.watch,
+            "catch_up": self.catch_up,
+            "skip_on_battery": self.skip_on_battery,
+            "shared_skip": self.shared_skip,
+            "found_types": self.found.as_ref().map(|f| f.len()),
+        })
     }
 
     pub fn set_error(&mut self, e: String) {

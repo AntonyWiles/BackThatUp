@@ -70,7 +70,15 @@ JOBS (saved backups that can run by themselves):
                                       | mirror (D becomes an exact copy of DIR)
                                       | sync (two-way between DIR and D)
         --schedule S                manual (default) | 'every 30m' | 'every 2h' |
-                                    'daily 02:30' | 'weekly mon,thu 21:00'
+                                    'every 1h mon-fri 08:00-18:00' (days and hours
+                                    optional) | 'daily 02:30' | 'daily 02:30,14:00' |
+                                    'weekly mon,thu 21:00' | 'weekly mon-fri 09:00,21:00' |
+                                    'monthly 1,15,last 03:00'
+        --no-catch-up               Skip a scheduled run that was missed (PC off or
+                                    asleep) instead of running it when the PC is back
+        --skip-on-battery           Don't start scheduled or watched runs on battery;
+                                    they run once the PC is plugged in
+        --no-shared-skip            Don't use the shared skip list ('btu skip')
         --watch                     Also run shortly after files change
         --exclude P, --exclude-file F, --max-size SIZE   as for backup
         --skip PATH                 Leave out this file or folder inside a source
@@ -80,14 +88,20 @@ JOBS (saved backups that can run by themselves):
         --vss MODE                  versioned: auto (default) | off | require
         --no-keep-deleted           mirror/sync: delete instead of moving replaced
                                     and deleted files to .btu-deleted
-    job list                        Jobs, schedules and when each last ran
+    job list                        Jobs, schedules, next run and when each last ran
     job remove <name>
     job enable <name> | job disable <name>
     run <name> | run --due | run --all
                                     Run a job now / every job that is due / all
     mirror <source> <dest> [--exclude P] [--dry-run] [--no-keep-deleted]
                                     One-off mirror without saving a job
-    agent                           Stay running: start jobs on schedule and when
+    skip                            The shared skip list, which every job leaves out
+                                    (unless added with --no-shared-skip)
+    skip add-type EXT... | remove-type EXT...     file types (iso tmp)
+    skip add-rule RULE... | remove-rule RULE...   ignore rules ('node_modules/')
+    skip add-path PATH... | remove-path PATH...   files and folders (C:\\x\\cache)
+    skip max-size SIZE | max-size none            size limit for every job
+    agent                         Stay running: start jobs on schedule and when
                                     watched files change (Ctrl+C to stop)
 
 CLEAN UP:
@@ -175,6 +189,7 @@ fn main() -> ExitCode {
         "prune" => Args::parse(rest, &[], &["--dry-run"]).and_then(|a| cmd_prune(&a)),
         "log" => Args::parse(rest, &["--lines"], &[]).and_then(|a| cmd_log(&a)),
         "job" => cmd_job(&store, rest),
+        "skip" => cmd_skip(&store, rest),
         "run" => Args::parse(rest, &[], &["--due", "--all"]).and_then(|a| cmd_run(&store, &a)),
         "mirror" => Args::parse(
             rest,
@@ -1039,7 +1054,13 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     "--skip",
                     "--skip-type",
                 ],
-                &["--watch", "--no-keep-deleted"],
+                &[
+                    "--watch",
+                    "--no-keep-deleted",
+                    "--no-catch-up",
+                    "--skip-on-battery",
+                    "--no-shared-skip",
+                ],
             )?;
             let p = a.positional(
                 1,
@@ -1092,6 +1113,9 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 test_restore: a.num("--test-restore")?.unwrap_or(0),
                 vss: vss_mode(&a)?,
                 enabled: true,
+                catch_up: !a.flag("--no-catch-up"),
+                skip_on_battery: a.flag("--skip-on-battery"),
+                shared_skip: !a.flag("--no-shared-skip"),
             };
             job.validate()?;
             let mut cfg = store.load()?;
@@ -1106,7 +1130,7 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 "Added {} job '{}' ({}){}",
                 job.kind.as_str(),
                 job.name,
-                job.schedule,
+                job.schedule.describe(),
                 if job.watch {
                     ", runs when files change"
                 } else {
@@ -1133,10 +1157,30 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     j.name,
                     if j.enabled { "" } else { " (disabled)" },
                     j.kind.as_str(),
-                    j.schedule,
+                    j.schedule.describe(),
                     if j.watch { " + on change" } else { "" }
                 );
                 println!("    {} -> {}", j.sources.join(", "), j.destination);
+                if let Some(t) = runner::next_run(j, &state, now) {
+                    if t <= now {
+                        println!("    next run: due now");
+                    } else {
+                        println!("    next run: {}", time::format(t));
+                    }
+                }
+                let mut notes = Vec::new();
+                if j.schedule != Schedule::Manual && !j.catch_up {
+                    notes.push("missed runs are skipped");
+                }
+                if j.skip_on_battery {
+                    notes.push("not on battery");
+                }
+                if !j.shared_skip && !cfg.skip.is_empty() {
+                    notes.push("ignores the shared skip list");
+                }
+                if !notes.is_empty() {
+                    println!("    {}", notes.join(", "));
+                }
                 if !j.skip.is_empty() {
                     println!("    skip: {}", j.skip.join("  "));
                 }
@@ -1190,6 +1234,126 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
         }
         other => Err(format!("unknown job command '{other}'")),
     }
+}
+
+/// `btu skip ...`: show or change the shared skip list.
+fn cmd_skip(store: &Store, rest: &[String]) -> Result<(), String> {
+    const USE: &str = "usage: btu skip [add-type|remove-type|add-rule|remove-rule|\
+                       add-path|remove-path EACH...] | btu skip max-size SIZE|none";
+    let mut cfg = store.load()?;
+    let Some((sub, items)) = rest.split_first() else {
+        let s = &cfg.skip;
+        if s.is_empty() {
+            println!("The shared skip list is empty. Add to it with 'btu skip add-type iso'.");
+            return Ok(());
+        }
+        if !s.types.is_empty() {
+            println!("file types: {}", s.types.join(" "));
+        }
+        if !s.exclude.is_empty() {
+            println!("rules:      {}", s.exclude.join("  "));
+        }
+        for p in &s.paths {
+            println!("path:       {p}");
+        }
+        if let Some(m) = s.max_size {
+            println!("max size:   {}", human_bytes(m));
+        }
+        let off: Vec<&str> = cfg
+            .jobs
+            .iter()
+            .filter(|j| !j.shared_skip)
+            .map(|j| j.name.as_str())
+            .collect();
+        if !off.is_empty() {
+            println!("not used by: {}", off.join(", "));
+        }
+        return Ok(());
+    };
+    let need_items = || {
+        if items.is_empty() {
+            Err(format!("{USE}\n'btu skip {sub}' needs at least one value"))
+        } else {
+            Ok(())
+        }
+    };
+    let skip = &mut cfg.skip;
+    // Add to or remove from a list, case-insensitively, keeping it in order.
+    fn add(list: &mut Vec<String>, v: String) {
+        if !list.iter().any(|x| x.eq_ignore_ascii_case(&v)) {
+            list.push(v);
+        }
+    }
+    fn remove(list: &mut Vec<String>, v: &str) -> Result<(), String> {
+        let before = list.len();
+        list.retain(|x| !x.eq_ignore_ascii_case(v));
+        if list.len() == before {
+            return Err(format!("'{v}' is not in the shared skip list"));
+        }
+        Ok(())
+    }
+    let ext = |t: &str| t.trim().trim_start_matches('*').trim_start_matches('.').to_lowercase();
+    let abs = |s: &str| {
+        std::path::absolute(s)
+            .map(|p| btu_jobs::selection::norm(&p.to_string_lossy()))
+            .map_err(|e| format!("{s}: {e}"))
+    };
+    match sub.as_str() {
+        "add-type" => {
+            need_items()?;
+            for t in items {
+                add(&mut skip.types, ext(t));
+            }
+        }
+        "remove-type" => {
+            need_items()?;
+            for t in items {
+                remove(&mut skip.types, &ext(t))?;
+            }
+        }
+        "add-rule" => {
+            need_items()?;
+            for r in items {
+                add(&mut skip.exclude, r.trim().to_string());
+            }
+        }
+        "remove-rule" => {
+            need_items()?;
+            for r in items {
+                remove(&mut skip.exclude, r.trim())?;
+            }
+        }
+        "add-path" => {
+            need_items()?;
+            for p in items {
+                add(&mut skip.paths, abs(p)?);
+            }
+        }
+        "remove-path" => {
+            need_items()?;
+            for p in items {
+                let p = abs(p)?;
+                remove(&mut skip.paths, &p)?;
+            }
+        }
+        "max-size" => {
+            let [m] = items else {
+                return Err(USE.into());
+            };
+            skip.max_size = if m.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(parse_size(m).ok_or_else(|| {
+                    format!("can't read size '{m}' (try 4GiB, 500M or none)")
+                })?)
+            };
+        }
+        _ => return Err(USE.into()),
+    }
+    skip.validate()?;
+    store.save(&cfg)?;
+    println!("Saved the shared skip list in {}", store.config_path.display());
+    Ok(())
 }
 
 fn cmd_run(store: &Store, a: &Args) -> Result<(), String> {
