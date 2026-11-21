@@ -125,8 +125,9 @@ edit in the middle of a large file stores roughly one new chunk.
 3. **Repository core** *(done)*: chunking, dedup, snapshots, incremental
    backup (unchanged files are skipped), restore (full or one folder), verify
    (quick and full).
-4. **Basics hardening**: ignore rules, retention / forgetting old snapshots and
-   reclaiming space, interrupted-backup recovery, test restore, logging.
+4. **Basics hardening** *(done)*: ignore rules, retention (forget old
+   snapshots, prune unused data), repository lock, interrupted-backup
+   recovery, test restore, repair, logging.
 5. **Mirror and sync jobs**, scheduling, file watcher.
 6. **GUI**: dashboard (last backup, health), picker, treemap.
 7. **Disk cleanup.**
@@ -184,7 +185,24 @@ btu ls E:\Backups\repo latest Documents list files in a snapshot
 btu restore E:\Backups\repo latest D:\Restored [--only Documents]
                                         restore into an empty or new folder
 btu verify E:\Backups\repo [--full]     check all data is present (--full: re-read and re-hash it)
+
+btu backup E:\Backups\repo C:\Users\me --exclude node_modules/ --exclude *.tmp --max-size 4GiB
+btu test-restore E:\Backups\repo        restore 50 random files and compare with the originals
+btu forget E:\Backups\repo --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --prune
+btu prune E:\Backups\repo               free space no snapshot uses any more
+btu log E:\Backups\repo                 what recent backups, forgets and prunes did
 ```
+
+Ignore rules (`--exclude`, or one per line in an `--exclude-file`) are
+case-insensitive: `name/` matches a folder anywhere, `*.ext` a name anywhere,
+a rule with a slash (`Downloads/*.iso`, `/build`) matches from the backup
+source, `**` spans folders, and `!rule` re-includes. The rules each backup
+used are recorded in its snapshot.
+
+Only one process changes a repository at a time (backup, forget, prune,
+repair). The lock is an open file handle, so a crash never leaves it stuck.
+An interrupted backup does no damage: temporary files are cleaned up on the
+next run, and the chunks it had already written are reused.
 
 Files that can't be read (locked, access denied) are listed after the backup
 and recorded in the snapshot; the backup carries on without them. Junctions and

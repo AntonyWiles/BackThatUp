@@ -27,7 +27,6 @@ version = "0.1.0"
 dependencies = [
  "btu-core",
  "btu-scan",
- "windows-sys",
 ]
 
 [[package]]
