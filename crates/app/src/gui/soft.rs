@@ -74,6 +74,9 @@ pub fn run(make_app: MakeApp) -> Result<(), String> {
     soft.error.map_or(Ok(()), Err)
 }
 
+/// Shortest time from one frame to the next that egui asked for itself.
+const MIN_FRAME: Duration = Duration::from_micros(16_667);
+
 /// Sent from any thread when egui wants a repaint at `0`.
 struct Wake(Instant);
 
@@ -221,9 +224,18 @@ impl Soft {
                     _ => {}
                 }
             }
-            if vo.repaint_delay == Duration::ZERO {
+            // "Repaint now" is capped at 60 frames a second, as vsync does
+            // for the GPU path: without it, anything that asks for a frame
+            // every frame (an animation) keeps a core busy drawing. Input
+            // still redraws at once; `bench_frames` wants frames back to back.
+            let delay = if app.benching() {
+                vo.repaint_delay
+            } else {
+                vo.repaint_delay.max(MIN_FRAME.saturating_sub(t0.elapsed()))
+            };
+            if delay == Duration::ZERO {
                 win.window.request_redraw();
-            } else if let Some(at) = Instant::now().checked_add(vo.repaint_delay) {
+            } else if let Some(at) = Instant::now().checked_add(delay) {
                 self.next_paint = Some(self.next_paint.map_or(at, |n| n.min(at)));
             }
         }

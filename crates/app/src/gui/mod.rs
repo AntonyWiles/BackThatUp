@@ -483,6 +483,11 @@ impl App {
         self.perf.ui_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 
+    /// `bench_frames` is running: frames should follow each other at once.
+    fn benching(&self) -> bool {
+        self.perf.bench_left > 0
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.poll_task();
@@ -516,7 +521,7 @@ impl App {
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(t) = &self.task {
-                    ui.spinner();
+                    busy_marker(ui);
                     let s = t.status.lock().expect("status lock").clone();
                     ui.label(format!("{} ({}s)", t.title, t.started.elapsed().as_secs()));
                     ui.weak(s);
@@ -842,6 +847,27 @@ fn read_log(repo: &std::path::Path) -> Result<String, String> {
         text.push_str(&std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?);
     }
     Ok(text)
+}
+
+/// "Working" indicator: a ring of dots that steps 4 times a second.
+///
+/// egui's `Spinner` asks for a new frame every frame. With no vsync (our
+/// software renderer) that redrew the window ~500 times a second during a
+/// backup and doubled the CPU the backup used.
+pub fn busy_marker(ui: &mut egui::Ui) {
+    const STEP: Duration = Duration::from_millis(250);
+    let size = ui.text_style_height(&egui::TextStyle::Body);
+    let (r, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let step = (ui.input(|i| i.time) / STEP.as_secs_f64()) as usize % 8;
+    let color = ui.visuals().strong_text_color();
+    for k in 0..8 {
+        let a = k as f32 * std::f32::consts::TAU / 8.0;
+        let p = r.center() + egui::vec2(a.cos(), a.sin()) * size * 0.36;
+        let lit = (step + 8 - k) % 8;
+        ui.painter()
+            .circle_filled(p, size * 0.09, color.gamma_multiply(1.0 - lit as f32 / 9.0));
+    }
+    ui.ctx().request_repaint_after(STEP);
 }
 
 /// A filled circle, for status colours (the built-in fonts have no bullet).
