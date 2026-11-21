@@ -20,11 +20,21 @@ if (($env:PATH -split ';') -notcontains $cargoBin) {
 
 # windows-sys imports DLL functions via raw-dylib, which needs dlltool. The one
 # bundled with the GNU toolchain can't run standalone, so point rustc at
-# llvm-mingw's instead. Only dlltool is used; linking stays with Rust's own
-# self-contained MinGW linker.
+# llvm-mingw's instead.
+#
+# Linking uses llvm-mingw's ld.lld (with Rust's own self-contained MinGW CRT
+# and libraries). Rust's bundled GNU ld mis-links the mix of llvm-dlltool
+# raw-dylib imports and the prebuilt windows-targets 0.52 import libraries
+# that the GUI crates pull in: the result crashed at startup with an
+# unpatched KERNEL32 import. lld handles both.
 $dlltool = Join-Path $tools 'llvm-mingw\bin\llvm-dlltool.exe'
+$lld = Join-Path $tools 'llvm-mingw\bin\ld.lld.exe'
 if (Test-Path $dlltool) {
     $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "-Cdlltool=$dlltool"
+}
+if (Test-Path $lld) {
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = $lld
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS += " -Clink-self-contained=yes"
 }
 
 # C dependencies (zstd) are compiled with llvm-mingw's clang, so no system

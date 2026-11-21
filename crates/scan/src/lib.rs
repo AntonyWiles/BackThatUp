@@ -1,6 +1,7 @@
 //! Drive listing, free space and folder-size scanning.
 
 pub mod drives;
+pub mod map;
 pub mod tree;
 
 /// Format a byte count as a short human-readable string (binary units).

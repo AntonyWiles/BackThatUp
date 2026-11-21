@@ -1,4 +1,7 @@
-//! `btu`: BackThatUp command-line entry point.
+//! `btu`: BackThatUp. With no arguments it opens the window; with a command
+//! it works as a command-line tool.
+
+mod gui;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -84,6 +87,7 @@ JOBS (saved backups that can run by themselves):
     --config FILE                   Use this job file instead of
                                     %ProgramData%\\BackThatUp\\config.json (or BTU_CONFIG)
 
+    gui                             Open the window (also what plain 'btu' does)
     version                         Print version
     help                            Show this help
 ";
@@ -102,7 +106,7 @@ fn main() -> ExitCode {
     let store = Store::new(config);
     let (cmd, rest) = match args.split_first() {
         Some((c, r)) => (c.as_str(), r),
-        None => ("help", &[][..]),
+        None => ("gui", &[][..]),
     };
     let result = match cmd {
         "help" | "-h" | "--help" => {
@@ -112,6 +116,10 @@ fn main() -> ExitCode {
         "version" | "-V" | "--version" => {
             println!("btu {}", env!("CARGO_PKG_VERSION"));
             Ok(())
+        }
+        "gui" => {
+            hide_own_console();
+            gui::run(store.clone())
         }
         "drives" => cmd_drives(),
         "scan" => Args::parse(rest, &["--top"], &[]).and_then(|a| cmd_scan(&a)),
@@ -1050,4 +1058,19 @@ fn cmd_agent(store: &Store) {
     runner::agent(store, &stop, &mut |m| {
         println!("{}  {m}", time::format(now_secs()))
     });
+}
+
+/// Started by double-clicking (the console was created just for us): hide
+/// it so only the window shows. Started from a terminal: leave it alone.
+fn hide_own_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut pids = [0u32; 4];
+    // SAFETY: the buffer is valid for 4 entries.
+    let n = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+    if n == 1 {
+        // SAFETY: detaching from our own console has no preconditions.
+        unsafe {
+            FreeConsole();
+        }
+    }
 }

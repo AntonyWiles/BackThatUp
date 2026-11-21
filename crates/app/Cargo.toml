@@ -9,3 +9,5 @@ publish.workspace = true
 btu-core = { version = "0.1.0", path = "../core" }
 btu-jobs = { path = "../jobs" }
 btu-scan = { path = "../scan" }
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wgpu", "clipboard"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_Console"] }
