@@ -22,7 +22,6 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use eframe::egui;
 use serde_json::{Value, json};
 
 use super::{App, Tab, clean, editor, job_health, map, now_secs, restore};

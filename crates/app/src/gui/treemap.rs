@@ -1,6 +1,6 @@
 //! Squarified treemap layout (Bruls, Huizing, van Wijk).
 
-use eframe::egui::{Rect, pos2, vec2};
+use egui::{Rect, pos2, vec2};
 
 /// Lay out `values` (largest first, all > 0) inside `r`. Returns one
 /// rectangle per value, in the same order.

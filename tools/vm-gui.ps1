@@ -1,5 +1,5 @@
-# Drive the GUI on the test-vm VM's desktop (the logged-in session), so the
-# window is tested there and never on the host.
+# Drive the GUI on the test-vm VM's desktop (the logged-in session), from the
+# old host. Not needed now the checkout lives in the VM: run btu.exe directly.
 #
 #     .\tools\vm-gui.ps1 -Start                  # copy btu.exe, open the window (with --api)
 #     .\tools\vm-gui.ps1 -Ctl state              # drive it through the control API ('btu ctl')

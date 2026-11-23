@@ -2,7 +2,7 @@
 //! per job and a jump to each job's schedule.
 
 use btu_core::time::Local;
-use eframe::egui::{self, Color32, RichText, Sense, Vec2};
+use egui::{self, Color32, RichText, Sense, Vec2};
 
 use super::editor::{self, Section};
 use super::style::{self, ACCENT, GREEN, MUTED, icon};

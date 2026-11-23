@@ -13,9 +13,9 @@
 
 use std::collections::HashMap;
 
-use eframe::egui::epaint::textures::TexturesDelta;
-use eframe::egui::epaint::{self, ClippedPrimitive, ImageData, Primitive, TextureId};
-use eframe::egui::{Color32, ColorImage, TextureFilter};
+use egui::epaint::textures::TexturesDelta;
+use egui::epaint::{self, ClippedPrimitive, ImageData, Primitive, TextureId};
+use egui::{Color32, ColorImage, TextureFilter};
 
 /// An image egui uploaded (fonts, icons), as premultiplied RGBA.
 struct Texture {
@@ -208,7 +208,7 @@ impl Band<'_> {
         let Some(tex) = textures.0.get(&mesh.texture_id) else {
             return;
         };
-        // Rounded like egui's wgpu renderer does for its scissor rectangle.
+        // Rounded the way egui's GPU renderers round their scissor rectangle.
         let r = |v: f32| (v * ppp).round() as i32;
         let clip = Clip {
             x0: r(clip.min.x).max(0),
@@ -336,7 +336,7 @@ impl Band<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::epaint::{Mesh, Rect, pos2};
+    use egui::epaint::{Mesh, Rect, pos2};
 
     /// A canvas with one white 1x1 texture (id Managed(0)), like egui's
     /// font atlas corner that flat shapes sample.

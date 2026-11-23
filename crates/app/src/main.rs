@@ -1,6 +1,7 @@
 //! `btu`: BackThatUp. With no arguments it opens the window; with a command
 //! it works as a command-line tool.
 
+mod applog;
 mod gui;
 
 use std::io::Write;
@@ -139,6 +140,7 @@ fn main() -> ExitCode {
         config = Some(PathBuf::from(args.remove(i + 1)));
         args.remove(i);
     }
+    applog::install_panic_hook();
     let store = Store::new(config);
     let (cmd, rest) = match args.split_first() {
         Some((c, r)) => (c.as_str(), r),
@@ -155,7 +157,13 @@ fn main() -> ExitCode {
         }
         "gui" => Args::parse(rest, &[], &["--api"]).and_then(|a| {
             hide_own_console();
-            gui::run(store.clone(), a.flag("--api"))
+            applog::log(&format!("window starting: btu {}", env!("CARGO_PKG_VERSION")));
+            let r = gui::run(store.clone(), a.flag("--api"));
+            applog::log(&match &r {
+                Ok(()) => "window closed normally".to_string(),
+                Err(e) => format!("window stopped with an error: {e}"),
+            });
+            r
         }),
         "ctl" => cmd_ctl(&store, rest),
         "drives" => cmd_drives(),
@@ -209,6 +217,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            applog::log(&format!("`btu {cmd}` failed: {e}"));
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }

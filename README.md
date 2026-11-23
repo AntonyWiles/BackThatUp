@@ -139,9 +139,8 @@ edit in the middle of a large file stores roughly one new chunk.
    list, a week view of every job's schedule, folder picker, restore browser
    (restore, test restore, verify), PC map treemap, log viewer, and a
    control API for scripting it. It uses Windows' own Segoe UI font and
-   Fluent icons. Where there is no GPU (VMs, Remote Desktop) it draws itself
-   on the CPU instead of going through Windows' software rasterizer, which
-   is many times slower.
+   Fluent icons. It draws itself on the CPU and never uses the GPU, so it
+   needs no graphics driver and is fast in VMs and over Remote Desktop.
 7. **Disk cleanup** *(done)*: temp files, crash dumps, thumbnail and browser
    caches, Windows Update downloads, old logs, recycle bin; previewed with
    sizes, then deleted only from those places, leaving in-use files alone.
@@ -260,12 +259,16 @@ types (`skip_types`, which match files only, never folders), ignore rules
 and the shared skip list. In the window this is the tree in a job's Files
 section: tick a folder to take it with everything in it, untick what to
 leave out, and tick a file deep inside an unticked folder to take just that
-file. Each source only uses the skips that are inside it. The Skip section
-shows everything a job leaves out, with ready-made file types (videos, disk
-images, archives...), folders (`node_modules`, `.git`...) and junk files to
-click or drag across, the file types found in the job's own folders sorted
-by size, and folders dropped straight from Explorer. The Skip list page
-edits the shared list the same way and saves each change at once.
+file. Each source only uses the skips that are inside it. The Exclusions
+section shows the job's own folders as a tree: click a box to leave that
+folder or file out (a red cross; a red dash means part of it is left out),
+click it again to back it up again. Beside the tree is everything the job
+leaves out (click an excluded path to find it in the tree), with ready-made
+file types (videos, disk images, archives...), folders (`node_modules`,
+`.git`...) and junk files to click or drag across, the file types found in
+the job's own folders sorted by size, and folders dropped straight from
+Explorer. The Shared exclusions page edits the shared list the same way and
+saves each change at once.
 
 Mirror and sync move files they replace or delete into `.btu-deleted\<time>\`
 in that folder (unless `--no-keep-deleted`), so a mistake can be undone.
@@ -322,7 +325,7 @@ btu gui --api                           ...and let scripts drive it with 'btu ct
 btu ctl help                            list the API commands
 btu ctl state                           tab, running task, jobs and health, restore and map state (JSON)
 btu ctl run_job name=docs               then 'btu ctl wait' until it finishes
-btu ctl editor_open name=docs section=skip
+btu ctl editor_open name=docs section=exclusions
 btu ctl shared_set types=iso,tmp exclude=node_modules/ max_size=4GiB
 btu ctl drop_files paths=C:\Users\me\Downloads   as if dropped from Explorer
 btu ctl restore_open repo=E:\Backups\repo
@@ -336,48 +339,32 @@ open. Requests run through the same code as the buttons. The protocol is one
 JSON object per line: `{"token":"...","cmd":"tab","tab":"restore"}` gets back
 `{"ok":true,"result":"restore"}`.
 
-Tested so far: 1,816 files (56 MiB) on the host and 23,406 files (1.4 GiB) on
-test-vm were backed up, re-backed-up with nothing changed, fully verified,
+Tested so far: 1,816 files (56 MiB) on the old host and 23,406 files (1.4 GiB)
+on the test-vm VM were backed up, re-backed-up with nothing changed, fully verified,
 restored, and compared file by file with SHA-256: no differences.
 
 ## Testing
 
-- **Throwaway VM first**: everything is developed and tested on the `test-vm`
-  Hyper-V VM. Anything that writes to disks, takes snapshots, deletes files or
-  restores images runs there before it ever runs on a real machine.
-  `tools\vm.ps1` copies the release build there over SSH and runs it:
+- **In a throwaway VM**: this checkout now lives in the VM itself
+  (`test-bed`), moved off the host, so everything is built, run and tested
+  right here. Anything that writes to disks, takes snapshots, deletes files or
+  restores images runs in a VM before it ever runs on a real machine. Open the
+  window and drive it directly:
   ```powershell
-  .\tools\vm.ps1 drives
-  .\tools\vm.ps1 scan C:\Windows --top 10
-  .\tools\vm.ps1 -Shell 'Get-Volume'     # any PowerShell command on the VM
+  .\target\debug\btu.exe gui --api
+  .\target\debug\btu.exe ctl editor_open name=docs section=exclusions
+  .\target\debug\btu.exe ctl screenshot path=C:\BackThatUp\scratch\shot.png
   ```
-  The VM needs OpenSSH Server with this host's key in
-  `C:\ProgramData\ssh\administrators_authorized_keys`, and port 22 open to the LAN.
-  `tools\vm-test.ps1` builds the test executables here and runs them there.
-  `tools\vm-gui.ps1` opens the window on the VM's desktop and drives it:
-  ```powershell
-  .\tools\vm-gui.ps1 -Start                       # copy the build, open the window with --api
-  .\tools\vm-gui.ps1 -Ctl run_job,name=docs       # any 'btu ctl' command
-  .\tools\vm-gui.ps1 -Ctl screenshot -Shot dash   # saved to scratch\vm-dash.png
-  ```
-  **VM link**: the VM writes logs straight into `vmlink\test-vm\` here
-  (git-ignored), through a hidden share that only a dedicated local account
-  (`btu-vm`, in no groups) can use, only for that folder, and only from the
-  VM's address. `tools\vmlink-setup.ps1` sets it up (once, elevated);
-  `tools\vmlink-vm.ps1` sets up the VM end. Then long runs don't hold an SSH
-  session open:
-  ```powershell
-  .\tools\vm-run.ps1 -Name preview clean --top 3   # starts on the VM and returns at once
-  .\tools\vm-run.ps1 -Name t -Shell 'C:\btu\tests\clean-*.exe'
-  .\tools\vm-log.ps1 preview                       # follow vmlink\test-vm\logs\preview.log live
-  ```
-  Each log ends with `=== exit N`; `vm-log.ps1` exits with N.
-  **Repository share**: `tools\vmrepo-setup.ps1` (once, elevated, after
-  vmlink-setup) shares this folder to the same account as `btu-repo$`, with
-  `.tools\` denied, so work can be done inside the VM on this checkout
-  without cloning it. The VM keeps its own toolchain and build output on its
-  own disk (`BTU_TOOLS=C:\btu\.tools`, `CARGO_TARGET_DIR=C:\btu\target`).
-- **Then the host**, once a feature has passed on the VM and the owner says so.
+  Set `BTU_CONFIG` to a copy of the job file to try things without touching
+  the real jobs.
+- **Old host-to-VM scripts**: `tools\vm.ps1`, `vm-test.ps1`, `vm-gui.ps1`,
+  `vm-run.ps1`, `vm-log.ps1` and the `vmlink-*` / `vmrepo-setup.ps1` setup
+  scripts are from when the code lived on the host and drove the `test-vm` VM
+  over SSH (release build copied to `C:\btu`, logs written back into
+  `vmlink\test-vm\` through a hidden share, the checkout shared to the VM as
+  `btu-repo$`). They are not needed when working inside the VM.
+- **Then a real machine**, once a feature has passed in the VM and the owner
+  says so.
 - Destructive tests (cleanup, mirror deletions, image restore) refuse to run
   against a system drive unless explicitly forced.
 

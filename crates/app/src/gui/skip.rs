@@ -8,7 +8,7 @@
 use btu_core::Ignore;
 use btu_jobs::typescan::TypeStat;
 use btu_scan::human_bytes;
-use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
+use egui::{self, Color32, Margin, RichText, Stroke, Vec2};
 
 use super::picker::{self, Picker, Target};
 use super::style::{self, ACCENT, MUTED, RED, icon};
@@ -219,7 +219,7 @@ impl Edit {
     pub fn check(&self) -> Result<(), String> {
         for r in &self.rules {
             if let Some(p) = r.problem() {
-                return Err(format!("Skip: {p}"));
+                return Err(format!("Exclusion: {p}"));
             }
         }
         Ok(())
@@ -292,7 +292,11 @@ struct RemoveDrag(Item);
 /// What the caller has to do after this frame.
 pub enum Act {
     AddPath(String),
+    /// Back a path up (true) or exclude it (false), from the tree.
+    Set(String, bool),
     RemovePath(String),
+    /// Show an excluded path in the tree.
+    Reveal(String),
     /// Look for the file types in the job's folders.
     Scan,
     /// Open the shared list.
@@ -303,6 +307,9 @@ pub enum Act {
 pub struct Ctx<'a> {
     /// Skipped folders and files (full paths).
     pub paths: &'a [String],
+    /// A job's file tree, the same one as in the Files section. When given
+    /// it is shown for choosing what to exclude; otherwise a plain list.
+    pub tree: Option<(&'a mut super::files::Tree, &'a btu_jobs::selection::Selection)>,
     /// A job's "use the shared list" switch, and how many things it holds.
     pub shared: Option<(&'a mut bool, usize)>,
     /// File types found by the last scan.
@@ -320,21 +327,98 @@ pub fn show(ui: &mut egui::Ui, e: &mut Edit, cx: Ctx) -> Vec<Act> {
     let mut acts = Vec::new();
     let h = ui.available_height();
     let gap = 12.0;
+    let has_tree = cx.tree.is_some();
     let left_w = ((ui.available_width() - gap) * 0.52).max(420.0);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        ui.allocate_ui_with_layout(
-            Vec2::new(left_w, h),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| skipped(ui, e, cx.paths, cx.shared, cx.picker, cx.target, cx.start, h, &mut acts),
-        );
-        ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), h),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| ready_made(ui, e, cx.found, cx.scanning, cx.scan_label, h, &mut acts),
-        );
+        if let Some((tree, sel)) = cx.tree {
+            // The job's folders on the left; the list and ready-made on the right.
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| tree_card(ui, tree, sel, h, &mut acts),
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = gap;
+                    let top = ((h - gap) * 0.5).floor();
+                    let w = ui.available_width();
+                    ui.allocate_ui(Vec2::new(w, top), |ui| {
+                        skipped(ui, e, cx.paths, has_tree, cx.shared, cx.picker, cx.target, cx.start, top + 30.0, &mut acts)
+                    });
+                    let rest = ui.available_height();
+                    ui.allocate_ui(Vec2::new(w, rest), |ui| {
+                        ready_made(ui, e, cx.found, cx.scanning, cx.scan_label, rest, &mut acts)
+                    });
+                },
+            );
+        } else {
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| skipped(ui, e, cx.paths, has_tree, cx.shared, cx.picker, cx.target, cx.start, h, &mut acts),
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| ready_made(ui, e, cx.found, cx.scanning, cx.scan_label, h, &mut acts),
+            );
+        }
     });
     acts
+}
+
+/// The job's folders as a tree, for ticking what to leave out.
+fn tree_card(
+    ui: &mut egui::Ui,
+    tree: &mut super::files::Tree,
+    sel: &btu_jobs::selection::Selection,
+    h: f32,
+    acts: &mut Vec<Act>,
+) {
+    use btu_jobs::selection::Check;
+    use super::files;
+    style::card_frame().show(ui, |ui| {
+        ui.set_min_height(h - 30.0);
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            style::title(ui, icon::FOLDER, "Folders and files");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if style::icon_button(ui, icon::REFRESH, "Read the folders again").clicked() {
+                    tree.refresh();
+                }
+                style::switch_row(ui, &mut tree.show_files, icon::FILE, "Show files");
+            });
+        });
+        ui.horizontal(|ui| {
+            for (c, t) in [
+                (Check::Off, "Excluded"),
+                (Check::Partial, "Partly"),
+                (Check::On, "Backed up"),
+            ] {
+                files::excl_box(ui, c, false);
+                ui.label(RichText::new(t).color(MUTED).size(13.0));
+                ui.add_space(6.0);
+            }
+        });
+        ui.add_space(4.0);
+        if sel.sources.is_empty() {
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("This job backs up nothing yet. Choose folders in Files first.")
+                        .color(MUTED),
+                );
+            });
+            return;
+        }
+        for a in tree.show(ui, sel, true) {
+            let files::Action::Set(p, on) = a;
+            acts.push(Act::Set(p, on));
+        }
+    });
 }
 
 /// The left side: everything that is skipped now.
@@ -343,6 +427,7 @@ fn skipped(
     ui: &mut egui::Ui,
     e: &mut Edit,
     paths: &[String],
+    has_tree: bool,
     shared: Option<(&mut bool, usize)>,
     pick: &mut Option<Picker>,
     target: Target,
@@ -360,7 +445,7 @@ fn skipped(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    style::title(ui, icon::BLOCK, "Skipped");
+                    style::title(ui, icon::BLOCK, "Excluded");
                     style::badge(
                         ui,
                         &(e.count() + paths.len()).to_string(),
@@ -377,7 +462,7 @@ fn skipped(
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                style::switch_row(ui, on, icon::COPY, "Shared skip list");
+                                style::switch_row(ui, on, icon::COPY, "Shared exclusions");
                                 style::badge(ui, &n.to_string(), MUTED, style::SURFACE2);
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -430,6 +515,9 @@ fn skipped(
 
                 // Folders and files.
                 group(ui, icon::FOLDER, "Folders and files");
+                if paths.is_empty() && has_tree {
+                    ui.label(RichText::new("None. Tick them in the tree.").color(MUTED));
+                }
                 for p in paths {
                     ui.horizontal(|ui| {
                         let is_file = std::path::Path::new(p)
@@ -437,9 +525,20 @@ fn skipped(
                             .is_some_and(|n| n.to_string_lossy().contains('.'));
                         ui.label(
                             RichText::new(if is_file { icon::FILE } else { icon::FOLDER })
-                                .color(style::AMBER),
+                                .color(RED),
                         );
-                        ui.label(RichText::new(p).monospace());
+                        let text = RichText::new(p).monospace();
+                        if has_tree {
+                            if ui
+                                .add(egui::Label::new(text).sense(egui::Sense::click()))
+                                .on_hover_text("Show it in the tree")
+                                .clicked()
+                            {
+                                acts.push(Act::Reveal(p.clone()));
+                            }
+                        } else {
+                            ui.label(text);
+                        }
                         if style::icon_button(ui, icon::CLOSE, "Back it up again").clicked() {
                             acts.push(Act::RemovePath(p.clone()));
                         }
@@ -508,7 +607,7 @@ fn skipped(
                 // Size.
                 group(ui, icon::RULER, "Size");
                 ui.horizontal(|ui| {
-                    style::switch_row(ui, &mut e.size_on, "", "Skip files bigger than");
+                    style::switch_row(ui, &mut e.size_on, "", "Exclude files bigger than");
                     ui.add_enabled_ui(e.size_on, |ui| {
                         ui.add(
                             egui::DragValue::new(&mut e.size)
@@ -547,7 +646,7 @@ fn skipped(
         p.text(
             r.center(),
             egui::Align2::CENTER_CENTER,
-            style::label(icon::DOWN, "Drop to skip"),
+            style::label(icon::DOWN, "Drop to exclude"),
             egui::FontId::new(22.0, style::semibold()),
             Color32::WHITE,
         );
@@ -584,7 +683,7 @@ fn ready_made(
                     ui.horizontal(|ui| {
                         let mut a = all;
                         if style::switch(ui, &mut a)
-                            .on_hover_text(if all { "Back them all up" } else { "Skip them all" })
+                            .on_hover_text(if all { "Back them all up" } else { "Exclude them all" })
                             .clicked()
                         {
                             for x in *exts {

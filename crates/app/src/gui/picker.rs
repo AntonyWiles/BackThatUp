@@ -8,7 +8,6 @@
 use std::path::{Path, PathBuf};
 
 use btu_scan::{drives, human_bytes};
-use eframe::egui;
 
 use super::style::{self, icon};
 

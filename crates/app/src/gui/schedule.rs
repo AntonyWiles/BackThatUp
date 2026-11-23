@@ -4,7 +4,7 @@
 
 use btu_core::time::Local;
 use btu_jobs::schedule::{Schedule, Window};
-use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
+use egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 
 use super::style::{self, ACCENT, BORDER, FIELD, MUTED, SURFACE2, icon};
 

@@ -8,7 +8,7 @@ use std::path::Path;
 
 use btu_jobs::selection::{Check, Selection, norm};
 use btu_scan::{drives, human_bytes};
-use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
+use egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 
 use super::style::{self, ACCENT, MUTED, icon};
 
@@ -62,6 +62,8 @@ pub struct Tree {
     cache: HashMap<String, Listing>,
     drives: Vec<drives::Drive>,
     pub show_files: bool,
+    /// Scroll to this folder the next time the tree is drawn.
+    scroll_to: Option<String>,
 }
 
 /// What the user did in the tree this frame.
@@ -71,6 +73,8 @@ pub enum Action {
 
 enum Row<'a> {
     Drive(&'a drives::Drive, String),
+    /// A folder the job backs up, at the top of the exclusions tree.
+    Root(&'a str),
     Dir(usize, &'a str, &'a str),
     File(usize, &'a str, &'a str, u64),
     Note(usize, String),
@@ -84,6 +88,7 @@ impl Tree {
 
     /// Open the folders down to each source, so the selection is in view.
     pub fn reveal(&mut self, sel: &Selection) {
+        self.scroll_to = sel.sources.first().map(|s| norm(s).to_lowercase());
         for s in &sel.sources {
             let mut p = Path::new(s);
             while let Some(parent) = p.parent() {
@@ -91,6 +96,29 @@ impl Tree {
                     .insert(norm(&parent.to_string_lossy()).to_lowercase());
                 p = parent;
             }
+        }
+    }
+
+    /// Open each source itself (the exclusions tree starts at them).
+    pub fn open_sources(&mut self, sel: &Selection) {
+        for s in &sel.sources {
+            self.open.insert(norm(s).to_lowercase());
+        }
+    }
+
+    /// Open the folders down to `path` and scroll to it.
+    pub fn reveal_path(&mut self, path: &str) {
+        let p = norm(path);
+        self.scroll_to = Some(p.to_lowercase());
+        let mut cur = Path::new(&p);
+        while let Some(parent) = cur.parent() {
+            self.open
+                .insert(norm(&parent.to_string_lossy()).to_lowercase());
+            cur = parent;
+        }
+        // A file only shows when files are shown.
+        if std::fs::metadata(&p).is_ok_and(|m| m.is_file()) {
+            self.show_files = true;
         }
     }
 
@@ -103,12 +131,15 @@ impl Tree {
         }
     }
 
-    fn ensure_read(&mut self) {
+    /// Read every open folder reachable from `roots` (the drives when None).
+    fn ensure_read(&mut self, roots: Option<&[String]>) {
         if self.drives.is_empty() {
             self.drives = drives::list();
         }
-        // Read every open folder that is reachable from a drive.
-        let mut todo: Vec<String> = self.drives.iter().map(|d| norm(&d.root)).collect();
+        let mut todo: Vec<String> = match roots {
+            Some(r) => r.iter().map(|s| norm(s)).collect(),
+            None => self.drives.iter().map(|d| norm(&d.root)).collect(),
+        };
         while let Some(dir) = todo.pop() {
             let key = dir.to_lowercase();
             if !self.open.contains(&key) {
@@ -119,8 +150,18 @@ impl Tree {
         }
     }
 
-    fn rows(&self) -> Vec<Row<'_>> {
+    fn rows<'a>(&'a self, roots: Option<&'a [String]>) -> Vec<Row<'a>> {
         let mut rows = Vec::new();
+        if let Some(roots) = roots {
+            for s in roots {
+                let key = norm(s).to_lowercase();
+                rows.push(Row::Root(s));
+                if self.open.contains(&key) {
+                    self.push_children(&key, 1, &mut rows);
+                }
+            }
+            return rows;
+        }
         for d in &self.drives {
             let root = norm(&d.root);
             let key = root.to_lowercase();
@@ -154,15 +195,34 @@ impl Tree {
     }
 
     /// Draw the tree, filling the space it is given.
-    pub fn show(&mut self, ui: &mut egui::Ui, sel: &Selection) -> Vec<Action> {
-        self.ensure_read();
+    ///
+    /// With `exclusions` the tree starts at the job's own folders and the
+    /// boxes show what is left out: a red cross is excluded, a red dash is
+    /// partly excluded, an empty box is backed up.
+    pub fn show(&mut self, ui: &mut egui::Ui, sel: &Selection, exclusions: bool) -> Vec<Action> {
+        let roots = exclusions.then_some(sel.sources.as_slice());
+        self.ensure_read(roots);
         let mut actions = Vec::new();
         let mut toggle_open: Option<String> = None;
         let row_h = ui.spacing().interact_size.y;
-        let rows = self.rows();
-        egui::ScrollArea::vertical()
-            .id_salt("file_tree")
-            .auto_shrink([false, false])
+        let scroll_to = self.scroll_to.take();
+        let rows = self.rows(roots);
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt(if exclusions { "excl_tree" } else { "file_tree" })
+            .auto_shrink([false, false]);
+        if let Some(target) = scroll_to {
+            let at = rows.iter().position(|r| match r {
+                Row::Root(full) | Row::Dir(_, _, full) | Row::File(_, _, full, _) => {
+                    full.to_lowercase() == target
+                }
+                _ => false,
+            });
+            if let Some(i) = at {
+                let step = row_h + ui.spacing().item_spacing.y;
+                area = area.vertical_scroll_offset((i as f32 - 2.0).max(0.0) * step);
+            }
+        }
+        area
             .show_rows(ui, row_h, rows.len(), |ui, range| {
                 for row in &rows[range] {
                     ui.horizontal(|ui| {
@@ -187,6 +247,7 @@ impl Tree {
                                 );
                                 (0, root.as_str(), RichText::new(label).strong(), true)
                             }
+                            Row::Root(full) => (0, *full, RichText::new(*full).strong(), true),
                             Row::Dir(depth, name, full) => (*depth, *full, RichText::new(*name), true),
                             Row::File(depth, name, full, size) => (
                                 *depth,
@@ -210,22 +271,41 @@ impl Tree {
                             ui.add_space(18.0);
                         }
                         let state = sel.check(path);
-                        let m = match state {
-                            Check::On => Mark::On,
-                            Check::Partial => Mark::Partial,
-                            Check::Off => Mark::Off,
-                        };
-                        if tick_box(ui, m, true).clicked() {
-                            // Part-ticked becomes fully ticked.
-                            actions.push(Action::Set(path.to_string(), state != Check::On));
+                        if exclusions {
+                            if let Row::Root(_) = row {
+                                // The folder itself is chosen in Files.
+                                ui.add_space(18.0);
+                            } else {
+                                let r = excl_box(ui, state, true).on_hover_text(match state {
+                                    Check::On => "Backed up. Click to exclude it.",
+                                    Check::Partial => "Partly excluded. Click to back it all up.",
+                                    Check::Off => "Excluded. Click to back it up again.",
+                                });
+                                if r.clicked() {
+                                    // Excluded or part-excluded: back it up again; else exclude it.
+                                    actions.push(Action::Set(path.to_string(), state != Check::On));
+                                }
+                            }
+                        } else {
+                            let m = match state {
+                                Check::On => Mark::On,
+                                Check::Partial => Mark::Partial,
+                                Check::Off => Mark::Off,
+                            };
+                            if tick_box(ui, m, true).clicked() {
+                                // Part-ticked becomes fully ticked.
+                                actions.push(Action::Set(path.to_string(), state != Check::On));
+                            }
                         }
                         let (ic, color) = match row {
                             Row::Drive(..) => (icon::DRIVE, MUTED),
+                            Row::Root(_) => (icon::FOLDER, AMBER),
                             Row::File(..) => (icon::FILE, MUTED),
                             _ => (icon::FOLDER, if state == Check::Off { MUTED } else { AMBER }),
                         };
                         ui.label(RichText::new(ic).color(color));
                         let text = match state {
+                            Check::Off if exclusions => label.color(MUTED).strikethrough(),
                             Check::Off => label.color(ui.visuals().weak_text_color()),
                             _ => label,
                         };
@@ -312,6 +392,42 @@ pub fn tick_box(ui: &mut egui::Ui, m: Mark, interactive: bool) -> egui::Response
             if m == Mark::On {
                 p.line_segment([at(0.24, 0.52), at(0.43, 0.70)], st);
                 p.line_segment([at(0.43, 0.70), at(0.77, 0.32)], st);
+            } else {
+                p.line_segment([at(0.26, 0.5), at(0.74, 0.5)], st);
+            }
+        }
+    }
+    resp
+}
+
+/// An exclusion box for a path whose backup state is `c`: a red cross when it
+/// is left out (`Off`), a red dash when part of it is, empty when backed up.
+pub fn excl_box(ui: &mut egui::Ui, c: Check, interactive: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(
+        Vec2::splat(18.0),
+        if interactive { Sense::click() } else { Sense::hover() },
+    );
+    let p = ui.painter();
+    let b = r.shrink(1.0);
+    let hover = interactive && resp.hovered();
+    let at = |x: f32, y: f32| egui::pos2(b.left() + b.width() * x, b.top() + b.height() * y);
+    let st = Stroke::new(2.0, Color32::WHITE);
+    match c {
+        Check::On => {
+            p.rect(
+                b,
+                4,
+                style::FIELD,
+                Stroke::new(1.5, if hover { style::RED } else { Color32::from_gray(110) }),
+                egui::StrokeKind::Inside,
+            );
+        }
+        Check::Off | Check::Partial => {
+            let fill = if hover { Color32::from_rgb(250, 120, 110) } else { style::RED };
+            p.rect_filled(b, 4, fill);
+            if c == Check::Off {
+                p.line_segment([at(0.3, 0.3), at(0.7, 0.7)], st);
+                p.line_segment([at(0.7, 0.3), at(0.3, 0.7)], st);
             } else {
                 p.line_segment([at(0.26, 0.5), at(0.74, 0.5)], st);
             }

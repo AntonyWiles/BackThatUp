@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use btu_scan::human_bytes;
 use btu_scan::map::{self, Category, Node, ScanProgress};
-use eframe::egui::{self, Color32, FontId, Rect, Sense, Stroke, StrokeKind};
+use egui::{self, Color32, FontId, Rect, Sense, Stroke, StrokeKind};
 
 use super::treemap::squarify;
 use super::{App, Done, PickTarget, picker};

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use btu_clean::{Preview, Report, display, known_rules};
 use btu_scan::human_bytes;
-use eframe::egui::{self, Color32, RichText};
+use egui::{self, Color32, RichText};
 
 use super::{App, Done};
 

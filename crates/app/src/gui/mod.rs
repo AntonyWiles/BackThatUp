@@ -27,8 +27,7 @@ use btu_core::time;
 use btu_jobs::{Config, Job, Schedule, State, Store, TypeStat, runner};
 use btu_scan::map::{Node, ScanProgress};
 use btu_scan::{drives, human_bytes};
-use eframe::egui::{self, Color32, Margin, RichText, Sense, Stroke};
-use winit::event_loop::ActiveEventLoop;
+use egui::{self, Color32, Margin, RichText, Sense, Stroke};
 
 pub use picker::Target as PickTarget;
 use style::{ACCENT, ACCENT_BG, AMBER, GREEN, MUTED, RED, SURFACE, icon};
@@ -40,113 +39,14 @@ pub const MIN_SIZE: [f32; 2] = [1200.0, 720.0];
 
 /// Open the window. With `api`, also serve the control API (see `api.rs`).
 ///
-/// Draws with the GPU through wgpu, unless the only adapter wgpu finds is a
-/// software one (VMs, Remote Desktop): then egui is drawn on the CPU by our
-/// own renderer (`soft.rs`), which is many times faster there.
-/// `BTU_RENDERER=software` or `=gpu` overrides the choice.
+/// egui is drawn on the CPU by our own renderer (`soft.rs`, `raster.rs`);
+/// no GPU is used.
 pub fn run(store: Store, api: bool) -> Result<(), String> {
-    let software = match std::env::var("BTU_RENDERER").as_deref() {
-        Ok("software") => Some("BTU_RENDERER=software".to_string()),
-        Ok("gpu") => None,
-        _ => soft::wgpu_is_software(),
-    };
-    if let Some(why) = software {
-        return soft::run(Box::new(move |ctx| {
-            let mut app = App::new(store, ctx, api);
-            app.perf.renderer = format!("software, drawn by btu (instead of: {why})");
-            app
-        }));
-    }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("BackThatUp")
-            .with_inner_size(DEFAULT_SIZE)
-            .with_min_inner_size(MIN_SIZE),
-        ..Default::default()
-    };
-    let event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event()
-        .build()
-        .map_err(|e| e.to_string())?;
-    let eframe_app = eframe::create_native(
-        "BackThatUp",
-        options,
-        Box::new(move |cc| {
-            let mut app = App::new(store, &cc.egui_ctx, api);
-            app.perf.renderer = cc
-                .wgpu_render_state
-                .as_ref()
-                .map(|rs| {
-                    let i = rs.adapter.get_info();
-                    format!("{} ({:?}, {:?})", i.name, i.backend, i.device_type)
-                })
-                .unwrap_or_default();
-            Ok(Box::new(app))
-        }),
-        &event_loop,
-    );
-    event_loop
-        .run_app(&mut NoRepaintOnMove(eframe_app))
-        .map_err(|e| e.to_string())
-}
-
-/// Passes every event to eframe except "the window moved".
-///
-/// egui repaints on every move, and on Windows eframe paints right inside the
-/// event handler, so the window can't move again until the frame is drawn.
-/// Without a GPU (a VM, Remote Desktop) Windows draws in software and each
-/// frame takes 25-150 ms, so dragging the window crawled. Moving a window
-/// doesn't change what is in it (the desktop compositor moves the picture),
-/// so there is nothing to repaint.
-struct NoRepaintOnMove<'a>(eframe::EframeWinitApplication<'a>);
-
-impl winit::application::ApplicationHandler<eframe::UserEvent> for NoRepaintOnMove<'_> {
-    fn new_events(&mut self, el: &ActiveEventLoop, cause: winit::event::StartCause) {
-        self.0.new_events(el, cause);
-    }
-
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        self.0.resumed(el);
-    }
-
-    fn user_event(&mut self, el: &ActiveEventLoop, event: eframe::UserEvent) {
-        self.0.user_event(el, event);
-    }
-
-    fn window_event(
-        &mut self,
-        el: &ActiveEventLoop,
-        id: winit::window::WindowId,
-        event: winit::event::WindowEvent,
-    ) {
-        if !matches!(event, winit::event::WindowEvent::Moved(_)) {
-            self.0.window_event(el, id, event);
-        }
-    }
-
-    fn device_event(
-        &mut self,
-        el: &ActiveEventLoop,
-        id: winit::event::DeviceId,
-        event: winit::event::DeviceEvent,
-    ) {
-        self.0.device_event(el, id, event);
-    }
-
-    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        self.0.about_to_wait(el);
-    }
-
-    fn suspended(&mut self, el: &ActiveEventLoop) {
-        self.0.suspended(el);
-    }
-
-    fn exiting(&mut self, el: &ActiveEventLoop) {
-        self.0.exiting(el);
-    }
-
-    fn memory_warning(&mut self, el: &ActiveEventLoop) {
-        self.0.memory_warning(el);
-    }
+    soft::run(Box::new(move |ctx| {
+        let mut app = App::new(store, ctx, api);
+        app.perf.renderer = "software, drawn by btu".into();
+        app
+    }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -223,14 +123,11 @@ pub struct App {
 /// How expensive drawing is, for the control API.
 #[derive(Default)]
 struct Perf {
-    /// GPU adapter wgpu picked (a software one makes every frame slow).
+    /// How the window is drawn.
     renderer: String,
     /// Our own UI code in the last frame.
     ui_ms: f32,
-    /// The renderer's cost for the previous frame. With wgpu this is
-    /// eframe's CPU figure, which leaves out the GPU (or software
-    /// rasterizer) and can be far below the real cost; with our software
-    /// renderer it is the whole frame, drawing and showing included.
+    /// The previous frame's whole cost, drawing and showing included.
     frame_ms: f32,
     frames: u64,
     /// `bench_frames`: frames still to draw back to back.
@@ -488,11 +385,8 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.frame(ui, frame.info().cpu_usage.unwrap_or(0.0) * 1000.0);
-    }
-
+impl App {
+    /// The window is closing.
     fn on_exit(&mut self) {
         if let Some((stop, _)) = &self.agent {
             stop.store(true, Ordering::Relaxed);
@@ -501,8 +395,8 @@ impl eframe::App for App {
 }
 
 impl App {
-    /// One frame, for either renderer. `frame_ms` is what the previous
-    /// frame cost the renderer, for the control API.
+    /// One frame. `frame_ms` is what the previous frame cost, for the
+    /// control API.
     fn frame(&mut self, ui: &mut egui::Ui, frame_ms: f32) {
         let t0 = Instant::now();
         self.perf.frame_ms = frame_ms;
@@ -619,7 +513,7 @@ impl App {
                 for (t, ic, label) in [
                     (Tab::Dashboard, icon::HOME, "Home"),
                     (Tab::Jobs, icon::LIBRARY, "Jobs"),
-                    (Tab::Skip, icon::BLOCK, "Skip list"),
+                    (Tab::Skip, icon::BLOCK, "Shared exclusions"),
                     (Tab::Schedule, icon::CALENDAR, "Schedule"),
                     (Tab::Restore, icon::HISTORY, "Restore"),
                     (Tab::Map, icon::LAYERS, "PC map"),
@@ -840,7 +734,7 @@ impl App {
                         if n > 0 {
                             style::badge(
                                 ui,
-                                &style::label(icon::BLOCK, &format!("{n} skipped")),
+                                &style::label(icon::BLOCK, &format!("{n} excluded")),
                                 MUTED,
                                 style::SURFACE2,
                             );

@@ -1,19 +1,17 @@
-//! Software rendering: egui drawn on the CPU (`raster.rs`) and shown with
-//! softbuffer, for machines where wgpu has no GPU to use.
+//! The window: egui drawn on the CPU (`raster.rs`) and shown with
+//! softbuffer. This is the only renderer; no GPU is used.
 //!
-//! Without a GPU, as in a VM or over Remote Desktop, wgpu falls back to
-//! Microsoft's software rasterizer (WARP). Measured on the test VM over
-//! Remote Desktop it took 50-95 ms per frame with ~10 cores busy, so
-//! anything that animates or follows the mouse (dragging a window inside
-//! ours) stuttered. Drawing egui's few thousand triangles ourselves and
-//! handing Windows a finished bitmap is far cheaper.
+//! It began as the fallback for machines without a GPU, where wgpu fell
+//! back to Microsoft's software rasterizer (WARP): measured on the test VM
+//! over Remote Desktop that took 50-95 ms per frame with ~10 cores busy.
+//! Drawing egui's few thousand triangles ourselves and handing Windows a
+//! finished bitmap is far cheaper, and needs no graphics driver at all.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::App as _;
-use eframe::egui::{self, ViewportCommand, ViewportId, ViewportInfo};
+use egui::{self, ViewportCommand, ViewportId, ViewportInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -22,32 +20,6 @@ use winit::window::{Window, WindowId};
 
 use super::raster::{self, Canvas, Textures};
 use super::App;
-
-/// If wgpu would draw on the CPU here, why (the adapter it would use).
-pub fn wgpu_is_software() -> Option<String> {
-    use eframe::wgpu;
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    match block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
-        Ok(a) => {
-            let info = a.get_info();
-            (info.device_type == wgpu::DeviceType::Cpu).then_some(info.name)
-        }
-        Err(e) => Some(format!("no graphics adapter ({e})")),
-    }
-}
-
-/// wgpu's native futures are ready at once; no executor needed.
-fn block_on<F: std::future::Future>(f: F) -> F::Output {
-    let mut f = std::pin::pin!(f);
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    loop {
-        if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
-            return v;
-        }
-        std::thread::yield_now();
-    }
-}
 
 type MakeApp = Box<dyn FnOnce(&egui::Context) -> App>;
 
@@ -164,7 +136,8 @@ impl Soft {
         let out = self.ctx.run_ui(raw, |ui| app.frame(ui, frame_ms));
         win.state.handle_platform_output(&win.window, out.platform_output);
 
-        self.textures.update(&out.textures_delta);
+        let mut delta = out.textures_delta;
+        self.textures.update(&delta);
         let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         self.canvas.resize(w.get() as usize, h.get() as usize);
         let clear = self.ctx.global_style().visuals.panel_fill;
@@ -176,7 +149,9 @@ impl Soft {
             clear,
             self.threads,
         );
-        self.textures.free(&out.textures_delta);
+        self.textures.free(&delta);
+        // Applied; egui's debug check panics on a delta dropped uncleared.
+        delta.clear();
 
         let shown = win.surface.resize(w, h).and_then(|()| {
             let mut buf = win.surface.buffer_mut()?;

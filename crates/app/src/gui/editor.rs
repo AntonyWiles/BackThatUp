@@ -7,7 +7,7 @@ use btu_core::ignore::parse_size;
 use btu_jobs::selection::{Selection, within};
 use btu_jobs::typescan::TypeStat;
 use btu_jobs::{Job, Kind, Retention, Schedule, Vss};
-use eframe::egui::{self, Color32, Margin, RichText, Sense, Stroke};
+use egui::{self, Color32, Margin, RichText, Sense, Stroke};
 
 use super::files::{self, Action};
 use super::style::{self, ACCENT, ACCENT_BG, MUTED, RED, SURFACE, SURFACE2, icon};
@@ -26,7 +26,7 @@ impl Section {
     pub fn parse(s: &str) -> Option<Section> {
         Some(match s {
             "files" => Section::Files,
-            "skip" => Section::Skip,
+            "skip" | "exclusions" => Section::Skip,
             "schedule" => Section::Schedule,
             "destination" => Section::Destination,
             "options" => Section::Options,
@@ -69,6 +69,8 @@ pub struct Editor {
     /// Another job was clicked while this one has unsaved changes.
     switch_to: Option<Option<String>>,
     tree: files::Tree,
+    /// The Exclusions section has already scrolled its tree to the job.
+    excl_seen: bool,
     pub section: Section,
     /// File types found in the job's folders.
     pub found: Option<Vec<TypeStat>>,
@@ -98,6 +100,7 @@ impl Editor {
                 confirm_delete: false,
                 switch_to: None,
                 tree: files::Tree::default(),
+                excl_seen: false,
                 section: Section::Files,
                 found: None,
             },
@@ -127,6 +130,7 @@ impl Editor {
                 confirm_delete: false,
                 switch_to: None,
                 tree: files::Tree::default(),
+                excl_seen: false,
                 section: Section::Destination,
                 found: None,
             },
@@ -472,7 +476,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             for (s, ic, title, (sub, warn)) in [
                 (Section::Destination, icon::DRIVE, "Destination", dest_sub),
                 (Section::Files, icon::FOLDER, "Files", files_sub),
-                (Section::Skip, icon::BLOCK, "Skip", (skip_sub, false)),
+                (Section::Skip, icon::BLOCK, "Exclusions", (skip_sub, false)),
                 (Section::Schedule, icon::CALENDAR, "Schedule", (sched_sub, false)),
                 (Section::Options, icon::SETTINGS, "Options", (opt_sub, false)),
             ] {
@@ -486,6 +490,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 
     egui::CentralPanel::default().show(ui, |ui| {
         ui.add_space(4.0);
+        if ed.section != Section::Skip {
+            ed.excl_seen = false;
+        }
         match ed.section {
             Section::Files => {
                 for p in &drops {
@@ -494,6 +501,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 what_to_back_up(ed, &mut app.picker, ui);
             }
             Section::Skip => {
+                if !ed.excl_seen {
+                    ed.tree.open_sources(&ed.sel);
+                    ed.excl_seen = true;
+                }
                 let mut errors = Vec::new();
                 let paths = ed.skips();
                 let mut acts = skip::show(
@@ -501,6 +512,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     &mut ed.skip,
                     skip::Ctx {
                         paths: &paths,
+                        tree: Some((&mut ed.tree, &ed.sel)),
                         shared: Some((&mut ed.shared_skip, shared_n)),
                         found: ed.found.as_deref(),
                         scanning,
@@ -518,7 +530,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 errors.push(e);
                             }
                         }
+                        skip::Act::Set(p, on) => ed.tick(&p, on),
                         skip::Act::RemovePath(p) => ed.tick(&p, true),
+                        skip::Act::Reveal(p) => ed.tree.reveal_path(&p),
                         skip::Act::Scan => scan = true,
                         skip::Act::OpenShared => open_shared = true,
                     }
@@ -1028,7 +1042,7 @@ fn what_to_back_up(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut 
     ui.horizontal(|ui| {
         legend(ui, files::Mark::On, "Backed up");
         legend(ui, files::Mark::Partial, "Partly");
-        legend(ui, files::Mark::Off, "Skipped");
+        legend(ui, files::Mark::Off, "Excluded");
         if ed.kind != Kind::Versioned {
             style::badge(ui, "One folder", Color32::WHITE, ACCENT_BG);
         }
@@ -1087,7 +1101,7 @@ fn what_to_back_up(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut 
         });
     let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
     let rect = ui.available_rect_before_wrap();
-    actions.extend(ed.tree.show(ui, &ed.sel));
+    actions.extend(ed.tree.show(ui, &ed.sel, false));
     for Action::Set(p, on) in actions {
         ed.tick(&p, on);
     }
@@ -1241,7 +1255,7 @@ impl Editor {
                 "shared_skip" => self.shared_skip = b(v)?,
                 "section" => {
                     self.section = Section::parse(&s(v)?)
-                        .ok_or("section is files, skip, schedule, destination or options")?
+                        .ok_or("section is files, exclusions, schedule, destination or options")?
                 }
                 "keep_last" => self.retention.last = n(v)?,
                 "keep_hourly" => self.retention.hourly = n(v)?,

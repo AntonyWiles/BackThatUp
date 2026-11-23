@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use btu_core::snapshot::Kind as EntryKind;
 use btu_core::{Repo, Snapshot, restore, testrestore, time, verify};
 use btu_scan::human_bytes;
-use eframe::egui::{self, RichText};
+use egui::{self, RichText};
 
 use super::{App, Done, PickTarget, picker};
 

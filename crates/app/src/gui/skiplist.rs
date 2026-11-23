@@ -3,7 +3,7 @@
 
 use btu_jobs::selection::norm;
 use btu_jobs::{SkipList, TypeStat};
-use eframe::egui::{self, Color32};
+use egui::{self, Color32};
 
 use super::style::{self, MUTED, icon};
 use super::{App, PickTarget, TypesFor, editor, skip};
@@ -59,7 +59,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let users = app.cfg.jobs.iter().filter(|j| j.shared_skip).count();
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        style::heading(ui, icon::BLOCK, "Skip list");
+        style::heading(ui, icon::BLOCK, "Shared exclusions");
         ui.add_space(8.0);
         style::badge(
             ui,
@@ -97,6 +97,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         edit,
         skip::Ctx {
             paths,
+            tree: None,
             shared: None,
             found: found.as_deref(),
             scanning,
@@ -118,7 +119,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             }
             skip::Act::RemovePath(p) => paths.retain(|x| !x.eq_ignore_ascii_case(&p)),
             skip::Act::Scan => scan = true,
-            skip::Act::OpenShared => {}
+            skip::Act::OpenShared | skip::Act::Set(..) | skip::Act::Reveal(_) => {}
         }
     }
 
