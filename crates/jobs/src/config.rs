@@ -21,17 +21,34 @@ use crate::selection::Selection;
 pub enum Kind {
     /// Snapshots in a repository: every version kept, deduplicated.
     Versioned,
+    /// Versions as plain dated folders in the destination, readable without
+    /// the app; unchanged files are hard links to the previous version's.
+    /// See [`crate::folders`].
+    Folders,
     /// One-way: the destination folder becomes an exact copy of the source.
     Mirror,
+    /// One-way, adding only: new and changed files are copied; nothing is
+    /// deleted from the destination.
+    Update,
     /// Two-way: changes on either side are carried to the other.
     Sync,
 }
 
 impl Kind {
+    pub const ALL: [Kind; 5] = [
+        Kind::Versioned,
+        Kind::Folders,
+        Kind::Mirror,
+        Kind::Update,
+        Kind::Sync,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::Versioned => "versioned",
+            Kind::Folders => "folders",
             Kind::Mirror => "mirror",
+            Kind::Update => "update",
             Kind::Sync => "sync",
         }
     }
@@ -39,10 +56,58 @@ impl Kind {
     pub fn parse(s: &str) -> Option<Kind> {
         Some(match s {
             "versioned" => Kind::Versioned,
+            "folders" => Kind::Folders,
             "mirror" => Kind::Mirror,
+            "update" => Kind::Update,
             "sync" => Kind::Sync,
             _ => return None,
         })
+    }
+
+    /// Mirror, update and sync work on exactly one source folder.
+    pub fn one_source(self) -> bool {
+        matches!(self, Kind::Mirror | Kind::Update | Kind::Sync)
+    }
+
+    /// Versioned and folders keep old versions, so retention applies.
+    pub fn keeps_versions(self) -> bool {
+        matches!(self, Kind::Versioned | Kind::Folders)
+    }
+}
+
+/// Sync only: what happens when a file changed on both sides.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Conflict {
+    /// The newer file wins; the other is kept next to it, renamed
+    /// `name (conflict <time> <side>).ext`.
+    #[default]
+    KeepBoth,
+    /// The newer file wins; the older one goes to `.btu-deleted` (when
+    /// deleted files are kept) or is overwritten.
+    Newer,
+}
+
+impl Conflict {
+    pub const ALL: [Conflict; 2] = [Conflict::KeepBoth, Conflict::Newer];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Conflict::KeepBoth => "keepboth",
+            Conflict::Newer => "newer",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Conflict> {
+        Some(match s {
+            "keepboth" => Conflict::KeepBoth,
+            "newer" => Conflict::Newer,
+            _ => return None,
+        })
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Conflict::KeepBoth
     }
 }
 
@@ -142,13 +207,24 @@ pub struct Job {
     /// Run soon after files in the sources change.
     #[serde(default)]
     pub watch: bool,
-    /// Versioned only: which snapshots to keep after each run.
+    /// Versioned and folders: which versions to keep after each run.
     #[serde(default, skip_serializing_if = "Retention::is_empty")]
     pub retention: Retention,
-    /// Mirror only: move files deleted or overwritten in the destination
-    /// into `.btu-deleted\<time>\` instead of removing them.
+    /// Mirror, update and sync: move files deleted or overwritten in the
+    /// destination into `.btu-deleted\<time>\` instead of removing them.
     #[serde(default = "yes")]
     pub keep_deleted: bool,
+    /// Mirror, update and sync: after each run, remove `.btu-deleted\<time>`
+    /// folders older than this many days. 0: keep them forever.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub undo_days: u32,
+    /// Sync only: what to do with a file changed on both sides.
+    #[serde(default, skip_serializing_if = "Conflict::is_default")]
+    pub conflict: Conflict,
+    /// Mirror, update and folders: re-read every file after copying it and
+    /// compare it with the source; a difference is an error for that file.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub check_copies: bool,
     /// Versioned only: test-restore this many random files after each run.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub test_restore: u32,
@@ -246,7 +322,7 @@ impl Job {
         if self.sources.is_empty() {
             return Err("a job needs at least one source folder".into());
         }
-        if self.kind != Kind::Versioned && self.sources.len() != 1 {
+        if self.kind.one_source() && self.sources.len() != 1 {
             return Err(format!(
                 "a {} job has exactly one source folder",
                 self.kind.as_str()
@@ -265,7 +341,7 @@ impl Job {
                 return Err(format!("the source {s} is inside the source {o}"));
             }
         }
-        if self.kind != Kind::Versioned {
+        if self.kind.one_source() {
             crate::fsutil::check_pair(Path::new(&self.sources[0]), Path::new(&self.destination))?;
         } else {
             for s in &self.sources {

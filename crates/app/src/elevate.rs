@@ -1,0 +1,122 @@
+//! Running as administrator: check whether we are, and start an elevated
+//! copy of ourselves (the Windows "Run as administrator" prompt).
+
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, HANDLE};
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+
+/// UTF-16, NUL-terminated.
+pub(crate) fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(Some(0)).collect()
+}
+
+/// Is this process running with administrator rights (an elevated token)?
+pub fn is_elevated() -> bool {
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the pseudo-handle from GetCurrentProcess is always valid;
+    // `token` is a valid out pointer.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut len = 0u32;
+    // SAFETY: `elev` is a TOKEN_ELEVATION of the size passed; `token` is open.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elev as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    };
+    // SAFETY: we opened `token` above.
+    unsafe { CloseHandle(token) };
+    ok != 0 && elev.TokenIsElevated != 0
+}
+
+/// Quote one argument so CommandLineToArgvW (and Rust's std::env::args)
+/// gives it back unchanged.
+pub fn quote_arg(a: &str) -> String {
+    if !a.is_empty() && !a.contains([' ', '\t', '\n', '\u{b}', '"']) {
+        return a.to_string();
+    }
+    let mut out = String::from('"');
+    let mut slashes = 0usize;
+    for c in a.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                out.push('"');
+                slashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', slashes));
+                out.push(c);
+                slashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
+    out.push('"');
+    out
+}
+
+/// Start this program again as administrator with `args` (Windows asks the
+/// user first). Ok means the elevated copy started, so the caller should
+/// exit; Err says why not (for example, the user said no).
+pub fn relaunch_elevated(args: &[String]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("could not find this program's file: {e}"))?;
+    run_as_admin(&exe, args)
+}
+
+fn run_as_admin(exe: &Path, args: &[String]) -> Result<(), String> {
+    let params = args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
+    let verb = wide("runas");
+    let file = wide(exe);
+    let params = wide(&params);
+    let dir = std::env::current_dir().ok().map(wide);
+    // SAFETY: an all-zero SHELLEXECUTEINFOW is a valid "nothing set" value.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOASYNC;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.lpDirectory = dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
+    info.nShow = 1; // SW_SHOWNORMAL
+    // SAFETY: every string pointer in `info` outlives the call.
+    if unsafe { ShellExecuteExW(&mut info) } != 0 {
+        return Ok(());
+    }
+    // SAFETY: no preconditions.
+    let err = unsafe { GetLastError() };
+    if err == ERROR_CANCELLED {
+        Err("declined: administrator rights were not given (the Windows prompt was cancelled)".into())
+    } else {
+        Err(format!(
+            "could not start as administrator: {}",
+            std::io::Error::from_raw_os_error(err as i32)
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoting() {
+        assert_eq!(quote_arg("plain"), "plain");
+        assert_eq!(quote_arg(""), "\"\"");
+        assert_eq!(quote_arg(r"C:\Program Files\x"), r#""C:\Program Files\x""#);
+        assert_eq!(quote_arg(r"C:\a b\"), r#""C:\a b\\""#);
+        assert_eq!(quote_arg(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quote_arg(r#"a\"b"#), r#""a\\\"b""#);
+    }
+}

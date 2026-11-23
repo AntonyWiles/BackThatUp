@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use btu_core::Ignore;
-use btu_jobs::{Job, Kind, Retention, Schedule, SkipList, Store, mirror, runner, sync};
+use btu_jobs::{
+    Conflict, Job, Kind, Retention, Schedule, SkipList, Store, folders, mirror, runner, sync,
+};
 
 struct TempDir(PathBuf);
 
@@ -303,6 +305,9 @@ fn skipped_paths_and_types_are_left_out() {
         catch_up: true,
         skip_on_battery: false,
         shared_skip: true,
+        undo_days: 0,
+        conflict: Conflict::KeepBoth,
+        check_copies: false,
     };
     job.validate().unwrap();
     let rec = runner::run_job(&store, &job, &mut |_| {});
@@ -364,6 +369,9 @@ fn saved_jobs_run_and_record_history() {
         catch_up: true,
         skip_on_battery: false,
         shared_skip: true,
+        undo_days: 0,
+        conflict: Conflict::KeepBoth,
+        check_copies: false,
     };
     job.validate().unwrap();
     let mut cfg = store.load().unwrap();
@@ -453,6 +461,9 @@ fn the_shared_skip_list_applies_to_jobs_that_use_it() {
         catch_up: true,
         skip_on_battery: false,
         shared_skip: true,
+        undo_days: 0,
+        conflict: Conflict::KeepBoth,
+        check_copies: false,
     };
     let rec = runner::run_job(&store, &job, &mut |_| {});
     assert!(rec.ok, "{}", rec.summary);
@@ -548,6 +559,9 @@ fn verify_job(t: &TempDir, name: &str, verify: bool, full_days: u32) -> Job {
         catch_up: true,
         skip_on_battery: false,
         shared_skip: true,
+        undo_days: 0,
+        conflict: Conflict::KeepBoth,
+        check_copies: false,
     };
     job.validate().unwrap();
     job
@@ -691,4 +705,322 @@ fn full_verify_due_follows_the_interval() {
     job.full_verify_days = 0;
     st.last_full_verify.clear();
     assert!(!runner::full_verify_due(&job, &st, now), "0: never");
+}
+
+fn s(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+fn plain_job(name: &str, kind: Kind, sources: &[&Path], dest: &Path) -> Job {
+    Job {
+        name: name.into(),
+        kind,
+        sources: sources.iter().map(|p| s(p)).collect(),
+        destination: s(dest),
+        skip: Vec::new(),
+        skip_types: Vec::new(),
+        exclude: Vec::new(),
+        max_size: None,
+        schedule: Schedule::Manual,
+        watch: false,
+        retention: Retention::default(),
+        keep_deleted: true,
+        test_restore: 0,
+        verify: false,
+        full_verify_days: 0,
+        vss: btu_jobs::Vss::Off,
+        enabled: true,
+        catch_up: true,
+        skip_on_battery: false,
+        shared_skip: true,
+        undo_days: 0,
+        conflict: Conflict::KeepBoth,
+        check_copies: false,
+    }
+}
+
+/// (volume serial, file index): equal for two hard links to one file.
+fn file_id(p: &Path) -> (u32, u64) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let f = fs::File::open(p).unwrap();
+    // SAFETY: plain data, zero is valid; the handle is open for the call.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    assert!(unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) } != 0);
+    (
+        info.dwVolumeSerialNumber,
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    )
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn folders_keep_plain_readable_versions() {
+    let t = TempDir::new("folders");
+    let store = Store::new(Some(t.0.join("cfg/config.json")));
+    let (docs, pics, dest) = (t.0.join("src/docs"), t.0.join("other/pics"), t.0.join("dest"));
+    write(&docs.join("a.txt"), "a1");
+    write(&docs.join("sub/b.txt"), "b1");
+    write(&docs.join("skip.tmp"), "tmp");
+    write(&pics.join("p.txt"), "p1");
+    let mut job = plain_job("f", Kind::Folders, &[&docs, &pics], &dest);
+    job.exclude = vec!["*.tmp".into()];
+    job.check_copies = true;
+    job.validate().unwrap();
+
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    assert!(
+        rec.summary.contains("3 copied") && rec.summary.contains("3 copies checked"),
+        "{}",
+        rec.summary
+    );
+    let v = folders::list(&dest);
+    assert_eq!(v.len(), 1);
+    // Laid out by full path, under the drive letter.
+    let (ld, lp) = (folders::layout(&docs).unwrap(), folders::layout(&pics).unwrap());
+    let drive = s(&std::path::absolute(&docs).unwrap())[..1].to_ascii_uppercase();
+    assert_eq!(ld.components().next().unwrap().as_os_str().to_string_lossy(), drive);
+    let v1 = v[0].path.join(&ld);
+    assert_eq!(read(&v1.join("a.txt")), "a1");
+    assert_eq!(read(&v1.join("sub/b.txt")), "b1");
+    assert!(!v1.join("skip.tmp").exists(), "ignore rules honoured");
+    assert_eq!(read(&v[0].path.join(&lp).join("p.txt")), "p1");
+    assert!(read(&dest.join("README.txt")).contains("hard links"));
+    assert_eq!(names(&dest), [v[0].name.clone(), "README.txt".into()], "no .partial left");
+    assert_eq!(v[0].name.len(), 17, "{}", v[0].name);
+    assert!(!v[0].name.contains(':'));
+
+    // Second run: unchanged files are hard links, changed ones new copies.
+    write_later(&docs.join("a.txt"), "a2", 5);
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    assert!(rec.summary.contains("1 copied, 2 unchanged (hard-linked)"), "{}", rec.summary);
+    let v = folders::list(&dest);
+    assert_eq!(v.len(), 2);
+    assert!(v[0].time <= v[1].time);
+    let v2 = v[1].path.join(&ld);
+    assert_eq!(file_id(&v1.join("sub/b.txt")), file_id(&v2.join("sub/b.txt")));
+    assert_eq!(
+        file_id(&v[0].path.join(&lp).join("p.txt")),
+        file_id(&v[1].path.join(&lp).join("p.txt"))
+    );
+    assert_ne!(file_id(&v1.join("a.txt")), file_id(&v2.join("a.txt")));
+    assert_eq!(read(&v1.join("a.txt")), "a1");
+    assert_eq!(read(&v2.join("a.txt")), "a2");
+
+    // A same-size rewrite keeping the old time is still caught.
+    rewrite_same_tick(&docs.join("sub/b.txt"), "B1");
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.summary.contains("1 copied, 2 unchanged"), "{}", rec.summary);
+    let v = folders::list(&dest);
+    assert_eq!(read(&v[2].path.join(&ld).join("sub/b.txt")), "B1");
+    assert_eq!(read(&v1.join("sub/b.txt")), "b1", "older versions untouched");
+
+    // A stale .partial is cleaned; an old version sorts first.
+    write(&dest.join("2020-01-01 000000.partial/x.txt"), "half");
+    write(&dest.join("2020-01-01 000000").join(&ld).join("a.txt"), "ancient");
+    write(&dest.join("not a version/x.txt"), "left alone");
+    let v = folders::list(&dest);
+    assert_eq!(v.len(), 4);
+    assert_eq!(v[0].name, "2020-01-01 000000");
+    let newest_before = v[3].name.clone();
+
+    // Retention: keep the last 2. The oldest go; the new one stays.
+    job.retention = Retention {
+        last: 2,
+        ..Default::default()
+    };
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    assert!(rec.summary.contains("3 old versions removed"), "{}", rec.summary);
+    let v = folders::list(&dest);
+    assert_eq!(v.len(), 2);
+    assert_eq!(v[0].name, newest_before);
+    assert!(!dest.join("2020-01-01 000000.partial").exists());
+    assert!(dest.join("not a version/x.txt").exists());
+    // The surviving versions still have their (linked) files.
+    assert_eq!(read(&v[0].path.join(&ld).join("a.txt")), "a2");
+    assert_eq!(read(&v[1].path.join(&lp).join("p.txt")), "p1");
+
+    // A missing source fails the run and leaves no version behind.
+    let mut bad = job.clone();
+    bad.sources.push(s(&t.0.join("missing")));
+    let rec = runner::run_job(&store, &bad, &mut |_| {});
+    assert!(!rec.ok);
+    assert_eq!(folders::list(&dest).len(), 2);
+
+    // Retention never removes the newest.
+    let policy = btu_core::forget::Policy {
+        daily: 1,
+        ..Default::default()
+    };
+    let (n, errs) = folders::prune(&dest, &policy);
+    assert!(errs.is_empty(), "{errs:?}");
+    assert!(n <= 1);
+    assert_eq!(folders::list(&dest).last().unwrap().name, v[1].name);
+}
+
+#[test]
+fn update_adds_and_never_deletes() {
+    let t = TempDir::new("update");
+    let (src, dst) = (t.0.join("src"), t.0.join("dst"));
+    write(&src.join("a.txt"), "a1");
+    write(&src.join("sub/b.txt"), "b1");
+    let ig = Ignore::new();
+    let opts = mirror::MirrorOpts {
+        delete_extra: false,
+        check_copies: true,
+        ..Default::default()
+    };
+    let s1 = mirror::mirror_with(&src, &dst, &ig, &opts, &mut |_, _| {}).unwrap();
+    assert_eq!((s1.copied, s1.checked, s1.deleted), (2, 2, 0));
+    assert!(s1.errors.is_empty(), "{:?}", s1.errors);
+
+    write_later(&src.join("a.txt"), "a2", 5);
+    fs::remove_dir_all(src.join("sub")).unwrap();
+    write(&src.join("c.txt"), "c");
+    write(&dst.join("stray.txt"), "s");
+    let s2 = mirror::mirror_with(&src, &dst, &ig, &opts, &mut |_, _| {}).unwrap();
+    assert!(s2.errors.is_empty(), "{:?}", s2.errors);
+    assert_eq!((s2.copied, s2.updated, s2.deleted, s2.checked), (1, 1, 0, 2));
+    assert_eq!(
+        listing(&dst),
+        ["a.txt=a2", "c.txt=c", "stray.txt=s", "sub/", "sub/b.txt=b1"]
+    );
+    // The replaced a.txt went to the undo bin.
+    assert_eq!(read(&s2.trash.unwrap().join("a.txt")), "a1");
+}
+
+#[test]
+fn old_undo_folders_are_removed_after_undo_days() {
+    let t = TempDir::new("undo-days");
+    let store = Store::new(Some(t.0.join("cfg/config.json")));
+    let (src, dst) = (t.0.join("src"), t.0.join("dst"));
+    write(&src.join("a.txt"), "a");
+    let bin = dst.join(".btu-deleted");
+    write(&bin.join("20200101_000000/old.txt"), "old");
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let recent = btu_core::time::format(now - 86_400)
+        .replace([':', '-'], "")
+        .replace(' ', "_");
+    write(&bin.join(&recent).join("r.txt"), "recent");
+    write(&bin.join("my notes/n.txt"), "not a time: left alone");
+
+    let mut job = plain_job("u", Kind::Update, &[&src], &dst);
+    job.validate().unwrap();
+    // 0: kept forever.
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    assert_eq!(names(&bin).len(), 3);
+
+    job.undo_days = 3;
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    assert!(
+        rec.summary.contains("1 undo folder older than 3 days removed"),
+        "{}",
+        rec.summary
+    );
+    assert_eq!(names(&bin), [recent.clone(), "my notes".into()]);
+
+    // A day old is gone with undo_days 1.
+    let (n, errs) = mirror::prune_undo(&dst, 1, now);
+    assert_eq!((n, errs.len()), (1, 0));
+    assert_eq!(names(&bin), ["my notes"]);
+}
+
+#[test]
+fn sync_conflict_newer_keeps_only_the_newer_file() {
+    let t = TempDir::new("sync-newer");
+    let (a, b) = (t.0.join("a"), t.0.join("b"));
+    let state = t.0.join("state.json");
+    let ig = Ignore::new();
+    let run =
+        || sync::sync_with(&a, &b, &ig, true, Conflict::Newer, &state, &mut |_| {}).unwrap();
+    write(&a.join("doc.txt"), "v0");
+    fs::create_dir_all(&b).unwrap();
+    run();
+    write_later(&a.join("doc.txt"), "A's newer edit", 20);
+    write_later(&b.join("doc.txt"), "B's edit", 10);
+    let st = run();
+    assert_eq!(st.conflicts, 1, "{}", st.summary());
+    assert_eq!(read(&b.join("doc.txt")), "A's newer edit");
+    assert_eq!(listing(&a), ["doc.txt=A's newer edit"], "no conflict copies");
+    assert_eq!(listing(&a), listing(&b));
+    // B's older edit went to B's undo bin.
+    let bin = b.join(".btu-deleted");
+    let kept = bin.join(&names(&bin)[0]).join("doc.txt");
+    assert_eq!(read(&kept), "B's edit");
+}
+
+#[test]
+fn new_job_fields_default_and_round_trip() {
+    let old =
+        r#"{"jobs":[{"name":"a","kind":"mirror","sources":["C:\\a"],"destination":"D:\\b"}]}"#;
+    let c: btu_jobs::Config = serde_json::from_str(old).unwrap();
+    let j = &c.jobs[0];
+    assert_eq!(
+        (j.undo_days, j.conflict, j.check_copies),
+        (0, Conflict::KeepBoth, false)
+    );
+    let out = serde_json::to_string(j).unwrap();
+    for k in ["undo_days", "conflict", "check_copies"] {
+        assert!(!out.contains(k), "{out}");
+    }
+    let mut j = j.clone();
+    j.kind = Kind::Sync;
+    j.undo_days = 30;
+    j.conflict = Conflict::Newer;
+    j.check_copies = true;
+    let out = serde_json::to_string(&j).unwrap();
+    assert!(
+        out.contains(r#""conflict":"newer""#) && out.contains(r#""undo_days":30"#),
+        "{out}"
+    );
+    let back: Job = serde_json::from_str(&out).unwrap();
+    assert_eq!(back, j);
+    for k in Kind::ALL {
+        assert_eq!(Kind::parse(k.as_str()), Some(k));
+        assert_eq!(serde_json::to_string(&k).unwrap(), format!("\"{}\"", k.as_str()));
+    }
+    for c in Conflict::ALL {
+        assert_eq!(Conflict::parse(c.as_str()), Some(c));
+        assert_eq!(serde_json::to_string(&c).unwrap(), format!("\"{}\"", c.as_str()));
+    }
+    assert_eq!(Kind::parse("folders"), Some(Kind::Folders));
+    assert_eq!(Kind::parse("update"), Some(Kind::Update));
+    assert_eq!(Conflict::parse("keepboth"), Some(Conflict::KeepBoth));
+}
+
+#[test]
+fn validate_rules_for_folders_and_update() {
+    let t = TempDir::new("validate-kinds");
+    let (x, y) = (t.0.join("x"), t.0.join("y"));
+    let dest = t.0.join("dest");
+    assert!(plain_job("f", Kind::Folders, &[&x, &y], &dest).validate().is_ok());
+    let err = plain_job("f", Kind::Folders, &[&x], &x.join("in"))
+        .validate()
+        .unwrap_err();
+    assert!(err.contains("inside the source"), "{err}");
+    let err = plain_job("u", Kind::Update, &[&x, &y], &dest)
+        .validate()
+        .unwrap_err();
+    assert!(err.contains("exactly one source"), "{err}");
+    assert!(plain_job("u", Kind::Update, &[&x], &dest).validate().is_ok());
+    assert!(plain_job("u", Kind::Update, &[&x], &x.join("in")).validate().is_err());
+    assert!(Kind::Folders.keeps_versions() && !Kind::Update.keeps_versions());
 }

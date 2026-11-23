@@ -508,6 +508,11 @@ fn help_lists_every_command() {
             "mirror <source> <dest>",
             "skip add-type",
             "agent",
+            "service status",
+            "service install",
+            "service uninstall",
+            "service start | service stop",
+            "--no-elevate",
             "clean --list",
             "--config FILE",
             "ctl <command>",
@@ -2463,4 +2468,193 @@ fn mirror_usage_lists_every_option() {
     for o in ["--exclude", "--exclude-file", "--max-size", "--dry-run", "--no-keep-deleted"] {
         assert!(usage.contains(o), "mirror help is missing {o}:\n{usage}");
     }
+}
+
+// ----------------------------------------------- service, elevation, lock
+
+/// Is this test process running as administrator?
+fn elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: valid pseudo-handle and out pointer.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut len = 0;
+    // SAFETY: `e` has the size passed; `token` is open.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut e as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    };
+    // SAFETY: opened above.
+    unsafe { CloseHandle(token) };
+    ok != 0 && e.TokenIsElevated != 0
+}
+
+/// A service name no real install uses.
+fn test_service_name(tag: &str) -> String {
+    format!("BtuTest{tag}{}", std::process::id())
+}
+
+impl T {
+    /// Run as `run` does, with `BTU_SERVICE_NAME` set.
+    fn run_svc(&self, name: &str, args: &[&str]) -> Res {
+        let cfg = self.config();
+        let mut all = vec!["--config", s(&cfg)];
+        all.extend_from_slice(args);
+        let mut c = self.cmd();
+        c.env("BTU_SERVICE_NAME", name);
+        self.raw_with(c, &all)
+    }
+}
+
+#[test]
+fn service_status_works_without_admin() {
+    let t = T::new("svc-status");
+    // A name that is surely not installed.
+    let r = t.run_svc(&test_service_name("None"), &["service", "status"]).ok();
+    r.says("service is not installed.");
+    r.says("running as administrator.");
+    // The real one: whatever its state, status must say it plainly.
+    let r = t.run(&["service", "status"]).ok();
+    assert!(
+        ["not installed", "stopped", "starting", "stopping", "running", "in state"]
+            .iter()
+            .any(|w| r.out.contains(&format!("The BackThatUp service is {w}"))),
+        "{}",
+        r.out
+    );
+}
+
+#[test]
+fn service_commands_need_admin_when_not_elevated() {
+    if elevated() {
+        println!("skipped: this test process is running as administrator");
+        return;
+    }
+    let t = T::new("svc-noadmin");
+    let n = test_service_name("NoAdmin");
+    t.run_svc(&n, &["service", "install"]).fails("needs administrator rights");
+    // Not installed: these say so without needing rights.
+    t.run_svc(&n, &["service", "uninstall"]).ok().says("not installed");
+    t.run_svc(&n, &["service", "start"]).fails("not installed");
+}
+
+#[test]
+fn service_usage_errors() {
+    let t = T::new("svc-usage");
+    t.run(&["service"]).fails("usage: btu service");
+    t.run(&["service", "frob"]).fails("unknown service command 'frob'");
+    t.run(&["service", "status", "--now"]).fails("unknown option '--now'");
+    t.run(&["service", "run"]).fails("can't be started from a command prompt");
+}
+
+#[test]
+fn no_elevate_flag_is_accepted_anywhere() {
+    let t = T::new("no-elevate");
+    let want = format!("btu {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(t.raw(&["--no-elevate", "version"]).ok().out.trim(), want);
+    assert_eq!(t.raw(&["version", "--no-elevate"]).ok().out.trim(), want);
+    t.run(&["--no-elevate", "job", "list"]).ok();
+}
+
+#[test]
+fn only_one_agent_per_job_file() {
+    let t = T::new("agent-lock");
+    let log = t.p("agent.log");
+    let cfg = t.config();
+    let mut c = t.cmd();
+    c.args(["--config", s(&cfg), "agent"])
+        .stdout(fs::File::create(&log).unwrap())
+        .stderr(Stdio::null());
+    let child = KillOnDrop(c.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !fs::read_to_string(&log).unwrap_or_default().contains("agent started") {
+        assert!(Instant::now() < deadline, "first agent did not start");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    t.run(&["agent"]).fails("another scheduler is already running for this job file");
+    // A different job file is not blocked.
+    let other = T::new("agent-lock-other");
+    let mut c = other.cmd();
+    c.args(["--config", s(&other.config()), "agent"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut second = KillOnDrop(c.spawn().unwrap());
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(second.0.try_wait().unwrap().is_none(), "agent for another job file exited");
+    drop(second);
+    drop(child);
+    // Free again once the first has gone.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut c = t.cmd();
+        c.args(["--config", s(&cfg), "agent"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut again = KillOnDrop(c.spawn().unwrap());
+        std::thread::sleep(Duration::from_millis(1500));
+        if again.0.try_wait().unwrap().is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "lock was not released");
+    }
+}
+
+/// Removes the test service however the test ends.
+struct ServiceGuard<'a> {
+    t: &'a T,
+    name: String,
+}
+
+impl Drop for ServiceGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.t.run_svc(&self.name, &["service", "uninstall"]);
+    }
+}
+
+#[test]
+fn service_install_start_stop_uninstall_when_elevated() {
+    if !elevated() {
+        println!("skipped: needs a test process running as administrator");
+        return;
+    }
+    let t = T::new("svc-real");
+    let n = test_service_name("Real");
+    // An empty job file, so the scheduler has nothing to run.
+    t.run(&["job", "list"]).ok();
+    let _guard = ServiceGuard { t: &t, name: n.clone() };
+    t.run_svc(&n, &["service", "install"]).ok().says("Installed the");
+    t.run_svc(&n, &["service", "status"]).ok().says("service is stopped.");
+    // Installing again updates it.
+    t.run_svc(&n, &["service", "install"]).ok().says("already installed");
+    t.run_svc(&n, &["service", "start"]).ok().says("Started the");
+    t.run_svc(&n, &["service", "status"]).ok().says("service is running.");
+    t.run_svc(&n, &["service", "start"]).ok().says("already running");
+
+    // The service's scheduler holds this job file's lock.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let app_log = t.p(r"cfg\logs\app.log");
+    while !fs::read_to_string(&app_log).unwrap_or_default().contains("service: agent started") {
+        assert!(Instant::now() < deadline, "no service lines in the app log");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    t.run(&["agent"]).fails("another scheduler is already running");
+
+    t.run_svc(&n, &["service", "stop"]).ok().says("Stopped the");
+    t.run_svc(&n, &["service", "status"]).ok().says("service is stopped.");
+    t.run_svc(&n, &["service", "uninstall"]).ok().says("Removed the");
+    t.run_svc(&n, &["service", "status"]).ok().says("service is not installed.");
+    let log = fs::read_to_string(&app_log).unwrap();
+    assert!(log.contains("service: started") && log.contains("service: stopped"), "{log}");
 }

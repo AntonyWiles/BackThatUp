@@ -192,9 +192,10 @@ fn toast_json(app: &App) -> Value {
 fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result<Value, String> {
     match cmd {
         "help" => Ok(json!([
-            "state", "tab tab=dashboard|jobs|skip|schedule|restore|map|clean|log", "reload",
+            "state", "tab tab=dashboard|jobs|skip|schedule|restore|map|clean|log|settings", "reload",
+            "settings_set always_admin=", "service action=install|uninstall|start|stop", "banner_close",
             "run_job name=", "run_all", "job_toggle name=",
-            "editor_open [name=] [section=]", "editor_set <field>=... (name kind sources skip skip_types destination exclude max_size schedule watch catch_up skip_on_battery shared_skip section keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly keep_deleted test_restore verify full_verify_days vss enabled)",
+            "editor_open [name=] [section=]", "editor_set <field>=... (name kind sources skip skip_types destination exclude max_size schedule watch catch_up skip_on_battery shared_skip section keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly keep_deleted undo_days conflict check_copies test_restore verify full_verify_days vss enabled folder picked show_hidden only_backed_up filter)", "files_pane",
             "type_scan", "shared_scan", "shared_set [types=] [exclude=] [paths=] [max_size=]",
             "drop_files paths=",
             "editor_save", "editor_cancel", "editor_delete",
@@ -240,6 +241,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
                 "map" => Tab::Map,
                 "clean" => Tab::Clean,
                 "log" => Tab::Log,
+                "settings" => Tab::Settings,
                 other => return Err(format!("unknown tab '{other}'")),
             };
             Ok(json!(arg_str(body, "tab")?))
@@ -378,6 +380,21 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             app.drops.extend(paths);
             ctx.request_repaint();
             Ok(json!("dropped"))
+        }
+        "settings_set" => {
+            let on = arg(body, "always_admin")?
+                .as_bool()
+                .ok_or("'always_admin' must be true or false")?;
+            super::prefs::set_always_admin(app, on).map(|m| json!(m))
+        }
+        "service" => super::prefs::service_action(app, arg_str(body, "action")?).map(|m| json!(m)),
+        "banner_close" => {
+            app.prefs.banner_closed = true;
+            Ok(json!("closed"))
+        }
+        "files_pane" => {
+            let ed = app.editor.as_mut().ok_or("no job editor is open")?;
+            Ok(ed.files_pane())
         }
         "tree_tick" => {
             let ed = app.editor.as_mut().ok_or("no job editor is open")?;
@@ -551,6 +568,7 @@ fn state(app: &App) -> Value {
         Tab::Map => "map",
         Tab::Clean => "clean",
         Tab::Log => "log",
+        Tab::Settings => "settings",
     };
     let c = &app.clean;
     let clean = json!({
@@ -655,6 +673,10 @@ fn state(app: &App) -> Value {
         },
         "picker_open": app.picker.is_some(),
         "agent": app.agent.is_some(),
+        "elevated": app.prefs.elevated,
+        "banner": !app.prefs.elevated && !app.prefs.banner_closed,
+        "always_admin": crate::settings::Settings::load(&app.store).always_admin,
+        "service": crate::service::status().map(|s| s.describe()),
         "restore": restore,
         "map": map,
         "clean": clean,

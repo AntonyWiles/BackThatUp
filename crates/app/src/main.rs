@@ -2,7 +2,10 @@
 //! it works as a command-line tool.
 
 mod applog;
+mod elevate;
 mod gui;
+mod service;
+mod settings;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -67,8 +70,15 @@ KEEP IT HEALTHY:
 
 JOBS (saved backups that can run by themselves):
     job add <name> --kind K --source DIR [--source DIR...] --dest D [options]
-                                    K = versioned (D is a repository)
-                                      | mirror (D becomes an exact copy of DIR)
+                                    K = versioned (D is a repository: every version
+                                          kept, packed and deduplicated)
+                                      | folders (each run adds a dated folder in D
+                                          with a plain copy, readable in Explorer;
+                                          unchanged files take no extra space)
+                                      | mirror (D becomes an exact copy of DIR;
+                                          files deleted from DIR are deleted in D)
+                                      | update (new and changed files are copied
+                                          to D; nothing in D is ever deleted)
                                       | sync (two-way between DIR and D)
         --schedule S                manual (default) | 'every 30m' | 'every 2h' |
                                     'every 1h mon-fri 08:00-18:00' (days and hours
@@ -84,14 +94,24 @@ JOBS (saved backups that can run by themselves):
         --exclude P, --exclude-file F, --max-size SIZE   as for backup
         --skip PATH                 Leave out this file or folder inside a source
         --skip-type EXT             Leave out files of this type (iso, .tmp)
-        --keep-last/-daily/-weekly/-monthly/-yearly N    versioned: retention
+        --keep-last/-daily/-weekly/-monthly/-yearly N    versioned/folders: which
+                                    old versions to keep (default: all)
         --test-restore N            versioned: test-restore N files after each run
         --verify                    versioned: check the repository after each run
         --full-verify-days N        versioned: re-read and re-hash all data after a
                                     run when the last full check is N days old
         --vss MODE                  versioned: auto (default) | off | require
-        --no-keep-deleted           mirror/sync: delete instead of moving replaced
-                                    and deleted files to .btu-deleted
+        --no-keep-deleted           mirror/update/sync: delete instead of moving
+                                    replaced and deleted files to .btu-deleted
+        --undo-days N               mirror/update/sync: empty .btu-deleted of what
+                                    was put there more than N days ago (default:
+                                    keep forever)
+        --conflict C                sync: a file changed on both sides; keepboth
+                                    (default: newer wins, the other is kept renamed
+                                    '(conflict ...)') | newer (newer wins, the other
+                                    goes to .btu-deleted)
+        --check-copies              mirror/update/folders: read every copied file
+                                    back and compare it with the original
     job list                        Jobs, schedules, next run and when each last ran
     job remove <name>
     job enable <name> | job disable <name>
@@ -111,6 +131,17 @@ JOBS (saved backups that can run by themselves):
     skip max-size SIZE | max-size none            size limit for every job
     agent                         Stay running: start jobs on schedule and when
                                     watched files change (Ctrl+C to stop)
+    service status                  Whether the BackThatUp Windows service is
+                                    installed and running
+    service install                 Install the service: it starts with Windows and
+                                    runs scheduled jobs as administrator (so shadow
+                                    copies work) from this job file. Run this as
+                                    administrator, as for uninstall/start/stop
+    service uninstall               Stop and remove the service
+    service start | service stop    Start or stop the service
+    service run                     What Windows runs inside the service (not for
+                                    use from a command prompt)
+    Only one scheduler (window, agent or service) runs per job file at a time.
 
 CLEAN UP:
     clean [--only ID,ID] [--min-age HOURS] [--top N]
@@ -128,6 +159,10 @@ CLEAN UP:
     gui [--api]                     Open the window (also what plain 'btu' does).
                                     --api: let 'btu ctl' drive it (127.0.0.1 only,
                                     with a token written next to the job file)
+                                    With the 'always run as administrator' setting
+                                    on, it first asks Windows to restart it as
+                                    administrator
+    --no-elevate                    Never ask to restart as administrator
     ctl <command> [key=value...]    Send a command to a window started with --api,
                                     e.g. 'ctl state', 'ctl tab tab=restore',
                                     'ctl run_job name=Docs', 'ctl wait'. 'ctl help'
@@ -138,6 +173,10 @@ CLEAN UP:
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // Kept as given, to start an elevated copy with the same arguments.
+    let given = args.clone();
+    let no_elevate = args.iter().any(|a| a == "--no-elevate");
+    args.retain(|a| a != "--no-elevate");
     let mut config: Option<PathBuf> = None;
     if let Some(i) = args.iter().position(|a| a == "--config") {
         if i + 1 >= args.len() {
@@ -164,6 +203,9 @@ fn main() -> ExitCode {
             Ok(())
         }
         "gui" => Args::parse(rest, &[], &["--api"]).and_then(|a| {
+            if !no_elevate && relaunched_as_admin(&store, &given) {
+                return Ok(());
+            }
             hide_own_console();
             applog::log(&format!("window starting: btu {}", env!("CARGO_PKG_VERSION")));
             let r = gui::run(store.clone(), a.flag("--api"));
@@ -213,7 +255,8 @@ fn main() -> ExitCode {
             &["--dry-run", "--no-keep-deleted"],
         )
         .and_then(|a| cmd_mirror(&a)),
-        "agent" => Args::parse(rest, &[], &[]).map(|_| cmd_agent(&store)),
+        "agent" => Args::parse(rest, &[], &[]).and_then(|_| cmd_agent(&store)),
+        "service" => cmd_service(&store, rest),
         "clean" => Args::parse(
             rest,
             &["--only", "--min-age", "--top"],
@@ -1086,6 +1129,8 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     "--vss",
                     "--skip",
                     "--skip-type",
+                    "--undo-days",
+                    "--conflict",
                 ],
                 &[
                     "--watch",
@@ -1094,6 +1139,7 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     "--no-catch-up",
                     "--skip-on-battery",
                     "--no-shared-skip",
+                    "--check-copies",
                 ],
             )?;
             let p = a.positional(
@@ -1103,9 +1149,15 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
             )?;
             let kind = a
                 .opt("--kind")
-                .ok_or("--kind is required (versioned, mirror or sync)")?;
-            let kind = btu_jobs::Kind::parse(kind)
-                .ok_or_else(|| format!("unknown kind '{kind}' (versioned, mirror or sync)"))?;
+                .ok_or("--kind is required (versioned, folders, mirror, update or sync)")?;
+            let kind = btu_jobs::Kind::parse(kind).ok_or_else(|| {
+                format!("unknown kind '{kind}' (versioned, folders, mirror, update or sync)")
+            })?;
+            let conflict = match a.opt("--conflict") {
+                None => btu_jobs::Conflict::default(),
+                Some(c) => btu_jobs::Conflict::parse(c)
+                    .ok_or_else(|| format!("unknown --conflict '{c}' (keepboth or newer)"))?,
+            };
             let abs = |s: &str| {
                 std::path::absolute(s)
                     .map(|p| p.to_string_lossy().into_owned())
@@ -1160,6 +1212,9 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 catch_up: !a.flag("--no-catch-up"),
                 skip_on_battery: a.flag("--skip-on-battery"),
                 shared_skip: !a.flag("--no-shared-skip"),
+                undo_days: a.num("--undo-days")?.unwrap_or(0),
+                conflict,
+                check_copies: a.flag("--check-copies"),
             };
             job.validate()?;
             let mut cfg = store.load()?;
@@ -1475,11 +1530,64 @@ fn cmd_mirror(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_agent(store: &Store) {
+fn cmd_agent(store: &Store) -> Result<(), String> {
+    let _lock = service::agent_lock(store).ok_or(service::LOCK_HELD)?;
     let stop = std::sync::atomic::AtomicBool::new(false);
     runner::agent(store, &stop, &mut |m| {
         println!("{}  {m}", time::format(now_secs()))
     });
+    Ok(())
+}
+
+/// Opening the window with "always run as administrator" on and not yet
+/// elevated: ask Windows to start an elevated copy (with `--no-elevate`, so
+/// it can never loop). True if that copy started and this one should exit;
+/// false (declined, failed) means carry on unelevated.
+fn relaunched_as_admin(store: &Store, given: &[String]) -> bool {
+    if !settings::Settings::load(store).always_admin || elevate::is_elevated() {
+        return false;
+    }
+    let mut args = given.to_vec();
+    if args.is_empty() {
+        args.push("gui".into());
+    }
+    args.push("--no-elevate".into());
+    match elevate::relaunch_elevated(&args) {
+        Ok(()) => {
+            applog::log("window: restarted as administrator ('always run as administrator' is on)");
+            true
+        }
+        Err(e) => {
+            applog::log(&format!("window: staying unelevated: {e}"));
+            false
+        }
+    }
+}
+
+/// `btu service status|install|uninstall|start|stop|run`.
+fn cmd_service(store: &Store, rest: &[String]) -> Result<(), String> {
+    const USE: &str = "usage: btu service status | install | uninstall | start | stop | run";
+    let (sub, more) = rest.split_first().ok_or(USE)?;
+    Args::parse(more, &[], &[])?;
+    let msg = match sub.as_str() {
+        "status" => {
+            let st = service::status()?;
+            format!(
+                "The {} service is {}.\nThis program is {}running as administrator.",
+                service::name(),
+                st.describe(),
+                if elevate::is_elevated() { "" } else { "not " }
+            )
+        }
+        "install" => service::install(&store.config_path)?,
+        "uninstall" => service::uninstall()?,
+        "start" => service::start()?,
+        "stop" => service::stop()?,
+        "run" => return service::run(store),
+        other => return Err(format!("unknown service command '{other}'. {USE}")),
+    };
+    println!("{msg}");
+    Ok(())
 }
 
 /// Started by double-clicking (the console was created just for us): hide

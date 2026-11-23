@@ -83,6 +83,32 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             }
         });
     }
+    // Plain-folder backups need no restoring: open the version and copy.
+    let folder_jobs: Vec<(String, String)> = app
+        .cfg
+        .jobs
+        .iter()
+        .filter(|j| j.kind == btu_jobs::Kind::Folders)
+        .map(|j| (j.name.clone(), j.destination.clone()))
+        .collect();
+    for (name, dest) in folder_jobs {
+        let versions = btu_jobs::folders::list(std::path::Path::new(&dest));
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("{name}: {} versions in plain folders", versions.len()));
+            if ui.small_button("Open destination").clicked() {
+                let _ = std::process::Command::new("explorer").arg(&dest).spawn();
+            }
+            for v in versions.iter().rev().take(8) {
+                if ui
+                    .small_button(&v.name)
+                    .on_hover_text("Open this version in Explorer; copy back what you need")
+                    .clicked()
+                {
+                    let _ = std::process::Command::new("explorer").arg(&v.path).spawn();
+                }
+            }
+        });
+    }
     let Some(repo_path) = app.restore.loaded_repo.clone() else {
         ui.add_space(20.0);
         ui.weak("Open a backup destination to see its snapshots.");

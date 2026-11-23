@@ -147,6 +147,7 @@ dependencies = [
  "egui",
  "egui-winit",
  "png",
+ "serde",
  "serde_json",
  "softbuffer",
  "windows-sys 0.61.2",

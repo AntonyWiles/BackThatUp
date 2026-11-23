@@ -6,15 +6,17 @@ use btu_core::Ignore;
 use btu_core::ignore::parse_size;
 use btu_jobs::selection::{Selection, within};
 use btu_jobs::typescan::TypeStat;
-use btu_jobs::{Job, Kind, Retention, Schedule, Vss};
+use btu_jobs::{Conflict, Job, Kind, Retention, Schedule, Vss};
 use egui::{self, Color32, Margin, RichText, Sense, Stroke};
 
 use super::files::{self, Action};
+use super::{details, sizer};
 use super::style::{self, ACCENT, ACCENT_BG, MUTED, RED, SURFACE, SURFACE2, icon};
 use super::{App, Done, PickTarget, TypesFor, job_health, now_secs, picker, schedule, skip};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
+    Type,
     Files,
     Skip,
     Schedule,
@@ -25,6 +27,7 @@ pub enum Section {
 impl Section {
     pub fn parse(s: &str) -> Option<Section> {
         Some(match s {
+            "type" => Section::Type,
             "files" => Section::Files,
             "skip" | "exclusions" => Section::Skip,
             "schedule" => Section::Schedule,
@@ -36,6 +39,7 @@ impl Section {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Section::Type => "type",
             Section::Files => "files",
             Section::Skip => "skip",
             Section::Schedule => "schedule",
@@ -61,6 +65,9 @@ pub struct Editor {
     shared_skip: bool,
     retention: Retention,
     keep_deleted: bool,
+    undo_days: u32,
+    conflict: Conflict,
+    check_copies: bool,
     test_restore: u32,
     verify: bool,
     full_verify_days: u32,
@@ -76,6 +83,13 @@ pub struct Editor {
     pub section: Section,
     /// File types found in the job's folders.
     pub found: Option<Vec<TypeStat>>,
+    /// The files pane beside the tree.
+    pub details: details::Details,
+    /// The live count of what the job backs up.
+    pub sizer: sizer::Sizer,
+    /// Each source with every rule that applies in it, for the files pane,
+    /// and what they were made from.
+    rules: (u64, Vec<(String, Ignore)>),
 }
 
 impl Editor {
@@ -95,6 +109,9 @@ impl Editor {
                 shared_skip: j.shared_skip,
                 retention: j.retention,
                 keep_deleted: j.keep_deleted,
+                undo_days: j.undo_days,
+                conflict: j.conflict,
+                check_copies: j.check_copies,
                 test_restore: j.test_restore,
                 verify: j.verify,
                 full_verify_days: j.full_verify_days,
@@ -107,11 +124,14 @@ impl Editor {
                 excl_seen: false,
                 section: Section::Files,
                 found: None,
+                details: details::Details::default(),
+                sizer: sizer::Sizer::default(),
+                rules: (0, Vec::new()),
             },
             None => Editor {
                 saved: None,
                 name: String::new(),
-                kind: Kind::Versioned,
+                kind: Kind::Folders,
                 sel: Selection::default(),
                 destination: String::new(),
                 skip: skip::Edit::new(&[], &[], None),
@@ -130,6 +150,9 @@ impl Editor {
                     ..Default::default()
                 },
                 keep_deleted: true,
+                undo_days: 30,
+                conflict: Conflict::KeepBoth,
+                check_copies: false,
                 test_restore: 20,
                 verify: true,
                 full_verify_days: 30,
@@ -140,8 +163,11 @@ impl Editor {
                 switch_to: None,
                 tree: files::Tree::default(),
                 excl_seen: false,
-                section: Section::Destination,
+                section: Section::Type,
                 found: None,
+                details: details::Details::default(),
+                sizer: sizer::Sizer::default(),
+                rules: (0, Vec::new()),
             },
         };
         // Compare against the job as this editor would write it, so an
@@ -153,6 +179,8 @@ impl Editor {
             }
         }
         ed.tree.reveal(&ed.sel);
+        ed.details.folder = ed.sel.sources.first().cloned();
+        ed.tree.selected = ed.details.folder.clone();
         ed
     }
 
@@ -169,8 +197,17 @@ impl Editor {
     }
 
     fn build(&self) -> Result<Job, String> {
+        let job = self.draft()?;
+        job.validate()?;
+        Ok(job)
+    }
+
+    /// The job as edited, not yet checked (it may have no destination).
+    fn draft(&self) -> Result<Job, String> {
         self.skip.check()?;
         let versioned = self.kind == Kind::Versioned;
+        let versions = self.kind_keeps_versions();
+        let one_way = !versions;
         let job = Job {
             name: self.name.trim().to_string(),
             kind: self.kind,
@@ -186,20 +223,112 @@ impl Editor {
             catch_up: self.catch_up,
             skip_on_battery: self.skip_on_battery,
             shared_skip: self.shared_skip,
-            retention: if versioned {
+            retention: if versions {
                 self.retention
             } else {
                 Retention::default()
             },
             keep_deleted: self.keep_deleted,
+            undo_days: if one_way && self.keep_deleted { self.undo_days } else { 0 },
+            conflict: if self.kind == Kind::Sync {
+                self.conflict
+            } else {
+                Conflict::default()
+            },
+            check_copies: !versioned && self.check_copies,
             test_restore: if versioned { self.test_restore } else { 0 },
             verify: versioned && self.verify,
             full_verify_days: if versioned { self.full_verify_days } else { 0 },
             vss: if versioned { self.vss } else { Vss::Auto },
             enabled: self.enabled,
         };
-        job.validate()?;
         Ok(job)
+    }
+
+    /// What the size count and the files pane depend on.
+    fn rules_key(&self, shared: &btu_jobs::SkipList) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.sel.sources.hash(&mut h);
+        self.sel.skip.hash(&mut h);
+        self.skip.types.hash(&mut h);
+        self.skip.rules().hash(&mut h);
+        self.skip.max_size().hash(&mut h);
+        self.shared_skip.hash(&mut h);
+        if self.shared_skip {
+            format!("{shared:?}").hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Each source with all the rules that apply in it: skipped paths,
+    /// file types, patterns, the size limit and the shared list.
+    fn source_rules(&self, shared: &btu_jobs::SkipList) -> Vec<(String, Ignore)> {
+        let Ok(job) = self.draft() else {
+            return roots(&self.sel)
+                .into_iter()
+                .map(|(p, i)| (p.to_string_lossy().into_owned(), i))
+                .collect();
+        };
+        self.sel
+            .sources
+            .iter()
+            .map(|s| (s.clone(), job.ignore_with(s, shared).unwrap_or_default()))
+            .collect()
+    }
+
+    /// Keep the live size count and the pane's rules up to date.
+    pub fn update_count(&mut self, shared: &btu_jobs::SkipList, ctx: &egui::Context) {
+        let key = self.rules_key(shared);
+        if self.rules.0 != key || self.rules.1.len() != self.sel.sources.len() {
+            self.rules = (key, self.source_rules(shared));
+        }
+        let rules = self.rules.1.clone();
+        let ctx = ctx.clone();
+        self.sizer.update(
+            key,
+            move || rules.into_iter().map(|(s, i)| (std::path::PathBuf::from(s), i)).collect(),
+            move || ctx.request_repaint(),
+        );
+    }
+
+    /// Whether `path` is backed up, for the files pane.
+    pub fn status(&self, path: &str, dir: bool, size: u64) -> details::Status {
+        use btu_jobs::selection::Check;
+        let Some(src) = self.sel.source_of(path) else {
+            return details::Status::Outside;
+        };
+        match self.sel.check(path) {
+            Check::Off => return details::Status::Unticked,
+            Check::Partial => return details::Status::Partly,
+            Check::On => {}
+        }
+        let rel = path
+            .get(src.len()..)
+            .unwrap_or_default()
+            .trim_start_matches(['\\', '/'])
+            .replace('\\', "/");
+        let excluded = !rel.is_empty()
+            && self
+                .rules
+                .1
+                .iter()
+                .find(|(s, _)| s.eq_ignore_ascii_case(src))
+                .is_some_and(|(_, ig)| ig.excluded(&rel, dir, size));
+        if excluded {
+            details::Status::Rule
+        } else {
+            details::Status::In
+        }
+    }
+
+    /// Versioned and plain-folder versions: many sources, versions kept.
+    pub fn kind_keeps_versions(&self) -> bool {
+        matches!(self.kind, Kind::Versioned | Kind::Folders)
+    }
+
+    pub fn kind_many_sources(&self) -> bool {
+        self.kind_keeps_versions()
     }
 
     /// Skipped paths that are inside a source.
@@ -215,7 +344,7 @@ impl Editor {
     /// Tick or untick a path in the tree. Mirror and sync jobs have exactly
     /// one source, so ticking a folder outside it makes that the source.
     pub fn tick(&mut self, path: &str, on: bool) {
-        if on && self.kind != Kind::Versioned && self.sel.source_of(path).is_none() {
+        if on && !self.kind_many_sources() && self.sel.source_of(path).is_none() {
             self.sel = Selection::default();
         }
         self.sel.set(path, on, &files::children);
@@ -330,6 +459,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         .map(|r| r.started);
     let drops = std::mem::take(&mut app.drops);
     let Some(ed) = app.editor.as_mut() else { return };
+    ed.update_count(&app.cfg.skip, ctx);
 
     // Unsaved changes and another job was clicked.
     let mut switch: Option<(Option<String>, bool)> = None;
@@ -438,6 +568,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            // Six tabs share the width.
+            let tab_w = ((ui.available_width() - 5.0 * 6.0) / 6.0 - 30.0).max(90.0);
             let files_sub = match ed.sel.sources.len() {
                 0 => ("Nothing ticked".to_string(), true),
                 1 => ("1 folder".to_string(), false),
@@ -460,38 +592,42 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 (short_path(&ed.destination), false)
             };
             let opt_sub = match ed.kind {
-                Kind::Versioned => {
-                    let r = ed.retention;
-                    let mut parts = Vec::new();
-                    for (n, w) in [
-                        (r.last, "last"),
-                        (r.hourly, "hourly"),
-                        (r.daily, "daily"),
-                        (r.weekly, "weekly"),
-                        (r.monthly, "monthly"),
-                        (r.yearly, "yearly"),
-                    ] {
-                        if n > 0 {
-                            parts.push(format!("{n} {w}"));
-                        }
-                    }
-                    if parts.is_empty() {
-                        "Keep all versions".to_string()
-                    } else {
-                        format!("Keep {}", parts.join(", "))
-                    }
-                }
-                _ if ed.keep_deleted => "Undo bin on".to_string(),
-                _ => "Undo bin off".to_string(),
+                Kind::Versioned if ed.verify || ed.test_restore > 0 => "Checks on".to_string(),
+                Kind::Versioned => "No checks".to_string(),
+                _ if ed.check_copies => "Copies checked".to_string(),
+                _ => "Defaults".to_string(),
             };
+            let c = ed.sizer.count();
+            let files_sub = if files_sub.1 {
+                files_sub
+            } else {
+                (
+                    format!(
+                        "{}, {}{}",
+                        files_sub.0,
+                        btu_scan::human_bytes(c.bytes),
+                        if c.done { "" } else { "…" }
+                    ),
+                    false,
+                )
+            };
+            let dest_sub = if dest_sub.1 {
+                dest_sub
+            } else if ed.kind_keeps_versions() {
+                (format!("{}, {}", dest_sub.0, versions_words(ed.retention)), false)
+            } else {
+                dest_sub
+            };
+            let (_, type_sub) = kind_word(ed.kind);
             for (s, ic, title, (sub, warn)) in [
+                (Section::Type, kind_word(ed.kind).0, "Type of backup", (type_sub.to_string(), false)),
                 (Section::Destination, icon::DRIVE, "Destination", dest_sub),
-                (Section::Files, icon::FOLDER, "Files", files_sub),
+                (Section::Files, icon::FOLDER, "What to back up", files_sub),
                 (Section::Skip, icon::BLOCK, "Exclusions", (skip_sub, false)),
                 (Section::Schedule, icon::CALENDAR, "Schedule", (sched_sub, false)),
-                (Section::Options, icon::SETTINGS, "Options", (opt_sub, false)),
+                (Section::Options, icon::SETTINGS, "Checks", (opt_sub, false)),
             ] {
-                if section_tab(ui, ed.section == s, ic, title, &sub, warn).clicked() {
+                if section_tab(ui, tab_w, ed.section == s, ic, title, &sub, warn).clicked() {
                     ed.section = s;
                 }
             }
@@ -569,6 +705,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         );
                     });
             }
+            Section::Type => {
+                egui::ScrollArea::vertical()
+                    .id_salt("type_scroll")
+                    .show(ui, |ui| type_of_backup(ed, ui));
+            }
             Section::Destination => {
                 egui::ScrollArea::vertical()
                     .id_salt("dest_scroll")
@@ -625,11 +766,62 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
 }
 
-fn kind_word(k: Kind) -> (&'static str, &'static str) {
+/// The icon and short name of each type of backup, in plain words.
+pub fn kind_word(k: Kind) -> (&'static str, &'static str) {
     match k {
-        Kind::Versioned => (icon::LIBRARY, "Keeps versions"),
-        Kind::Mirror => (icon::COPY, "Exact copy"),
+        Kind::Folders => (icon::FOLDER, "Versions in plain folders"),
+        Kind::Versioned => (icon::LIBRARY, "Versions, compressed"),
+        Kind::Mirror => (icon::COPY, "Mirror"),
+        Kind::Update => (icon::FORWARD, "Copy new and changed"),
         Kind::Sync => (icon::SYNC, "Two-way sync"),
+    }
+}
+
+/// What each type does, in a sentence.
+pub fn kind_about(k: Kind) -> &'static str {
+    match k {
+        Kind::Folders => {
+            "Each backup is a normal dated folder you can open in Explorer. \
+             Files that haven't changed take no extra space."
+        }
+        Kind::Versioned => {
+            "Every version, compressed and deduplicated: the smallest backups, \
+             but you need BackThatUp to open them."
+        }
+        Kind::Mirror => {
+            "The destination becomes an exact copy of the source. Files \
+             deleted from the source are deleted there too."
+        }
+        Kind::Update => {
+            "New and changed files are copied. Nothing is ever deleted from \
+             the destination."
+        }
+        Kind::Sync => {
+            "Two folders kept the same: changes on either side are copied to \
+             the other."
+        }
+    }
+}
+
+/// "keeps 10 latest, 7 daily…" or "keeps every version".
+fn versions_words(r: Retention) -> String {
+    let mut parts = Vec::new();
+    for (n, w) in [
+        (r.last, "latest"),
+        (r.hourly, "hourly"),
+        (r.daily, "daily"),
+        (r.weekly, "weekly"),
+        (r.monthly, "monthly"),
+        (r.yearly, "yearly"),
+    ] {
+        if n > 0 {
+            parts.push(format!("{n} {w}"));
+        }
+    }
+    if parts.is_empty() {
+        "keeps every version".to_string()
+    } else {
+        format!("keeps {}", parts.join(", "))
     }
 }
 
@@ -647,6 +839,7 @@ fn short_path(p: &str) -> String {
 /// One of the section tabs: an icon, a word and a short summary below.
 fn section_tab(
     ui: &mut egui::Ui,
+    width: f32,
     selected: bool,
     ic: &str,
     title: &str,
@@ -663,8 +856,7 @@ fn section_tab(
         .corner_radius(10)
         .inner_margin(Margin::symmetric(14, 8))
         .show(ui, |ui| {
-            ui.set_min_width(150.0);
-            ui.set_max_width(260.0);
+            ui.set_width(width);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal(|ui| {
@@ -816,17 +1008,20 @@ fn job_card(
     r
 }
 
-/// Type and destination.
-fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui::Ui) {
+/// The type of backup: one card per type, then what that type can do.
+fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
     style::card(ui, |ui| {
         ui.set_width(ui.available_width());
-        style::title(ui, icon::SLIDERS, "Kind of backup");
-        ui.horizontal(|ui| {
-            for (k, ic, title, sub) in [
-                (Kind::Versioned, icon::LIBRARY, "Keep versions", "Every change kept, go back to any day"),
-                (Kind::Mirror, icon::COPY, "Exact copy", "Destination matches the source"),
-                (Kind::Sync, icon::SYNC, "Two-way sync", "Changes go both ways"),
-            ] {
+        style::title(ui, icon::SLIDERS, "Type of backup");
+        // As many cards a row as fit.
+        let kinds = [Kind::Folders, Kind::Versioned, Kind::Mirror, Kind::Update, Kind::Sync];
+        let gap = ui.spacing().item_spacing.x;
+        let per_row = (((ui.available_width() + gap) / (220.0 + 30.0 + gap)) as usize).clamp(1, 5);
+        let card_w = (ui.available_width() + gap) / per_row as f32 - gap - 30.0;
+        for row in kinds.chunks(per_row) {
+          ui.horizontal(|ui| {
+            for &k in row {
+                let (ic, title) = kind_word(k);
                 let sel = ed.kind == k;
                 let r = egui::Frame::new()
                     .fill(if sel { ACCENT_BG } else { style::FIELD })
@@ -837,15 +1032,21 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
                     .corner_radius(10)
                     .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
-                        ui.set_width(230.0);
+                        ui.set_width(card_w);
+                        ui.set_min_height(118.0);
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(ic).size(28.0).color(if sel {
-                                Color32::WHITE
-                            } else {
-                                ACCENT
-                            }));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(ic).size(24.0).color(if sel {
+                                    Color32::WHITE
+                                } else {
+                                    ACCENT
+                                }));
+                                if matches!(k, Kind::Folders) {
+                                    style::badge(ui, "Recommended", Color32::WHITE, style::SURFACE2);
+                                }
+                            });
                             ui.label(RichText::new(title).family(style::semibold()).size(16.0));
-                            ui.label(RichText::new(sub).size(12.5).color(MUTED));
+                            ui.label(RichText::new(kind_about(k)).size(12.5).color(MUTED));
                         });
                     })
                     .response
@@ -860,22 +1061,89 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
                 }
                 if r.clicked() {
                     ed.kind = k;
-                    if k != Kind::Versioned && ed.sel.sources.len() > 1 {
+                    if !ed.kind_many_sources() && ed.sel.sources.len() > 1 {
                         ed.sel.sources.truncate(1);
                     }
                 }
             }
-        });
+          });
+        }
     });
     ui.add_space(10.0);
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        style::title(ui, icon::EYE, "What you will find in the destination");
+        let lines: &[&str] = match ed.kind {
+            Kind::Folders => &[
+                "A folder per backup, named by date and time, for example \"2026-11-24 020000\".",
+                "Inside it, your files as they were, under the drive letter: C\\Users\\you\\Documents\\…",
+                "Open any of them in Explorer, or copy a file back by hand. No app needed.",
+                "Files that didn't change are hard links to the previous backup, so they take no extra space (on NTFS drives; elsewhere they are copied).",
+            ],
+            Kind::Versioned => &[
+                "A BackThatUp repository: your files split into chunks, compressed (zstd), stored once however many backups use them, and checked with BLAKE3 hashes.",
+                "Not readable in Explorer. Use Restore in this app (or \"btu restore\") to get files back.",
+                "Pick this when space matters most, or for many versions of big files that change a little.",
+            ],
+            Kind::Mirror => &[
+                "An exact, normal copy of the source folder, readable in Explorer.",
+                "Only the latest state: older versions are not kept, apart from the undo folder below.",
+            ],
+            Kind::Update => &[
+                "A normal copy of the source folder, readable in Explorer.",
+                "Files you delete from the source stay in the destination, so it only ever grows.",
+            ],
+            Kind::Sync => &[
+                "Both folders hold the same normal files. Edit either one; the other catches up on the next run.",
+                "A file deleted on one side is deleted on the other.",
+            ],
+        };
+        for l in lines {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("•").color(MUTED));
+                ui.label(*l);
+            });
+        }
+    });
+    if ed.kind == Kind::Sync {
+        ui.add_space(10.0);
+        style::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            style::title(ui, icon::SYNC, "When a file changed on both sides");
+            style::segmented(
+                ui,
+                &mut ed.conflict,
+                &[
+                    (Conflict::KeepBoth, icon::COPY, "Keep both copies"),
+                    (Conflict::Newer, icon::CLOCK, "Newer one wins"),
+                ],
+            );
+            ui.label(
+                RichText::new(match ed.conflict {
+                    Conflict::KeepBoth => {
+                        "The newer one keeps the name; the other is kept beside it as \"name (conflict …)\"."
+                    }
+                    Conflict::Newer => {
+                        "The older one is replaced (and kept in the undo folder when that is on)."
+                    }
+                })
+                .size(12.5)
+                .color(MUTED),
+            );
+        });
+    }
+}
+
+/// Where the backup goes, how much room it has, and what is kept there.
+fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui::Ui) {
     style::card(ui, |ui| {
         ui.set_width(ui.available_width());
         style::title(
             ui,
             icon::DRIVE,
             match ed.kind {
-                Kind::Versioned => "Save backups in",
-                Kind::Mirror => "Copy to",
+                Kind::Versioned | Kind::Folders => "Save backups in",
+                Kind::Mirror | Kind::Update => "Copy to",
                 Kind::Sync => "Keep in sync with",
             },
         );
@@ -891,6 +1159,7 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
         if let Some(p) = picker::inline(pick, ui, PickTarget::EditorDest) {
             ed.destination = p;
         }
+        let c = ed.sizer.count();
         let free = free_space(&ed.destination);
         if let Some((free, total)) = free {
             ui.add_space(4.0);
@@ -907,6 +1176,158 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
                 );
             });
         }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icon::FOLDER).color(MUTED));
+            let what = match ed.kind {
+                Kind::Versioned => "The first backup needs up to",
+                _ => "The first backup needs about",
+            };
+            ui.label(format!("{what} {}", btu_scan::human_bytes(c.bytes)));
+            if !c.done {
+                super::busy_marker(ui);
+                ui.label(RichText::new("still counting").size(12.5).color(MUTED));
+            }
+            if let Some((free, _)) = free
+                && c.bytes > free
+            {
+                ui.colored_label(style::AMBER, style::label(icon::WARNING, "more than is free"));
+            }
+        });
+        if ed.kind == Kind::Versioned {
+            ui.label(
+                RichText::new("Compression and deduplication usually make it smaller.")
+                    .size(12.5)
+                    .color(MUTED),
+            );
+        }
+    });
+    ui.add_space(10.0);
+    if ed.kind_keeps_versions() {
+        versions_to_keep(ed, ui);
+    } else {
+        style::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            style::title(ui, icon::UNDO, "Undo folder");
+            style::switch_row(
+                ui,
+                &mut ed.keep_deleted,
+                icon::DELETE,
+                "Keep files that get deleted or replaced in the destination",
+            );
+            ui.add_enabled_ui(ed.keep_deleted, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(46.0);
+                    let mut forever = ed.undo_days == 0;
+                    if ui.checkbox(&mut forever, "Forever").changed() {
+                        ed.undo_days = if forever { 0 } else { 30 };
+                    }
+                    if !forever {
+                        ui.label(RichText::new("for").color(MUTED));
+                        ui.add(egui::DragValue::new(&mut ed.undo_days).range(1..=3650));
+                        ui.label(RichText::new("days").color(MUTED));
+                    }
+                });
+                ui.label(
+                    RichText::new("They go into .btu-deleted in the destination, in a folder per run.")
+                        .size(12.5)
+                        .color(MUTED),
+                );
+            });
+        });
+    }
+}
+
+/// How many versions are kept, with quick choices.
+fn versions_to_keep(ed: &mut Editor, ui: &mut egui::Ui) {
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        style::title(ui, icon::HISTORY, "Versions to keep");
+        ui.label(
+            RichText::new(
+                "Older backups are thinned out after each run. The newest is always kept. \
+                 Leave all at – to keep every version.",
+            )
+            .size(12.5)
+            .color(MUTED),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for (label, v) in [
+                ("Latest", &mut ed.retention.last),
+                ("One per hour", &mut ed.retention.hourly),
+                ("One per day", &mut ed.retention.daily),
+                ("One per week", &mut ed.retention.weekly),
+                ("One per month", &mut ed.retention.monthly),
+                ("One per year", &mut ed.retention.yearly),
+            ] {
+                egui::Frame::new()
+                    .fill(style::FIELD)
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(96.0);
+                            style::caption(ui, label);
+                            ui.add(
+                                egui::DragValue::new(v)
+                                    .range(0..=999)
+                                    .speed(0.2)
+                                    .custom_formatter(|n, _| {
+                                        if n == 0.0 { "–".into() } else { format!("{n}") }
+                                    }),
+                            );
+                        });
+                    });
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (text, r) in [
+                (
+                    "A week",
+                    Retention {
+                        daily: 7,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "A month",
+                    Retention {
+                        daily: 7,
+                        weekly: 4,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "A year",
+                    Retention {
+                        last: 10,
+                        daily: 7,
+                        weekly: 4,
+                        monthly: 12,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "Years",
+                    Retention {
+                        daily: 7,
+                        weekly: 4,
+                        monthly: 12,
+                        yearly: 10,
+                        ..Default::default()
+                    },
+                ),
+                ("Every version", Retention::default()),
+            ] {
+                if ui
+                    .add(egui::Button::new(text).selected(ed.retention == r))
+                    .clicked()
+                {
+                    ed.retention = r;
+                }
+            }
+        });
+        ui.label(RichText::new(format!("This job {}.", versions_words(ed.retention))).color(MUTED));
     });
 }
 
@@ -924,144 +1345,77 @@ fn free_space(path: &str) -> Option<(u64, u64)> {
     Some((d.free?, d.total?))
 }
 
-/// Versions kept, checks, open files, safety.
+/// Checks after each run, and open files.
 fn options(ed: &mut Editor, ui: &mut egui::Ui) {
-    if ed.kind == Kind::Versioned {
+    if ed.kind != Kind::Versioned {
         style::card(ui, |ui| {
             ui.set_width(ui.available_width());
-            style::title(ui, icon::HISTORY, "Versions to keep");
-            ui.horizontal(|ui| {
-                for (label, v) in [
-                    ("Latest", &mut ed.retention.last),
-                    ("Hourly", &mut ed.retention.hourly),
-                    ("Daily", &mut ed.retention.daily),
-                    ("Weekly", &mut ed.retention.weekly),
-                    ("Monthly", &mut ed.retention.monthly),
-                    ("Yearly", &mut ed.retention.yearly),
-                ] {
-                    egui::Frame::new()
-                        .fill(style::FIELD)
-                        .corner_radius(10)
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.set_width(72.0);
-                                style::caption(ui, label);
-                                ui.add(
-                                    egui::DragValue::new(v)
-                                        .range(0..=999)
-                                        .speed(0.2)
-                                        .custom_formatter(|n, _| {
-                                            if n == 0.0 { "–".into() } else { format!("{n}") }
-                                        }),
-                                );
-                            });
-                        });
-                }
-            });
-            ui.horizontal(|ui| {
-                for (text, r) in [
-                    (
-                        "A week",
-                        Retention {
-                            daily: 7,
-                            ..Default::default()
-                        },
-                    ),
-                    (
-                        "A month",
-                        Retention {
-                            daily: 7,
-                            weekly: 4,
-                            ..Default::default()
-                        },
-                    ),
-                    (
-                        "A year",
-                        Retention {
-                            daily: 7,
-                            weekly: 4,
-                            monthly: 12,
-                            ..Default::default()
-                        },
-                    ),
-                    (
-                        "Years",
-                        Retention {
-                            daily: 7,
-                            weekly: 4,
-                            monthly: 12,
-                            yearly: 10,
-                            ..Default::default()
-                        },
-                    ),
-                    ("Everything", Retention::default()),
-                ] {
-                    if ui
-                        .add(egui::Button::new(text).selected(ed.retention == r))
-                        .clicked()
-                    {
-                        ed.retention = r;
-                    }
-                }
-            });
-        });
-        ui.add_space(10.0);
-        style::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            style::title(ui, icon::DONE, "Check after each run");
-            ui.horizontal(|ui| {
-                let mut on = ed.test_restore > 0;
-                if style::switch_row(ui, &mut on, "", "Test-restore").changed() {
-                    ed.test_restore = if on { 20 } else { 0 };
-                }
-                ui.add_enabled_ui(on, |ui| {
-                    ui.add(egui::DragValue::new(&mut ed.test_restore).range(0..=10_000));
-                    ui.label(RichText::new("random files").color(MUTED));
-                });
-            });
-            ui.horizontal(|ui| {
-                style::switch_row(ui, &mut ed.verify, "", "Verify");
-                ui.label(RichText::new("every chunk the snapshots need is there").color(MUTED));
-            });
-            ui.horizontal(|ui| {
-                let mut on = ed.full_verify_days > 0;
-                if style::switch_row(ui, &mut on, "", "Full verify").changed() {
-                    ed.full_verify_days = if on { 30 } else { 0 };
-                }
-                ui.add_enabled_ui(on, |ui| {
-                    ui.label(RichText::new("re-read all data every").color(MUTED));
-                    ui.add(egui::DragValue::new(&mut ed.full_verify_days).range(0..=3650));
-                    ui.label(RichText::new("days").color(MUTED));
-                });
-            });
-        });
-        ui.add_space(10.0);
-        style::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            style::title(ui, icon::KEY, "Open and locked files");
-            style::segmented(
-                ui,
-                &mut ed.vss,
-                &[
-                    (Vss::Auto, icon::SHIELD, "Shadow copy when possible"),
-                    (Vss::Require, icon::SHIELD, "Always shadow copy"),
-                    (Vss::Off, icon::CLOSE, "Never"),
-                ],
-            );
-        });
-    } else {
-        style::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            style::title(ui, icon::SHIELD, "Safety");
+            style::title(ui, icon::DONE, "Check the copies");
             style::switch_row(
                 ui,
-                &mut ed.keep_deleted,
-                icon::DELETE,
-                "Keep replaced and deleted files in .btu-deleted",
+                &mut ed.check_copies,
+                icon::EYE,
+                "Read each copied file back and compare it with the original",
+            );
+            ui.label(
+                RichText::new("Slower, but a bad disk or cable is caught at once.")
+                    .size(12.5)
+                    .color(MUTED),
             );
         });
+        return;
     }
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        style::title(ui, icon::DONE, "Check after each run");
+        ui.horizontal(|ui| {
+            let mut on = ed.test_restore > 0;
+            if style::switch_row(ui, &mut on, "", "Test restore").changed() {
+                ed.test_restore = if on { 20 } else { 0 };
+            }
+            ui.add_enabled_ui(on, |ui| {
+                ui.add(egui::DragValue::new(&mut ed.test_restore).range(0..=10_000));
+                ui.label(RichText::new("random files to a scratch folder and compare them").color(MUTED));
+            });
+        });
+        ui.horizontal(|ui| {
+            style::switch_row(ui, &mut ed.verify, "", "Quick check");
+            ui.label(RichText::new("make sure every piece the backups need is there").color(MUTED));
+        });
+        ui.horizontal(|ui| {
+            let mut on = ed.full_verify_days > 0;
+            if style::switch_row(ui, &mut on, "", "Full check").changed() {
+                ed.full_verify_days = if on { 30 } else { 0 };
+            }
+            ui.add_enabled_ui(on, |ui| {
+                ui.label(RichText::new("read all stored data back every").color(MUTED));
+                ui.add(egui::DragValue::new(&mut ed.full_verify_days).range(0..=3650));
+                ui.label(RichText::new("days").color(MUTED));
+            });
+        });
+    });
+    ui.add_space(10.0);
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        style::title(ui, icon::KEY, "Files that are open or locked");
+        style::segmented(
+            ui,
+            &mut ed.vss,
+            &[
+                (Vss::Auto, icon::SHIELD, "Shadow copy when possible"),
+                (Vss::Require, icon::SHIELD, "Always shadow copy"),
+                (Vss::Off, icon::CLOSE, "Never"),
+            ],
+        );
+        ui.label(
+            RichText::new(
+                "A shadow copy reads files as they were at one moment, even ones open in \
+                 other programs. It needs administrator rights.",
+            )
+            .size(12.5)
+            .color(MUTED),
+        );
+    });
 }
 
 /// The tree, with what is in and what is left out underneath.
@@ -1070,9 +1424,11 @@ fn what_to_back_up(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut 
         legend(ui, files::Mark::On, "Backed up");
         legend(ui, files::Mark::Partial, "Partly");
         legend(ui, files::Mark::Off, "Excluded");
-        if ed.kind != Kind::Versioned {
+        if !ed.kind_many_sources() {
             style::badge(ui, "One folder", Color32::WHITE, ACCENT_BG);
         }
+        ui.add_space(8.0);
+        total_label(ui, &ed.sizer);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if style::button(ui, icon::REFRESH, "Refresh").clicked() {
                 ed.tree.refresh();
@@ -1126,9 +1482,32 @@ fn what_to_back_up(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut 
                     }
                 });
         });
+    // The files of the folder picked in the tree.
+    let mut det = std::mem::take(&mut ed.details);
+    let mut opened = None;
+    egui::Panel::right("file_details")
+        .resizable(true)
+        .default_size(520.0)
+        .min_size(300.0)
+        .show(ui, |ui| {
+            let (acts, open) = det.show(ui, &|p, d, s| ed.status(p, d, s));
+            actions.extend(acts);
+            opened = open;
+        });
+    ed.details = det;
+    if let Some(o) = opened {
+        ed.tree.reveal_path(&o);
+        ed.tree.set_open(&o, true);
+        ed.tree.selected = Some(o);
+    }
     let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
     let rect = ui.available_rect_before_wrap();
+    let before = ed.tree.selected.clone();
     actions.extend(ed.tree.show(ui, &ed.sel, false));
+    if ed.tree.selected != before {
+        ed.details.folder = ed.tree.selected.clone();
+        ed.details.picked = None;
+    }
     for Action::Set(p, on) in actions {
         ed.tick(&p, on);
     }
@@ -1149,6 +1528,33 @@ fn what_to_back_up(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut 
             Color32::WHITE,
         );
     }
+}
+
+/// "12,345 files, 4.2 GB" and whether it is still counting.
+fn total_label(ui: &mut egui::Ui, s: &sizer::Sizer) {
+    let c = s.count();
+    let text = format!(
+        "{} files, {}",
+        details::group(c.files),
+        btu_scan::human_bytes(c.bytes)
+    );
+    let r = ui.label(RichText::new(style::label(icon::DRIVE, &text)).family(style::semibold()));
+    if !c.done {
+        super::busy_marker(ui);
+        ui.label(RichText::new("counting").size(12.5).color(MUTED));
+    }
+    let mut tip = format!("Backed up: {} files, {} bytes", details::group(c.files), details::group(c.bytes));
+    if c.left_files > 0 {
+        tip.push_str(&format!(
+            "\nLeft out by rules: {} files, {}",
+            details::group(c.left_files),
+            btu_scan::human_bytes(c.left_bytes)
+        ));
+    }
+    if c.unreadable > 0 {
+        tip.push_str(&format!("\n{} folders could not be read", c.unreadable));
+    }
+    r.on_hover_text(tip);
 }
 
 /// A tick box drawn as in the tree, with what it means.
@@ -1277,7 +1683,7 @@ impl Editor {
                 "shared_skip" => self.shared_skip = b(v)?,
                 "section" => {
                     self.section = Section::parse(&s(v)?)
-                        .ok_or("section is files, exclusions, schedule, destination or options")?
+                        .ok_or("section is type, destination, files, exclusions, schedule or options")?
                 }
                 "keep_last" => self.retention.last = n(v)?,
                 "keep_hourly" => self.retention.hourly = n(v)?,
@@ -1286,6 +1692,24 @@ impl Editor {
                 "keep_monthly" => self.retention.monthly = n(v)?,
                 "keep_yearly" => self.retention.yearly = n(v)?,
                 "keep_deleted" => self.keep_deleted = b(v)?,
+                "undo_days" => self.undo_days = n(v)?,
+                "conflict" => {
+                    self.conflict =
+                        Conflict::parse(&s(v)?).ok_or("conflict is keepboth or newer")?
+                }
+                "check_copies" => self.check_copies = b(v)?,
+                "folder" => {
+                    let f = s(v)?;
+                    self.tree.reveal_path(&f);
+                    self.tree.set_open(&f, true);
+                    self.tree.selected = Some(f.clone());
+                    self.details.folder = Some(f);
+                    self.details.picked = None;
+                }
+                "picked" => self.details.picked = Some(s(v)?),
+                "show_hidden" => self.details.show_hidden = b(v)?,
+                "only_backed_up" => self.details.only_backed_up = b(v)?,
+                "filter" => self.details.filter = s(v)?,
                 "test_restore" => self.test_restore = n(v)?,
                 "verify" => self.verify = b(v)?,
                 "full_verify_days" => self.full_verify_days = n(v)?,
@@ -1301,6 +1725,7 @@ impl Editor {
 
     /// The fields as the API reports them.
     pub fn state(&self) -> serde_json::Value {
+        let size = self.sizer.count();
         serde_json::json!({
             "name": self.name,
             "original": self.original_name(),
@@ -1322,7 +1747,55 @@ impl Editor {
             "verify": self.verify,
             "full_verify_days": self.full_verify_days,
             "found_types": self.found.as_ref().map(|f| f.len()),
+            "kind": self.kind.as_str(),
+            "kind_words": kind_word(self.kind).1,
+            "destination": self.destination,
+            "retention": {
+                "last": self.retention.last,
+                "hourly": self.retention.hourly,
+                "daily": self.retention.daily,
+                "weekly": self.retention.weekly,
+                "monthly": self.retention.monthly,
+                "yearly": self.retention.yearly,
+            },
+            "versions_words": versions_words(self.retention),
+            "keep_deleted": self.keep_deleted,
+            "undo_days": self.undo_days,
+            "conflict": self.conflict.as_str(),
+            "check_copies": self.check_copies,
+            "size": {
+                "files": size.files,
+                "bytes": size.bytes,
+                "left_files": size.left_files,
+                "left_bytes": size.left_bytes,
+                "done": size.done,
+            },
+            "folder": self.details.folder,
+            "picked": self.details.picked,
         })
+    }
+
+    /// The files pane's rows, as the API reports them.
+    pub fn files_pane(&mut self) -> serde_json::Value {
+        let mut det = std::mem::take(&mut self.details);
+        let rows = det.entries(&|p, d, s| self.status(p, d, s));
+        self.details = det;
+        serde_json::Value::Array(
+            rows.into_iter()
+                .map(|(e, s)| {
+                    serde_json::json!({
+                        "name": e.name,
+                        "path": e.full,
+                        "dir": e.dir,
+                        "size": e.size,
+                        "type": e.type_name(),
+                        "modified": e.modified,
+                        "attributes": e.attr_words(),
+                        "status": s.word(),
+                    })
+                })
+                .collect(),
+        )
     }
 
     pub fn set_error(&mut self, e: String) {

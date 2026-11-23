@@ -706,11 +706,11 @@ fn job_editor_verify_options() {
 #[test]
 fn tabs_tools_and_the_agent() {
     let w = Win::open("tabs");
-    for t in ["dashboard", "jobs", "skip", "schedule", "restore", "map", "clean", "log"] {
+    for t in ["dashboard", "jobs", "skip", "schedule", "restore", "map", "clean", "log", "settings"] {
         w.ok("tab", json!({ "tab": t }));
         assert_eq!(w.state()["tab"], json!(t));
     }
-    assert!(w.err("tab", json!({ "tab": "settings" })).contains("unknown tab"));
+    assert!(w.err("tab", json!({ "tab": "nowhere" })).contains("unknown tab"));
 
     w.ok("picker_open", json!({ "path": w.dir.0.to_string_lossy() }));
     assert_eq!(w.state()["picker_open"], json!(true));
@@ -739,4 +739,227 @@ fn tabs_tools_and_the_agent() {
     }
     w.ok("agent", json!({ "on": false }));
     assert_eq!(w.state()["agent"], json!(false));
+}
+
+/// Wait until the editor's live size count has finished; returns it.
+fn counted(w: &Win) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let size = w.state()["editor"]["size"].clone();
+        if size["done"] == json!(true) {
+            return size;
+        }
+        assert!(Instant::now() < deadline, "size count never finished: {size}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn new_jobs_start_on_type_of_backup_with_plain_folders() {
+    let w = Win::open("typetab");
+    w.ok("editor_open", json!({}));
+    let e = w.state()["editor"].clone();
+    assert_eq!(e["section"], json!("type"));
+    assert_eq!(e["kind"], json!("folders"));
+    assert_eq!(e["kind_words"], json!("Versions in plain folders"));
+    for (k, words) in [
+        ("versioned", "Versions, compressed"),
+        ("folders", "Versions in plain folders"),
+        ("mirror", "Mirror"),
+        ("update", "Copy new and changed"),
+        ("sync", "Two-way sync"),
+    ] {
+        w.ok("editor_set", json!({ "kind": k }));
+        assert_eq!(w.state()["editor"]["kind_words"], json!(words));
+    }
+    assert!(w.err("editor_set", json!({ "kind": "exact" })).contains("kind"));
+    assert!(w.err("editor_set", json!({ "conflict": "maybe" })).contains("keepboth"));
+    for s in ["type", "destination", "files", "exclusions", "schedule", "options"] {
+        w.ok("editor_set", json!({ "section": s }));
+    }
+    w.ok("editor_cancel", json!({}));
+}
+
+#[test]
+fn type_options_are_saved_only_where_they_mean_something() {
+    let w = Win::open("typeopts");
+    let src = w.path("src");
+    make_source(&src);
+    let saved = |name: &str| {
+        w.config_on_disk()["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["name"] == json!(name))
+            .cloned()
+            .unwrap()
+    };
+    // Plain folders keep versions like the compressed kind.
+    w.add_job(
+        "Folders",
+        "folders",
+        &src,
+        &w.path("f"),
+        json!({ "keep_last": 3, "keep_daily": 7, "check_copies": true, "conflict": "newer" }),
+    );
+    let j = saved("Folders");
+    assert_eq!(j["retention"]["last"], json!(3));
+    assert_eq!(j["retention"]["daily"], json!(7));
+    assert_eq!(j["check_copies"], json!(true));
+    assert!(j.get("conflict").is_none(), "conflict is sync only: {j}");
+    assert!(j.get("undo_days").is_none(), "{j}");
+
+    // Sync: conflict and how long the undo folder keeps files.
+    w.add_job(
+        "Both",
+        "sync",
+        &src,
+        &w.path("s"),
+        json!({ "conflict": "newer", "undo_days": 14, "keep_last": 3 }),
+    );
+    let j = saved("Both");
+    assert_eq!(j["conflict"], json!("newer"));
+    assert_eq!(j["undo_days"], json!(14));
+    assert!(j.get("retention").is_none(), "{j}");
+
+    // No undo folder: no days for it.
+    w.add_job(
+        "Plain",
+        "update",
+        &src,
+        &w.path("u"),
+        json!({ "keep_deleted": false, "undo_days": 14 }),
+    );
+    assert!(saved("Plain").get("undo_days").is_none());
+
+    // Reopened, the editor shows what was saved and nothing is "changed".
+    w.ok("editor_open", json!({ "name": "Both" }));
+    let e = w.state()["editor"].clone();
+    assert_eq!((e["conflict"].clone(), e["undo_days"].clone()), (json!("newer"), json!(14)));
+    assert_eq!(e["dirty"], json!(false));
+}
+
+#[test]
+fn folders_job_writes_dated_folders_readable_without_the_app() {
+    let w = Win::open("folders");
+    let src = w.path("src");
+    let dest = w.path("dest");
+    make_source(&src);
+    w.add_job("Plain", "folders", &src, &dest, json!({}));
+    w.ok("run_job", json!({ "name": "Plain" }));
+    w.wait_ok();
+    let versions: Vec<PathBuf> = fs::read_dir(&dest)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    assert_eq!(versions.len(), 1, "{versions:?}");
+    // The source is under its drive letter, byte for byte.
+    let rel = src.to_string_lossy().replacen(":\\", "\\", 1);
+    assert_eq!(tree(&versions[0].join(rel)), tree(&src));
+    assert!(dest.join("README.txt").exists());
+
+    std::thread::sleep(Duration::from_millis(1100));
+    write(&src.join("a.txt"), b"changed");
+    w.ok("run_job", json!({ "name": "Plain" }));
+    let toast = w.wait_ok();
+    assert!(toast.contains("hard-linked"), "{toast}");
+    let n = fs::read_dir(&dest).unwrap().flatten().filter(|e| e.path().is_dir()).count();
+    assert_eq!(n, 2);
+    // The Restore tab lists them without trouble.
+    w.ok("tab", json!({ "tab": "restore" }));
+    w.ok("state", json!({}));
+}
+
+#[test]
+fn update_job_never_deletes_in_the_destination() {
+    let w = Win::open("update");
+    let src = w.path("src");
+    let dest = w.path("dest");
+    make_source(&src);
+    w.add_job("Add", "update", &src, &dest, json!({}));
+    w.ok("run_job", json!({ "name": "Add" }));
+    w.wait_ok();
+    fs::remove_file(src.join("a.txt")).unwrap();
+    write(&src.join("new.txt"), b"new");
+    w.ok("run_job", json!({ "name": "Add" }));
+    w.wait_ok();
+    assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"hello");
+    assert_eq!(fs::read(dest.join("new.txt")).unwrap(), b"new");
+}
+
+#[test]
+fn files_pane_names_files_with_properties_and_the_size_updates() {
+    let w = Win::open("pane");
+    let src = w.path("src");
+    make_source(&src);
+    w.ok("editor_open", json!({}));
+    w.ok(
+        "editor_set",
+        json!({ "sources": [src.to_string_lossy()], "section": "files", "folder": src.to_string_lossy() }),
+    );
+    let all = counted(&w);
+    let total: u64 = tree(&src).values().map(|v| v.len() as u64).sum();
+    assert_eq!(all["bytes"], json!(total));
+    assert_eq!(all["files"], json!(tree(&src).len()));
+
+    let rows = w.ok("files_pane", json!({}));
+    let rows = rows.as_array().unwrap();
+    let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    // Folders first, then files, by name.
+    assert_eq!(names, ["caf\u{e9} \u{65e5}\u{672c}", "sub", "a.txt", "empty.bin"], "{names:?}");
+    let a = rows.iter().find(|r| r["name"] == json!("a.txt")).unwrap();
+    assert_eq!((a["size"].clone(), a["type"].clone()), (json!(5), json!("TXT file")));
+    assert_eq!(a["status"], json!("Backed up"));
+    assert!(a["modified"].as_u64().unwrap() > 1_600_000_000);
+
+    // A file type left out: the pane says so and the total drops at once.
+    w.ok("editor_set", json!({ "skip_types": ["txt"] }));
+    let rows = w.ok("files_pane", json!({}));
+    let a = rows.as_array().unwrap().iter().find(|r| r["name"] == json!("a.txt")).unwrap().clone();
+    assert_eq!(a["status"], json!("Left out by a rule"));
+    let less = counted(&w);
+    assert!(less["bytes"].as_u64().unwrap() < total);
+    assert!(less["left_files"].as_u64().unwrap() >= 1);
+
+    // Unticked: excluded, and "only backed up" hides it.
+    w.ok("editor_set", json!({ "skip_types": [] }));
+    w.ok("tree_tick", json!({ "path": src.join("empty.bin").to_string_lossy(), "on": false }));
+    let rows = w.ok("files_pane", json!({}));
+    let e = rows.as_array().unwrap().iter().find(|r| r["name"] == json!("empty.bin")).unwrap().clone();
+    assert_eq!(e["status"], json!("Excluded"));
+    w.ok("editor_set", json!({ "only_backed_up": true }));
+    let rows = w.ok("files_pane", json!({}));
+    assert!(!rows.as_array().unwrap().iter().any(|r| r["name"] == json!("empty.bin")));
+    w.ok("editor_set", json!({ "only_backed_up": false, "filter": "EMP" }));
+    let rows = w.ok("files_pane", json!({}));
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    // Clicking a file shows its properties.
+    w.ok("editor_set", json!({ "filter": "", "picked": src.join("a.txt").to_string_lossy() }));
+    assert!(w.state()["editor"]["picked"].as_str().unwrap().ends_with("a.txt"));
+    w.ok("screenshot", json!({ "path": w.path("pane.png").to_string_lossy() }));
+}
+
+#[test]
+fn settings_always_admin_and_the_service_state() {
+    let w = Win::open("settings");
+    w.ok("tab", json!({ "tab": "settings" }));
+    let s = w.state();
+    assert!(s["elevated"].is_boolean());
+    assert_eq!(s["always_admin"], json!(false));
+    assert!(!s["service"].is_null(), "{s}");
+    w.ok("settings_set", json!({ "always_admin": true }));
+    let on_disk: Value =
+        serde_json::from_str(&fs::read_to_string(w.path("cfg/settings.json")).unwrap()).unwrap();
+    assert_eq!(on_disk["always_admin"], json!(true));
+    assert_eq!(w.state()["always_admin"], json!(true));
+    w.ok("settings_set", json!({ "always_admin": false }));
+    assert_eq!(w.state()["always_admin"], json!(false));
+    assert!(w.err("settings_set", json!({ "always_admin": "yes" })).contains("true or false"));
+    assert!(w.err("service", json!({ "action": "explode" })).contains("unknown"));
+    if s["banner"] == json!(true) {
+        w.ok("banner_close", json!({}));
+        assert_eq!(w.state()["banner"], json!(false));
+    }
 }

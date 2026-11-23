@@ -4,15 +4,18 @@
 mod api;
 mod calendar;
 mod clean;
+mod details;
 mod editor;
 mod files;
 mod folder_dialog;
 mod map;
 mod menu;
 mod picker;
+mod prefs;
 mod raster;
 mod restore;
 mod schedule;
+mod sizer;
 mod skip;
 mod skiplist;
 mod soft;
@@ -28,6 +31,8 @@ use btu_core::time;
 use btu_jobs::{Config, Job, Schedule, State, Store, TypeStat, runner};
 use btu_scan::map::{Node, ScanProgress};
 use btu_scan::{drives, human_bytes};
+
+use crate::service;
 use egui::{self, Color32, Margin, RichText, Sense, Stroke};
 
 pub use picker::Target as PickTarget;
@@ -60,6 +65,7 @@ enum Tab {
     Map,
     Clean,
     Log,
+    Settings,
 }
 
 /// Result of a background operation, handed back to the UI thread.
@@ -119,6 +125,8 @@ pub struct App {
     drops: Vec<String>,
     /// The shared skip list tab.
     shared: skiplist::View,
+    /// The Settings tab and the administrator banner.
+    prefs: prefs::View,
 }
 
 /// How expensive drawing is, for the control API.
@@ -178,6 +186,7 @@ impl App {
             perf: Perf::default(),
             drops: Vec::new(),
             shared: skiplist::View::default(),
+            prefs: prefs::View::default(),
         };
         app.reload();
         if api {
@@ -444,6 +453,7 @@ impl App {
 
         menu::set_shared(&ctx, &self.cfg.skip.paths);
         self.nav(ui);
+        prefs::banner(self, ui, &ctx);
 
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -487,6 +497,7 @@ impl App {
             Tab::Map => map::show(self, ui, &ctx),
             Tab::Clean => clean::show(self, ui, &ctx),
             Tab::Log => self.log_tab(ui, &ctx),
+            Tab::Settings => prefs::show(self, ui, &ctx),
         });
         // Drops only count on the tab they were made on.
         self.drops.clear();
@@ -527,13 +538,32 @@ impl App {
                     (Tab::Map, icon::LAYERS, "PC map"),
                     (Tab::Clean, icon::BROOM, "Cleanup"),
                     (Tab::Log, icon::LIST, "Log"),
+                    (Tab::Settings, icon::SETTINGS, "Settings"),
                 ] {
                     if nav_item(ui, self.tab == t, ic, label).clicked() {
                         self.tab = t;
                     }
                 }
                 ui.add_space((ui.available_height() - 86.0).max(8.0));
-                {
+                let service = matches!(self.prefs.service_state(), Ok(service::State::Running));
+                if service {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(24, 52, 36))
+                        .corner_radius(10)
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                style::dot(ui, GREEN, 5.0);
+                                ui.label(RichText::new("Service on").family(style::semibold()));
+                            });
+                            ui.label(
+                                RichText::new("Runs on schedule in the background")
+                                    .size(12.5)
+                                    .color(MUTED),
+                            );
+                        });
+                } else {
                     let mut on = self.agent.is_some();
                     egui::Frame::new()
                         .fill(if on { Color32::from_rgb(24, 52, 36) } else { SURFACE })
@@ -704,11 +734,7 @@ impl App {
                     ui.horizontal(|ui| {
                         style::dot(ui, color, 6.0);
                         ui.label(RichText::new(&job.name).size(17.0).family(style::semibold()));
-                        let (kic, kword) = match job.kind {
-                            btu_jobs::Kind::Versioned => (icon::LIBRARY, "Keeps versions"),
-                            btu_jobs::Kind::Mirror => (icon::COPY, "Exact copy"),
-                            btu_jobs::Kind::Sync => (icon::SYNC, "Two-way sync"),
-                        };
+                        let (kic, kword) = editor::kind_word(job.kind);
                         style::badge(ui, &style::label(kic, kword), MUTED, style::SURFACE2);
                         style::badge(
                             ui,
@@ -789,10 +815,18 @@ impl App {
     /// Start or stop the in-window agent (scheduled and watched jobs).
     pub fn set_agent(&mut self, on: bool) {
         if on && self.agent.is_none() {
+            let Some(lock) = service::agent_lock(&self.store) else {
+                self.toast(
+                    "The schedule is already being run by the BackThatUp service or another window",
+                    false,
+                );
+                return;
+            };
             let stop = Arc::new(AtomicBool::new(false));
             let lines = Arc::new(Mutex::new(Vec::new()));
             let (st, ln, store) = (stop.clone(), lines.clone(), self.store.clone());
             std::thread::spawn(move || {
+                let _lock = lock;
                 runner::agent(&store, &st, &mut |m| {
                     let mut l = ln.lock().expect("agent log");
                     l.push(format!("{}  {m}", time::format(now_secs())));

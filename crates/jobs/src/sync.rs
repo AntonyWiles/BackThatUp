@@ -5,7 +5,9 @@
 //! - changed on one side only: that change is carried to the other side
 //!   (new, edited, or deleted);
 //! - changed on both sides: the newer file wins, and the other one is kept
-//!   next to it as `name (conflict <time> <side>).ext`; an edit beats a delete.
+//!   next to it as `name (conflict <time> <side>).ext` (or, with
+//!   [`Conflict::Newer`], goes to the undo bin or is overwritten); an edit
+//!   beats a delete.
 //!
 //! The first sync never deletes anything: files on one side are copied to
 //! the other, and files on both sides that differ are treated as conflicts.
@@ -19,7 +21,7 @@ use std::path::{Path, PathBuf};
 use btu_core::Ignore;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{read_json, write_json};
+use crate::config::{Conflict, read_json, write_json};
 use crate::fsutil::{self, Meta, Tree};
 use crate::mirror::trash_dir;
 
@@ -78,6 +80,7 @@ struct Ctx<'a> {
     a: &'a Path,
     b: &'a Path,
     keep_deleted: bool,
+    conflict: Conflict,
     trash_a: PathBuf,
     trash_b: PathBuf,
     st: Stats,
@@ -148,6 +151,12 @@ impl Ctx<'_> {
         self.st.conflicts += 1;
         let loser = if winner == Side::A { Side::B } else { Side::A };
         let loser_rel = if loser == Side::A { a_rel } else { b_rel };
+        let winner_rel = if winner == Side::A { a_rel } else { b_rel };
+        if self.conflict == Conflict::Newer {
+            // The older copy goes to the undo bin (or is overwritten).
+            self.copy(winner, winner_rel, Some(loser_rel), size);
+            return;
+        }
         let path = fsutil::join(self.root(loser), loser_rel);
         let tag = if loser == Side::A { "A" } else { "B" };
         let renamed = conflict_name(&path, tag);
@@ -155,7 +164,6 @@ impl Ctx<'_> {
             self.st.errors.push(format!("{}: {e}", path.display()));
             return;
         }
-        let winner_rel = if winner == Side::A { a_rel } else { b_rel };
         self.copy(winner, winner_rel, Some(loser_rel), size);
     }
 }
@@ -199,6 +207,19 @@ pub fn sync(
     state_file: &Path,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Stats, String> {
+    sync_with(a, b, ignore, keep_deleted, Conflict::KeepBoth, state_file, progress)
+}
+
+/// [`sync`], choosing what happens to a file changed on both sides.
+pub fn sync_with(
+    a: &Path,
+    b: &Path,
+    ignore: &Ignore,
+    keep_deleted: bool,
+    conflict: Conflict,
+    state_file: &Path,
+    progress: &mut dyn FnMut(&str),
+) -> Result<Stats, String> {
     fsutil::check_pair(a, b)?;
     fsutil::check_pair(b, a)?;
     let started = fsutil::now_ns();
@@ -228,6 +249,7 @@ pub fn sync(
         a,
         b,
         keep_deleted,
+        conflict,
         trash_a: trash_dir(a),
         trash_b: trash_dir(b),
         st: Stats {

@@ -62,6 +62,8 @@ pub struct Tree {
     cache: HashMap<String, Listing>,
     drives: Vec<drives::Drive>,
     pub show_files: bool,
+    /// The folder last clicked, whose files the pane beside the tree shows.
+    pub selected: Option<String>,
     /// Scroll to this folder the next time the tree is drawn.
     scroll_to: Option<String>,
 }
@@ -204,6 +206,7 @@ impl Tree {
         self.ensure_read(roots);
         let mut actions = Vec::new();
         let mut toggle_open: Option<String> = None;
+        let mut select: Option<String> = None;
         let row_h = ui.spacing().interact_size.y;
         let scroll_to = self.scroll_to.take();
         let rows = self.rows(roots);
@@ -309,14 +312,33 @@ impl Tree {
                             Check::Off => label.color(ui.visuals().weak_text_color()),
                             _ => label,
                         };
+                        let text = if is_dir
+                            && self.selected.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(path))
+                        {
+                            text.color(Color32::WHITE).background_color(style::ACCENT_BG)
+                        } else {
+                            text
+                        };
                         let l = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
                         super::menu::path_menu(&l, path, is_dir);
                         if is_dir && l.clicked() {
-                            toggle_open = Some(path.to_string());
+                            // Show its files beside the tree; a second click on
+                            // the picked folder closes it again.
+                            let picked = self
+                                .selected
+                                .as_deref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(path));
+                            if !open || picked {
+                                toggle_open = Some(path.to_string());
+                            }
+                            select = Some(path.to_string());
                         }
                     });
                 }
             });
+        if let Some(p) = select {
+            self.selected = Some(p);
+        }
         if let Some(p) = toggle_open {
             let k = p.to_lowercase();
             if !self.open.remove(&k) {

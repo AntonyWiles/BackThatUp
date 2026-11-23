@@ -1,7 +1,7 @@
 //! Run a job, and the agent loop that runs jobs on schedule and on change.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use btu_core::{Compression, Repo, backup, forget, testrestore, verify};
 
 use crate::config::{Job, Kind, RunRecord, State, Store, Vss};
 use crate::watch::Watch;
-use crate::{mirror, sync};
+use crate::{folders, mirror, sync};
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -228,28 +228,75 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                 Err(lost.join("; "))
             }
         }
-        Kind::Mirror => {
-            let s = mirror::mirror(
-                Path::new(&job.sources[0]),
-                Path::new(&job.destination),
-                &ignore,
-                job.keep_deleted,
-                false,
-                &mut |_, cur| progress(cur),
-            )?;
+        Kind::Folders => {
+            let mut sources = Vec::new();
+            for s in &job.sources {
+                let ig = job.ignore_with(s, &shared).map_err(|e| e.to_string())?;
+                sources.push((PathBuf::from(s), ig));
+            }
+            let opts = folders::Opts {
+                retention: job.retention.policy(),
+                check_copies: job.check_copies,
+            };
+            let s = folders::run(&sources, Path::new(&job.destination), &opts, &mut |cur| {
+                progress(cur)
+            })?;
             Ok(Outcome::new(s.summary(), 0, &s.errors, "copied"))
         }
-        Kind::Sync => {
-            let s = sync::sync(
+        Kind::Mirror | Kind::Update => {
+            let opts = mirror::MirrorOpts {
+                keep_deleted: job.keep_deleted,
+                delete_extra: job.kind == Kind::Mirror,
+                check_copies: job.check_copies,
+                dry_run: false,
+            };
+            let dest = Path::new(&job.destination);
+            let mut s = mirror::mirror_with(
                 Path::new(&job.sources[0]),
-                Path::new(&job.destination),
+                dest,
+                &ignore,
+                &opts,
+                &mut |_, cur| progress(cur),
+            )?;
+            let mut summary = s.summary();
+            prune_undo(job, &[dest], &mut summary, &mut s.errors);
+            Ok(Outcome::new(summary, 0, &s.errors, "copied"))
+        }
+        Kind::Sync => {
+            let (a, b) = (Path::new(&job.sources[0]), Path::new(&job.destination));
+            let mut s = sync::sync_with(
+                a,
+                b,
                 &ignore,
                 job.keep_deleted,
+                job.conflict,
                 &store.sync_state_path(&job.name),
                 &mut |cur| progress(cur),
             )?;
-            Ok(Outcome::new(s.summary(), 0, &s.errors, "copied"))
+            let mut summary = s.summary();
+            prune_undo(job, &[a, b], &mut summary, &mut s.errors);
+            Ok(Outcome::new(summary, 0, &s.errors, "copied"))
         }
+    }
+}
+
+/// Remove undo folders older than the job's `undo_days` under `roots`.
+fn prune_undo(job: &Job, roots: &[&Path], summary: &mut String, errors: &mut Vec<String>) {
+    if job.undo_days == 0 {
+        return;
+    }
+    let mut removed = 0;
+    for r in roots {
+        let (n, e) = mirror::prune_undo(r, job.undo_days, now());
+        removed += n;
+        errors.extend(e);
+    }
+    if removed > 0 {
+        summary.push_str(&format!(
+            ", {removed} undo {} older than {} days removed",
+            if removed == 1 { "folder" } else { "folders" },
+            job.undo_days
+        ));
     }
 }
 

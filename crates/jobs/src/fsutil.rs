@@ -40,7 +40,7 @@ pub struct Meta {
 }
 
 impl Meta {
-    fn of(md: &Metadata) -> Meta {
+    pub(crate) fn of(md: &Metadata) -> Meta {
         Meta {
             dir: md.is_dir(),
             size: if md.is_dir() { 0 } else { md.len() },
@@ -213,6 +213,66 @@ pub fn move_to(path: &Path, trash: &Path, rel: &str) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
     fs::rename(path, &dest).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Delete a folder and everything in it, clearing read-only attributes if
+/// that is what stops it.
+pub fn remove_tree(path: &Path) -> Result<(), String> {
+    if fs::remove_dir_all(path).is_ok() || !path.exists() {
+        return Ok(());
+    }
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        clear_readonly(&d);
+        if let Ok(rd) = fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => stack.push(p),
+                    _ => clear_readonly(&p),
+                }
+            }
+        }
+    }
+    fs::remove_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Seconds since 1970-01-01 00:00 of a local calendar time, as if it were
+/// UTC: good for comparing local times with each other.
+pub(crate) fn naive_secs(l: &btu_core::time::Local) -> i64 {
+    l.days() * 86_400 + l.hour as i64 * 3600 + l.minute as i64 * 60 + l.second as i64
+}
+
+/// The Unix time that is `l` in the local time zone.
+pub(crate) fn local_to_unix(l: &btu_core::time::Local) -> Option<u64> {
+    let want = naive_secs(l);
+    let mut u = want;
+    for _ in 0..4 {
+        let got = naive_secs(&btu_core::time::Local::of(u.max(0) as u64)?);
+        if got == want {
+            break;
+        }
+        u += want - got;
+    }
+    u.try_into().ok()
+}
+
+/// A local time from its parts, if they make a plausible date.
+pub(crate) fn local(y: u16, mo: u16, d: u16, h: u16, mi: u16, s: u16) -> Option<btu_core::time::Local> {
+    ((1970..=9999).contains(&y)
+        && (1..=12).contains(&mo)
+        && (1..=31).contains(&d)
+        && h < 24
+        && mi < 60
+        && s < 62)
+        .then_some(btu_core::time::Local {
+            year: y,
+            month: mo,
+            day: d,
+            hour: h,
+            minute: mi,
+            second: s,
+        })
 }
 
 /// Remove `rel` folders that are now empty, deepest first.

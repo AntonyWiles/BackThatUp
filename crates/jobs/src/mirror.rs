@@ -6,6 +6,10 @@
 //! `keep_deleted`, moved into `.btu-deleted\<time>\` so a mistake in the
 //! source can be undone. Anything the ignore rules match is left alone on
 //! both sides.
+//!
+//! Update ([`MirrorOpts::delete_extra`] off) is the same without step 1:
+//! new and changed files are copied, and nothing is ever deleted from the
+//! destination, so files removed from the source stay there.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,6 +30,8 @@ pub struct Stats {
     pub unchanged: u64,
     pub bytes_copied: u64,
     pub excluded: u64,
+    /// Copies read back and compared with the source (`check_copies`).
+    pub checked: u64,
     pub errors: Vec<String>,
     /// Where replaced and deleted files went, if anything was kept.
     pub trash: Option<PathBuf>,
@@ -34,13 +40,18 @@ pub struct Stats {
 impl Stats {
     pub fn summary(&self) -> String {
         format!(
-            "{} copied, {} updated, {} deleted, {} unchanged, {} bytes copied, {} errors",
+            "{} copied, {} updated, {} deleted, {} unchanged, {} bytes copied, {} errors{}",
             self.copied,
             self.updated,
             self.deleted,
             self.unchanged,
             self.bytes_copied,
-            self.errors.len()
+            self.errors.len(),
+            if self.checked > 0 {
+                format!(", {} copies checked", self.checked)
+            } else {
+                String::new()
+            }
         )
     }
 }
@@ -70,6 +81,32 @@ fn state_path(dst: &Path) -> PathBuf {
     dst.join(fsutil::RESERVED[1]).join("mirror.json")
 }
 
+/// How [`mirror_with`] treats the destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirrorOpts {
+    /// Move replaced and deleted files into `.btu-deleted\<time>\`
+    /// instead of removing them.
+    pub keep_deleted: bool,
+    /// Delete what the source doesn't have (mirror). Off: only add new and
+    /// changed files, never delete (update).
+    pub delete_extra: bool,
+    /// Re-read each copied file and compare it with the source.
+    pub check_copies: bool,
+    /// Count what would change; change nothing.
+    pub dry_run: bool,
+}
+
+impl Default for MirrorOpts {
+    fn default() -> Self {
+        MirrorOpts {
+            keep_deleted: true,
+            delete_extra: true,
+            check_copies: false,
+            dry_run: false,
+        }
+    }
+}
+
 pub fn mirror(
     src: &Path,
     dst: &Path,
@@ -78,6 +115,28 @@ pub fn mirror(
     dry_run: bool,
     progress: &mut dyn FnMut(&Stats, &str),
 ) -> Result<Stats, String> {
+    let opts = MirrorOpts {
+        keep_deleted,
+        dry_run,
+        ..Default::default()
+    };
+    mirror_with(src, dst, ignore, &opts, progress)
+}
+
+/// Mirror (or, with `delete_extra` off, update) `src` into `dst`.
+pub fn mirror_with(
+    src: &Path,
+    dst: &Path,
+    ignore: &Ignore,
+    opts: &MirrorOpts,
+    progress: &mut dyn FnMut(&Stats, &str),
+) -> Result<Stats, String> {
+    let MirrorOpts {
+        keep_deleted,
+        delete_extra,
+        check_copies,
+        dry_run,
+    } = *opts;
     fsutil::check_pair(src, dst)?;
     let started = fsutil::now_ns();
     // Source files modified from here on are compared byte for byte rather
@@ -110,10 +169,11 @@ pub fn mirror(
     //    the source has a folder (and the reverse).
     let mut dead_dirs = Vec::new();
     for (key, (rel, meta)) in &to.entries {
-        let keep = from
-            .entries
-            .get(key)
-            .is_some_and(|(_, m)| m.dir == meta.dir);
+        let keep = !delete_extra
+            || from
+                .entries
+                .get(key)
+                .is_some_and(|(_, m)| m.dir == meta.dir);
         if keep {
             continue;
         }
@@ -144,6 +204,19 @@ pub fn mirror(
     // 2. Folders first (sorted, so parents come before children), then files.
     for (key, (rel, meta)) in &from.entries {
         let existing = to.entries.get(key).filter(|(_, m)| m.dir == meta.dir);
+        if !delete_extra
+            && let Some((dst_rel, m)) = to.entries.get(key)
+            && m.dir != meta.dir
+        {
+            // Update never deletes, so a file can't replace a folder (or
+            // the reverse).
+            st.errors.push(format!(
+                "{dst_rel}: a {} in the destination where the source has a {}; left as it is",
+                if m.dir { "folder" } else { "file" },
+                if meta.dir { "folder" } else { "file" }
+            ));
+            continue;
+        }
         if meta.dir {
             if existing.is_none() {
                 st.dirs_created += 1;
@@ -187,7 +260,7 @@ pub fn mirror(
                             continue;
                         }
                     }
-                    if let Err(e) = copy(src, dst, rel, dst_rel) {
+                    if let Err(e) = copy(src, dst, rel, dst_rel, check_copies, &mut st) {
                         st.errors.push(e);
                     }
                 }
@@ -196,7 +269,7 @@ pub fn mirror(
                 progress(&st, rel);
                 st.copied += 1;
                 st.bytes_copied += meta.size;
-                if !dry_run && let Err(e) = copy(src, dst, rel, rel) {
+                if !dry_run && let Err(e) = copy(src, dst, rel, rel, check_copies, &mut st) {
                     st.errors.push(e);
                 }
             }
@@ -215,13 +288,88 @@ pub fn mirror(
     Ok(st)
 }
 
-fn copy(src: &Path, dst: &Path, rel: &str, dst_rel: &str) -> Result<(), String> {
+fn copy(
+    src: &Path,
+    dst: &Path,
+    rel: &str,
+    dst_rel: &str,
+    check: bool,
+    st: &mut Stats,
+) -> Result<(), String> {
     let from = fsutil::join(src, rel);
-    let to = fsutil::join(dst, dst_rel);
+    let mut to = fsutil::join(dst, dst_rel);
     fsutil::copy_file(&from, &to)?;
     // Renamed in the source by case only and changed: follow the new name.
     if dst_rel != rel {
-        let _ = fs::rename(&to, fsutil::join(dst, rel));
+        let renamed = fsutil::join(dst, rel);
+        if fs::rename(&to, &renamed).is_ok() {
+            to = renamed;
+        }
+    }
+    if check {
+        check_copy(&from, &to)?;
+        st.checked += 1;
     }
     Ok(())
+}
+
+/// Re-read `from` and its copy `to`; an error if they differ.
+pub(crate) fn check_copy(from: &Path, to: &Path) -> Result<(), String> {
+    if fsutil::same_content(from, to) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{}: the copy does not match the source when read back (or the source changed while it was copied)",
+            to.display()
+        ))
+    }
+}
+
+/// Remove `.btu-deleted\<time>` folders under `root` that are at least
+/// `days` days old at `now` (Unix seconds). Folders whose names aren't such
+/// a time are left alone. Returns how many were removed, and the errors.
+pub fn prune_undo(root: &Path, days: u32, now: u64) -> (u64, Vec<String>) {
+    let mut removed = 0;
+    let mut errors = Vec::new();
+    let bin = root.join(fsutil::RESERVED[0]);
+    let (Ok(rd), Some(now_l)) = (fs::read_dir(&bin), btu_core::time::Local::of(now)) else {
+        return (0, errors);
+    };
+    let cutoff = fsutil::naive_secs(&now_l) - i64::from(days) * 86_400;
+    for e in rd.flatten() {
+        let Some(name) = e.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(t) = undo_stamp(&name) else { continue };
+        if fsutil::naive_secs(&t) <= cutoff && e.path().is_dir() {
+            match fsutil::remove_tree(&e.path()) {
+                Ok(()) => removed += 1,
+                Err(err) => errors.push(err),
+            }
+        }
+    }
+    // Leave no empty bin behind.
+    let _ = fs::remove_dir(&bin);
+    (removed, errors)
+}
+
+/// The local time in a `.btu-deleted` folder name (`YYYYMMDD_HHMMSS`, see
+/// [`trash_dir`]).
+fn undo_stamp(name: &str) -> Option<btu_core::time::Local> {
+    let b = name.as_bytes();
+    if b.len() != 15 || b[8] != b'_' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<u16> {
+        let s = name.get(r)?;
+        s.bytes().all(|c| c.is_ascii_digit()).then(|| s.parse().ok())?
+    };
+    fsutil::local(
+        num(0..4)?,
+        num(4..6)?,
+        num(6..8)?,
+        num(9..11)?,
+        num(11..13)?,
+        num(13..15)?,
+    )
 }
