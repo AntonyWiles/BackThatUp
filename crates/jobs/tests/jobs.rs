@@ -576,7 +576,7 @@ fn quick_verify_after_each_run_finds_missing_data() {
     assert!(!rec.ok, "a missing chunk fails the run: {}", rec.summary);
     assert!(rec.summary.contains("verify FAILED: 1 chunks missing"), "{}", rec.summary);
     assert!(rec.summary.contains("--full"), "says what to run: {}", rec.summary);
-    assert!(rec.summary.contains("lost the data of 4 unchanged files"), "{}", rec.summary);
+    assert!(rec.summary.contains("lost the data of 4 files"), "{}", rec.summary);
     let st = store.load_state();
     assert!(!st.last["quick"].ok);
     assert!(st.last_ok.contains_key("quick"), "the first run still counts");
@@ -608,7 +608,7 @@ fn a_job_warns_when_the_destination_lost_data() {
     assert_eq!(rec.warnings, 1, "{}", rec.summary);
     assert!(
         rec.summary.starts_with("WARNING: ")
-            && rec.summary.contains("the destination had lost the data of 1 unchanged file, stored again: f"),
+            && rec.summary.contains("the destination had lost the data of 1 file, stored again: f"),
         "{}",
         rec.summary
     );

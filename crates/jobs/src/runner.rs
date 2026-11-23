@@ -253,12 +253,12 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
     }
 }
 
-/// The warning for unchanged files whose data the destination had lost.
+/// The warning for files whose data the destination had lost.
 fn restored_warning(src: &str, files: &[String]) -> String {
     const SHOWN: usize = 3;
     let n = files.len();
     format!(
-        "WARNING: {src}: the destination had lost the data of {n} unchanged {}, stored again: {}{}",
+        "WARNING: {src}: the destination had lost the data of {n} {}, stored again: {}{}",
         if n == 1 { "file" } else { "files" },
         files[..n.min(SHOWN)].join(", "),
         if n > SHOWN {

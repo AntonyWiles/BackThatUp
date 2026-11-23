@@ -44,9 +44,10 @@ pub struct Stats {
     pub errors: u64,
     /// Temporary files from an earlier, interrupted run that were cleaned up.
     pub stray_temp_files: usize,
-    /// Unchanged files whose stored data had gone missing from the
-    /// repository, so they were read and stored again. Anything above 0 means
-    /// the destination lost data (a failing disk, or files deleted from it).
+    /// Files whose data from the previous snapshot had gone missing from the
+    /// repository and was stored again, because the file still holds it.
+    /// Anything above 0 means the destination lost data (a failing disk, or
+    /// files deleted from it).
     pub restored_files: u64,
 }
 
@@ -128,7 +129,7 @@ fn summary(id: &str, snap: &Snapshot, s: &Stats) -> String {
     if s.restored_files > 0 {
         m.push_str(&format!(
             "
-  WARNING: {} unchanged files had lost their data in the repository and were stored again",
+  WARNING: the repository had lost the data of {} files; stored again from the originals",
             s.restored_files
         ));
         for f in &snap.restored {
@@ -294,20 +295,27 @@ fn run(
             }
 
             let size = md.len();
-            let reused = match parent_files.get(rel.as_str()) {
-                Some(p) if p.size == size && p.mtime_ns == mtime_ns && mtime_ns < racy_from => {
-                    let mut all_present = true;
-                    for c in &p.chunks {
-                        if !repo.has_chunk(c)? {
-                            all_present = false;
-                            break;
-                        }
+            // Chunks the previous snapshot's copy of this file needs that
+            // are gone from the repository. If this run stores any of them
+            // again (same content, same chunk), the repository had lost
+            // them: say so, however the file came to be read.
+            let parent = parent_files.get(rel.as_str());
+            let mut lost = Vec::new();
+            if let Some(p) = parent {
+                for c in &p.chunks {
+                    if !repo.has_chunk(c)? {
+                        lost.push(*c);
                     }
-                    if !all_present {
-                        stats.restored_files += 1;
-                        snap.restored.push(rel.clone());
-                    }
-                    all_present.then(|| p.chunks.clone())
+                }
+            }
+            let reused = match parent {
+                Some(p)
+                    if lost.is_empty()
+                        && p.size == size
+                        && p.mtime_ns == mtime_ns
+                        && mtime_ns < racy_from =>
+                {
+                    Some(p.chunks.clone())
                 }
                 _ => None,
             };
@@ -318,7 +326,13 @@ fn run(
                     c
                 }
                 None => match store_file(repo, &path, &shown(&path), size, params, stats) {
-                    Ok(c) => c,
+                    Ok(c) => {
+                        if lost.iter().any(|l| c.contains(l)) {
+                            stats.restored_files += 1;
+                            snap.restored.push(rel.clone());
+                        }
+                        c
+                    }
                     Err(StoreError::Source(e)) => {
                         stats.errors += 1;
                         snap.errors.push(e.to_string());

@@ -498,7 +498,7 @@ fn cmd_backup(a: &Args) -> Result<(), String> {
     if s.restored_files > 0 {
         println!(
             "
-  WARNING: the repository had lost the data of {} unchanged files; stored again:",
+  WARNING: the repository had lost the data of {} files; stored again:",
             s.restored_files
         );
         for f in &snap.restored {

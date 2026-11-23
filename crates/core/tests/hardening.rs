@@ -357,3 +357,36 @@ fn lost_chunks_of_unchanged_files_are_stored_again_and_reported() {
     assert_eq!(s.restored_files, 0);
     assert!(snap.restored.is_empty());
 }
+
+#[test]
+fn lost_chunks_of_just_modified_files_are_reported_too() {
+    // Files changed in the last few seconds are always read again; losing
+    // their stored data must still be noticed.
+    let t = TempDir::new("restored-racy");
+    let src = t.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("new.txt"), b"just written").unwrap();
+    let repo_dir = t.0.join("repo");
+    let mut repo = Repo::init(&repo_dir, Compression::None).unwrap();
+    let (_, first, _) = backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+    let lost = first.entries.iter().find(|e| e.path == "new.txt").unwrap().chunks[0];
+    repo.delete_chunk(&lost).unwrap();
+
+    let (_, snap, s) = backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+    assert_eq!(s.unchanged_files, 0, "too new to skip");
+    assert_eq!(s.restored_files, 1);
+    assert_eq!(snap.restored, vec!["new.txt".to_string()]);
+    assert!(verify::verify(&mut repo, true, &mut |_, _| {}).unwrap().ok());
+
+    // A file whose old data was lost but whose content changed can't bring
+    // it back: nothing was stored again, so nothing is claimed. (The old
+    // snapshot stays incomplete, which verify reports.)
+    let (_, latest, _) = backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+    let c = latest.entries.iter().find(|e| e.path == "new.txt").unwrap().chunks[0];
+    repo.delete_chunk(&c).unwrap();
+    fs::write(src.join("new.txt"), b"different now").unwrap();
+    let (_, snap, s) = backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+    assert_eq!(s.restored_files, 0);
+    assert!(snap.restored.is_empty());
+    assert!(!verify::verify(&mut repo, false, &mut |_, _| {}).unwrap().ok());
+}
