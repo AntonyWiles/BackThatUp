@@ -202,6 +202,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     if r.double_clicked() && e.kind == EntryKind::Dir {
                         go = Some(e.path.clone());
                     }
+                    r.context_menu(|ui| {
+                        if ui.button("Select for restore").clicked() {
+                            v.pick = e.path.clone();
+                            ui.close();
+                        }
+                        if e.kind == EntryKind::Dir && ui.button("Open").clicked() {
+                            go = Some(e.path.clone());
+                            ui.close();
+                        }
+                        if ui.button("Copy path").clicked() {
+                            ui.ctx().copy_text(e.path.clone());
+                            ui.close();
+                        }
+                    });
                     if e.kind == EntryKind::File {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.weak(format!(

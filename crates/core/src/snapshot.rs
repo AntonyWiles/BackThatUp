@@ -119,6 +119,10 @@ pub struct Snapshot {
     /// Paths that were skipped, with the reason (locked, access denied...).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+    /// Unchanged files whose data had gone missing from the repository and
+    /// was stored again (see `backup::Stats::restored_files`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restored: Vec<String>,
     pub entries: Vec<Entry>,
 }
 

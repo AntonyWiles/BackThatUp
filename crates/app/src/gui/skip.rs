@@ -877,16 +877,11 @@ fn kind_box(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, kind:
 }
 
 fn picker_button(ui: &mut egui::Ui, slot: &mut Option<Picker>, target: Target, start: &str) {
-    let open = slot.as_ref().is_some_and(|p| p.target() == target);
     if ui
-        .add(egui::Button::new(style::label(icon::ADD, "Add a folder")).selected(open))
+        .add(egui::Button::new(style::label(icon::ADD, "Add a folder")))
         .clicked()
     {
-        *slot = if open {
-            None
-        } else {
-            Some(Picker::new(target, start))
-        };
+        *slot = Picker::native(target, start);
     }
 }
 

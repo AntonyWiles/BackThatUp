@@ -310,6 +310,7 @@ impl Tree {
                             _ => label,
                         };
                         let l = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+                        super::menu::path_menu(&l, path, is_dir);
                         if is_dir && l.clicked() {
                             toggle_open = Some(path.to_string());
                         }

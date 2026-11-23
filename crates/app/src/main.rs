@@ -86,6 +86,9 @@ JOBS (saved backups that can run by themselves):
         --skip-type EXT             Leave out files of this type (iso, .tmp)
         --keep-last/-daily/-weekly/-monthly/-yearly N    versioned: retention
         --test-restore N            versioned: test-restore N files after each run
+        --verify                    versioned: check the repository after each run
+        --full-verify-days N        versioned: re-read and re-hash all data after a
+                                    run when the last full check is N days old
         --vss MODE                  versioned: auto (default) | off | require
         --no-keep-deleted           mirror/sync: delete instead of moving replaced
                                     and deleted files to .btu-deleted
@@ -94,8 +97,12 @@ JOBS (saved backups that can run by themselves):
     job enable <name> | job disable <name>
     run <name> | run --due | run --all
                                     Run a job now / every job that is due / all
-    mirror <source> <dest> [--exclude P] [--dry-run] [--no-keep-deleted]
+    mirror <source> <dest> [options]
                                     One-off mirror without saving a job
+        --exclude P, --exclude-file F, --max-size SIZE   as for backup
+        --dry-run                   Show what would change; change nothing
+        --no-keep-deleted           Delete instead of moving replaced and
+                                    deleted files to .btu-deleted
     skip                            The shared skip list, which every job leaves out
                                     (unless added with --no-shared-skip)
     skip add-type EXT... | remove-type EXT...     file types (iso tmp)
@@ -140,8 +147,9 @@ fn main() -> ExitCode {
         config = Some(PathBuf::from(args.remove(i + 1)));
         args.remove(i);
     }
-    applog::install_panic_hook();
     let store = Store::new(config);
+    applog::set_dir(&store.dir());
+    applog::install_panic_hook();
     let (cmd, rest) = match args.split_first() {
         Some((c, r)) => (c.as_str(), r),
         None => ("gui", &[][..]),
@@ -222,6 +230,11 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// A file type as stored: `*.ISO` / `.iso` / `iso` -> `iso`.
+fn clean_ext(t: &str) -> String {
+    t.trim().trim_start_matches('*').trim_start_matches('.').to_lowercase()
 }
 
 /// Positional arguments plus `--name value` options and `--flag` switches.
@@ -481,6 +494,16 @@ fn cmd_backup(a: &Args) -> Result<(), String> {
     );
     if s.excluded > 0 {
         println!("  {} files/folders excluded by rules", s.excluded);
+    }
+    if s.restored_files > 0 {
+        println!(
+            "
+  WARNING: the repository had lost the data of {} unchanged files; stored again:",
+            s.restored_files
+        );
+        for f in &snap.restored {
+            println!("    {f}");
+        }
     }
     if s.stray_temp_files > 0 {
         println!(
@@ -1059,12 +1082,14 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     "--keep-monthly",
                     "--keep-yearly",
                     "--test-restore",
+                    "--full-verify-days",
                     "--vss",
                     "--skip",
                     "--skip-type",
                 ],
                 &[
                     "--watch",
+                    "--verify",
                     "--no-keep-deleted",
                     "--no-catch-up",
                     "--skip-on-battery",
@@ -1105,7 +1130,15 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     .opts_all("--skip")
                     .map(abs)
                     .collect::<Result<Vec<_>, _>>()?,
-                skip_types: a.opts_all("--skip-type").map(str::to_owned).collect(),
+                skip_types: {
+                    let mut v: Vec<String> = Vec::new();
+                    for t in a.opts_all("--skip-type").map(clean_ext) {
+                        if !t.is_empty() && !v.contains(&t) {
+                            v.push(t);
+                        }
+                    }
+                    v
+                },
                 exclude,
                 max_size,
                 schedule: Schedule::parse(a.opt("--schedule").unwrap_or("manual"))?,
@@ -1120,6 +1153,8 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 },
                 keep_deleted: !a.flag("--no-keep-deleted"),
                 test_restore: a.num("--test-restore")?.unwrap_or(0),
+                verify: a.flag("--verify"),
+                full_verify_days: a.num("--full-verify-days")?.unwrap_or(0),
                 vss: vss_mode(&a)?,
                 enabled: true,
                 catch_up: !a.flag("--no-catch-up"),
@@ -1301,7 +1336,7 @@ fn cmd_skip(store: &Store, rest: &[String]) -> Result<(), String> {
         }
         Ok(())
     }
-    let ext = |t: &str| t.trim().trim_start_matches('*').trim_start_matches('.').to_lowercase();
+    let ext = clean_ext;
     let abs = |s: &str| {
         std::path::absolute(s)
             .map(|p| btu_jobs::selection::norm(&p.to_string_lossy()))
@@ -1417,7 +1452,7 @@ fn cmd_run(store: &Store, a: &Args) -> Result<(), String> {
 }
 
 fn cmd_mirror(a: &Args) -> Result<(), String> {
-    let p = a.positional(2, 0, "mirror <source> <dest> [--exclude P] [--dry-run]")?;
+    let p = a.positional(2, 0, "mirror <source> <dest> [options]")?;
     let ignore = a.ignore()?;
     let dry = a.flag("--dry-run");
     let mut status = Status::new();

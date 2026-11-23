@@ -252,6 +252,7 @@ mod tests {
             excluded: 0,
             ignore: Default::default(),
             errors: vec![],
+            restored: vec![],
             entries: vec![],
         }
     }

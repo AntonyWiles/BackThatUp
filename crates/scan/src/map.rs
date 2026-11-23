@@ -46,6 +46,8 @@ pub struct Node {
     /// Bytes under this node per category (irreplaceable, rebuildable,
     /// junk, other), so a folder can be shown as what mostly fills it.
     pub by_category: [u64; 4],
+    /// Newest modification time under this node, unix seconds (0 if unknown).
+    pub modified: u64,
     /// Largest first.
     pub children: Vec<Node>,
 }
@@ -109,6 +111,7 @@ fn walk(dir: &Path, name: String, parent_cat: Category, progress: &ScanProgress)
         lumped: false,
         category: parent_cat,
         by_category: [0; 4],
+        modified: 0,
         children: Vec::new(),
     };
     if progress.cancel.load(Ordering::Relaxed) {
@@ -129,12 +132,15 @@ fn walk(dir: &Path, name: String, parent_cat: Category, progress: &ScanProgress)
             let child = walk(&ent.path(), child_name, cat, progress);
             node.bytes += child.bytes;
             node.files += child.files;
+            node.modified = node.modified.max(child.modified);
             for i in 0..4 {
                 node.by_category[i] += child.by_category[i];
             }
             node.children.push(child);
         } else {
             let size = md.len();
+            let modified = mtime(&md);
+            node.modified = node.modified.max(modified);
             progress.files.fetch_add(1, Ordering::Relaxed);
             progress.bytes.fetch_add(size, Ordering::Relaxed);
             node.bytes += size;
@@ -151,6 +157,7 @@ fn walk(dir: &Path, name: String, parent_cat: Category, progress: &ScanProgress)
                 dir: false,
                 lumped: false,
                 by_category,
+                modified,
                 children: Vec::new(),
             });
         }
@@ -171,12 +178,20 @@ fn walk(dir: &Path, name: String, parent_cat: Category, progress: &ScanProgress)
             lumped: true,
             category: parent_cat,
             by_category,
+            modified: rest.iter().map(|f| f.modified).max().unwrap_or(0),
             children: Vec::new(),
         });
     }
     node.children.extend(files);
     node.children.sort_by_key(|c| std::cmp::Reverse(c.bytes));
     node
+}
+
+fn mtime(md: &std::fs::Metadata) -> u64 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Category of a folder from its name; unknown names inherit the parent's.

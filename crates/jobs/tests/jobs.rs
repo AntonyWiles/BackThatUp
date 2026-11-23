@@ -296,6 +296,8 @@ fn skipped_paths_and_types_are_left_out() {
         retention: Retention::default(),
         keep_deleted: true,
         test_restore: 0,
+        verify: false,
+        full_verify_days: 0,
         vss: btu_jobs::Vss::Off,
         enabled: true,
         catch_up: true,
@@ -355,6 +357,8 @@ fn saved_jobs_run_and_record_history() {
         },
         keep_deleted: true,
         test_restore: 5,
+        verify: false,
+        full_verify_days: 0,
         vss: btu_jobs::Vss::Off,
         enabled: true,
         catch_up: true,
@@ -442,6 +446,8 @@ fn the_shared_skip_list_applies_to_jobs_that_use_it() {
         retention: Retention::default(),
         keep_deleted: true,
         test_restore: 0,
+        verify: false,
+        full_verify_days: 0,
         vss: btu_jobs::Vss::Off,
         enabled: true,
         catch_up: true,
@@ -496,4 +502,193 @@ fn the_shared_skip_list_applies_to_jobs_that_use_it() {
     std::fs::write(&store.config_path, "{ not json").unwrap();
     let rec = runner::run_job(&store, &job, &mut |_| {});
     assert!(!rec.ok, "an unreadable config fails the run");
+}
+
+/// Every chunk file in a repository.
+fn chunk_files(repo: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for d in fs::read_dir(repo.join("chunks")).unwrap() {
+        let d = d.unwrap().path();
+        if d.is_dir() {
+            for f in fs::read_dir(&d).unwrap() {
+                out.push(f.unwrap().path());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn verify_job(t: &TempDir, name: &str, verify: bool, full_days: u32) -> Job {
+    let src = t.0.join("src");
+    for i in 0..5 {
+        let f = src.join(format!("f{i}.txt"));
+        write(&f, &format!("file {i} ").repeat(1000));
+        // Old enough that later backups skip them as unchanged.
+        age(&f);
+    }
+    let job = Job {
+        name: name.into(),
+        kind: Kind::Versioned,
+        sources: vec![src.to_string_lossy().into_owned()],
+        destination: t.0.join(name).to_string_lossy().into_owned(),
+        skip: Vec::new(),
+        skip_types: Vec::new(),
+        exclude: Vec::new(),
+        max_size: None,
+        schedule: Schedule::Manual,
+        watch: false,
+        retention: Retention::default(),
+        keep_deleted: true,
+        test_restore: 0,
+        verify,
+        full_verify_days: full_days,
+        vss: btu_jobs::Vss::Off,
+        enabled: true,
+        catch_up: true,
+        skip_on_battery: false,
+        shared_skip: true,
+    };
+    job.validate().unwrap();
+    job
+}
+
+#[test]
+fn quick_verify_after_each_run_finds_missing_data() {
+    let t = TempDir::new("verify-quick");
+    let store = Store::new(Some(t.0.join("cfg/config.json")));
+    let job = verify_job(&t, "quick", true, 0);
+
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    assert!(rec.summary.contains("verify OK"), "{}", rec.summary);
+    assert!(!rec.summary.contains("full verify"), "{}", rec.summary);
+    assert!(store.load_state().last_full_verify.is_empty(), "quick only");
+
+    // Lose every chunk, and one of the files. The backup stores the four
+    // files it still has again, but the first snapshot's copy of f0 is gone
+    // for good, and only the verify notices.
+    for c in chunk_files(Path::new(&job.destination)) {
+        fs::remove_file(c).unwrap();
+    }
+    fs::remove_file(t.0.join("src/f0.txt")).unwrap();
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(!rec.ok, "a missing chunk fails the run: {}", rec.summary);
+    assert!(rec.summary.contains("verify FAILED: 1 chunks missing"), "{}", rec.summary);
+    assert!(rec.summary.contains("--full"), "says what to run: {}", rec.summary);
+    assert!(rec.summary.contains("lost the data of 4 unchanged files"), "{}", rec.summary);
+    let st = store.load_state();
+    assert!(!st.last["quick"].ok);
+    assert!(st.last_ok.contains_key("quick"), "the first run still counts");
+
+    // Without verify the same repository runs "ok": the check is what saw it.
+    let off = Job {
+        verify: false,
+        ..job
+    };
+    let rec = runner::run_job(&store, &off, &mut |_| {});
+    assert!(rec.ok && !rec.summary.contains("verify OK"), "{}", rec.summary);
+}
+
+#[test]
+fn a_job_warns_when_the_destination_lost_data() {
+    let t = TempDir::new("restored");
+    let store = Store::new(Some(t.0.join("cfg/config.json")));
+    let job = verify_job(&t, "lossy", true, 0);
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok && rec.warnings == 0, "{}", rec.summary);
+
+    // Lose one chunk while every source file is still there and unchanged.
+    let chunks = chunk_files(Path::new(&job.destination));
+    fs::remove_file(&chunks[0]).unwrap();
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    // Stored again, so the backup is complete and the verify passes, but
+    // the run says the destination lost data, first thing.
+    assert!(rec.ok, "{}", rec.summary);
+    assert_eq!(rec.warnings, 1, "{}", rec.summary);
+    assert!(
+        rec.summary.starts_with("WARNING: ")
+            && rec.summary.contains("the destination had lost the data of 1 unchanged file, stored again: f"),
+        "{}",
+        rec.summary
+    );
+    assert!(rec.summary.contains("verify OK"), "{}", rec.summary);
+
+    // Nothing lost since: no warning.
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok && rec.warnings == 0 && !rec.summary.contains("WARNING"), "{}", rec.summary);
+}
+
+#[test]
+fn full_verify_runs_when_due_and_finds_damage() {
+    let t = TempDir::new("verify-full");
+    let store = Store::new(Some(t.0.join("cfg/config.json")));
+    let job = verify_job(&t, "full", false, 7);
+
+    // Never checked: due on the first run.
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    assert!(rec.summary.contains("full verify OK ("), "{}", rec.summary);
+    let first = store.load_state().last_full_verify["full"];
+    assert!(first > 0);
+
+    // Damage a chunk. Not due again yet, and a quick check (off here
+    // anyway) can't see damage, so the run passes.
+    let chunks = chunk_files(Path::new(&job.destination));
+    fs::write(&chunks[0], b"not what was stored").unwrap();
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    assert!(!rec.summary.contains("full verify"), "not due: {}", rec.summary);
+    assert_eq!(store.load_state().last_full_verify["full"], first);
+
+    // Eight days later it is due, re-reads everything and fails.
+    store.record_full_verify("full", first - 8 * 86_400).unwrap();
+    let mut lines = Vec::new();
+    let rec = runner::run_job(&store, &job, &mut |l| lines.push(l.to_string()));
+    assert!(!rec.ok, "{}", rec.summary);
+    assert!(rec.summary.contains("verify FAILED: 1 chunks damaged"), "{}", rec.summary);
+    assert!(lines.iter().any(|l| l == "full verify"), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("full verify: ") && l.contains(" chunks")));
+    // A failed check isn't recorded, so the next run checks again.
+    assert_eq!(store.load_state().last_full_verify["full"], first - 8 * 86_400);
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(!rec.ok && rec.summary.contains("chunks damaged"), "{}", rec.summary);
+
+    // Repaired (the damaged chunk removed) and the file changed so the
+    // backup stores it again: the full check passes and is recorded.
+    fs::remove_file(&chunks[0]).unwrap();
+    for i in 0..5 {
+        write(&t.0.join("src").join(format!("f{i}.txt")), &format!("new {i} ").repeat(1000));
+    }
+    // The old snapshots still need the removed chunk; forget them so only
+    // the new one is checked.
+    let keep_new = Job {
+        retention: Retention {
+            last: 1,
+            ..Default::default()
+        },
+        ..job.clone()
+    };
+    let rec = runner::run_job(&store, &keep_new, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    assert!(rec.summary.contains("full verify OK"), "{}", rec.summary);
+    assert!(store.load_state().last_full_verify["full"] > first - 8 * 86_400);
+}
+
+#[test]
+fn full_verify_due_follows_the_interval() {
+    let t = TempDir::new("verify-due");
+    let mut job = verify_job(&t, "due", false, 3);
+    let mut st = btu_jobs::State::default();
+    let now = 1_000_000_000;
+    assert!(runner::full_verify_due(&job, &st, now), "never checked");
+    st.last_full_verify.insert("due".into(), now - 3 * 86_400 + 1);
+    assert!(!runner::full_verify_due(&job, &st, now), "a second early");
+    st.last_full_verify.insert("due".into(), now - 3 * 86_400);
+    assert!(runner::full_verify_due(&job, &st, now), "exactly 3 days");
+    st.last_full_verify.insert("due".into(), now + 500);
+    assert!(!runner::full_verify_due(&job, &st, now), "clock went back");
+    job.full_verify_days = 0;
+    st.last_full_verify.clear();
+    assert!(!runner::full_verify_due(&job, &st, now), "0: never");
 }

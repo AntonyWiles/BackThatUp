@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use btu_core::{Compression, Repo, backup, forget, testrestore};
+use btu_core::{Compression, Repo, backup, forget, testrestore, verify};
 
 use crate::config::{Job, Kind, RunRecord, State, Store, Vss};
 use crate::watch::Watch;
@@ -111,6 +111,8 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
             let mut warnings = 0u64;
             let mut unreadable: Vec<String> = Vec::new();
             let mut failed = Vec::new();
+            // Destination lost data: shown first, even when the run fails.
+            let mut lost: Vec<String> = Vec::new();
 
             // One shadow copy for all sources, so they match each other.
             let shadows = match job.vss {
@@ -170,6 +172,11 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                             s.files,
                             btu_core_human(s.bytes_stored)
                         ));
+                        if s.restored_files > 0 {
+                            // Lead with it: the destination is losing data.
+                            warnings += s.restored_files;
+                            lost.push(restored_warning(src, &snap.restored));
+                        }
                         if job.test_restore > 0 {
                             progress("test restore");
                             match testrestore::test_restore(
@@ -208,10 +215,17 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                     ));
                 }
             }
+            match verify_after_run(store, job, &mut repo, &mut *progress) {
+                Ok(Some(p)) => parts.push(p),
+                Ok(None) => {}
+                Err(e) => failed.push(e),
+            }
             if failed.is_empty() {
-                Ok(Outcome::new(parts.join("; "), warnings, &unreadable, "read"))
+                lost.extend(parts);
+                Ok(Outcome::new(lost.join("; "), warnings, &unreadable, "read"))
             } else {
-                Err(failed.join("; "))
+                lost.extend(failed);
+                Err(lost.join("; "))
             }
         }
         Kind::Mirror => {
@@ -239,6 +253,78 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
     }
 }
 
+/// The warning for unchanged files whose data the destination had lost.
+fn restored_warning(src: &str, files: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let n = files.len();
+    format!(
+        "WARNING: {src}: the destination had lost the data of {n} unchanged {}, stored again: {}{}",
+        if n == 1 { "file" } else { "files" },
+        files[..n.min(SHOWN)].join(", "),
+        if n > SHOWN {
+            format!(" and {} more", n - SHOWN)
+        } else {
+            String::new()
+        }
+    )
+}
+
+/// Is a full verify due for `job`, given when it last passed one?
+pub fn full_verify_due(job: &Job, state: &State, now: u64) -> bool {
+    job.full_verify_days > 0
+        && state
+            .last_full_verify
+            .get(&job.name)
+            .is_none_or(|&t| now.saturating_sub(t) >= u64::from(job.full_verify_days) * 86_400)
+}
+
+/// The verify a versioned job asks for after its run: full when one is due,
+/// else quick when `verify` is on. `Ok(None)` when there is nothing to do,
+/// `Err` when the repository is missing or damaged data.
+fn verify_after_run(
+    store: &Store,
+    job: &Job,
+    repo: &mut Repo,
+    progress: Progress,
+) -> Result<Option<String>, String> {
+    let full = full_verify_due(job, &store.load_state(), now());
+    if !full && !job.verify {
+        return Ok(None);
+    }
+    progress(if full { "full verify" } else { "verifying" });
+    let r = verify::verify(repo, full, &mut |done, total| {
+        if done % 256 == 0 || done == total {
+            progress(&format!("full verify: {done} of {total} chunks"));
+        }
+    })
+    .map_err(|e| format!("verify: {e}"))?;
+    if !r.ok() {
+        let mut bad = Vec::new();
+        if !r.missing.is_empty() {
+            bad.push(format!("{} chunks missing", r.missing.len()));
+        }
+        if !r.damaged.is_empty() {
+            bad.push(format!("{} chunks damaged", r.damaged.len()));
+        }
+        if !r.bad_snapshots.is_empty() {
+            bad.push(format!("{} snapshots unreadable", r.bad_snapshots.len()));
+        }
+        return Err(format!(
+            "verify FAILED: {}; run 'btu verify \"{}\" --full' for details",
+            bad.join(", "),
+            job.destination
+        ));
+    }
+    if full {
+        if let Err(e) = store.record_full_verify(&job.name, now()) {
+            progress(&format!("could not save the verify time: {e}"));
+        }
+        Ok(Some(format!("full verify OK ({} chunks re-read)", r.stored)))
+    } else {
+        Ok(Some("verify OK".into()))
+    }
+}
+
 fn btu_core_human(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = n as f64;
@@ -255,8 +341,12 @@ fn btu_core_human(n: u64) -> String {
 }
 
 /// Is the PC running on battery? `false` when plugged in, without a
-/// battery, or when Windows can't say.
+/// battery, or when Windows can't say. Tests set `BTU_TEST_ON_BATTERY` to
+/// `1` or `0` to pretend.
 pub fn on_battery() -> bool {
+    if let Some(v) = std::env::var_os("BTU_TEST_ON_BATTERY") {
+        return v == "1";
+    }
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     // SAFETY: SYSTEM_POWER_STATUS is plain data; all-zero is a valid value,
     // and the pointer is to a live local of the right type.
@@ -298,6 +388,20 @@ pub fn next_run(job: &Job, state: &State, now: u64) -> Option<u64> {
 const QUIET: Duration = Duration::from_secs(30);
 const MAX_DELAY: Duration = Duration::from_secs(300);
 const TICK: Duration = Duration::from_secs(5);
+/// How often the agent re-reads the job file and checks schedules.
+const CFG_EVERY: Duration = Duration::from_secs(30);
+
+/// The agent's waits: (quiet, max delay, tick, config check). Tests set
+/// `BTU_TEST_FAST_AGENT` so a watched job runs a second after a change
+/// instead of half a minute.
+fn timing() -> (Duration, Duration, Duration, Duration) {
+    if std::env::var_os("BTU_TEST_FAST_AGENT").is_some() {
+        let ms = Duration::from_millis;
+        (ms(1000), ms(5000), ms(200), ms(1000))
+    } else {
+        (QUIET, MAX_DELAY, TICK, CFG_EVERY)
+    }
+}
 
 /// Run until `stop` is set: start scheduled jobs when due, and watched jobs
 /// shortly after their files change. `log` gets one line per event.
@@ -314,9 +418,10 @@ pub fn agent(store: &Store, stop: &AtomicBool, log: &mut dyn FnMut(&str)) {
     // Watched jobs held back until the PC is plugged in (logged once).
     let mut waiting_for_power: HashSet<String> = HashSet::new();
     let mut jobs: Vec<Job> = Vec::new();
+    let (quiet, max_delay, tick, cfg_every) = timing();
 
     while !stop.load(Ordering::Relaxed) {
-        if last_cfg_check.elapsed() >= Duration::from_secs(30) {
+        if last_cfg_check.elapsed() >= cfg_every {
             last_cfg_check = Instant::now();
             match store.load() {
                 Ok(cfg) => jobs = cfg.jobs,
@@ -349,7 +454,7 @@ pub fn agent(store: &Store, stop: &AtomicBool, log: &mut dyn FnMut(&str)) {
         }
         let ready: Vec<String> = pending
             .iter()
-            .filter(|(_, (first, last))| last.elapsed() >= QUIET || first.elapsed() >= MAX_DELAY)
+            .filter(|(_, (first, last))| last.elapsed() >= quiet || first.elapsed() >= max_delay)
             .map(|(n, _)| n.clone())
             .collect();
         let battery = !ready.is_empty() && on_battery();
@@ -377,7 +482,7 @@ pub fn agent(store: &Store, stop: &AtomicBool, log: &mut dyn FnMut(&str)) {
                 drain(&rx);
             }
         }
-        std::thread::sleep(TICK);
+        std::thread::sleep(tick);
     }
     log("agent stopped");
 }

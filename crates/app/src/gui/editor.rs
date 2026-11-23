@@ -62,6 +62,8 @@ pub struct Editor {
     retention: Retention,
     keep_deleted: bool,
     test_restore: u32,
+    verify: bool,
+    full_verify_days: u32,
     vss: Vss,
     enabled: bool,
     error: Option<String>,
@@ -94,6 +96,8 @@ impl Editor {
                 retention: j.retention,
                 keep_deleted: j.keep_deleted,
                 test_restore: j.test_restore,
+                verify: j.verify,
+                full_verify_days: j.full_verify_days,
                 vss: j.vss,
                 enabled: j.enabled,
                 error: None,
@@ -116,7 +120,10 @@ impl Editor {
                 catch_up: true,
                 skip_on_battery: false,
                 shared_skip: true,
+                // Keep the latest few as well as one a day, so a second run
+                // today doesn't replace the first.
                 retention: Retention {
+                    last: 10,
                     daily: 7,
                     weekly: 4,
                     monthly: 12,
@@ -124,6 +131,8 @@ impl Editor {
                 },
                 keep_deleted: true,
                 test_restore: 20,
+                verify: true,
+                full_verify_days: 30,
                 vss: Vss::Auto,
                 enabled: true,
                 error: None,
@@ -184,6 +193,8 @@ impl Editor {
             },
             keep_deleted: self.keep_deleted,
             test_restore: if versioned { self.test_restore } else { 0 },
+            verify: versioned && self.verify,
+            full_verify_days: if versioned { self.full_verify_days } else { 0 },
             vss: if versioned { self.vss } else { Vss::Auto },
             enabled: self.enabled,
         };
@@ -744,6 +755,7 @@ fn job_list(app: &mut App, ui: &mut egui::Ui) {
                             next.as_deref(),
                         )
                         .on_hover_text(health);
+                        super::menu::job_menu(&r, &j.name, j.enabled);
                         if r.clicked() && !selected {
                             pick = Some(Some(j.name.clone()));
                         }
@@ -1008,6 +1020,21 @@ fn options(ed: &mut Editor, ui: &mut egui::Ui) {
                     ui.label(RichText::new("random files").color(MUTED));
                 });
             });
+            ui.horizontal(|ui| {
+                style::switch_row(ui, &mut ed.verify, "", "Verify");
+                ui.label(RichText::new("every chunk the snapshots need is there").color(MUTED));
+            });
+            ui.horizontal(|ui| {
+                let mut on = ed.full_verify_days > 0;
+                if style::switch_row(ui, &mut on, "", "Full verify").changed() {
+                    ed.full_verify_days = if on { 30 } else { 0 };
+                }
+                ui.add_enabled_ui(on, |ui| {
+                    ui.label(RichText::new("re-read all data every").color(MUTED));
+                    ui.add(egui::DragValue::new(&mut ed.full_verify_days).range(0..=3650));
+                    ui.label(RichText::new("days").color(MUTED));
+                });
+            });
         });
         ui.add_space(10.0);
         style::card(ui, |ui| {
@@ -1137,16 +1164,11 @@ fn picker_button(
     target: PickTarget,
     text: &str,
 ) {
-    let open = slot.as_ref().is_some_and(|p| p.target() == target);
     if ui
-        .add(egui::Button::new(style::label(icon::ADD, text)).selected(open))
+        .add(egui::Button::new(style::label(icon::ADD, text)))
         .clicked()
     {
-        *slot = if open {
-            None
-        } else {
-            Some(picker::Picker::new(target, ""))
-        };
+        *slot = picker::Picker::native(target, "");
     }
 }
 
@@ -1265,6 +1287,8 @@ impl Editor {
                 "keep_yearly" => self.retention.yearly = n(v)?,
                 "keep_deleted" => self.keep_deleted = b(v)?,
                 "test_restore" => self.test_restore = n(v)?,
+                "verify" => self.verify = b(v)?,
+                "full_verify_days" => self.full_verify_days = n(v)?,
                 "vss" => {
                     self.vss = Vss::parse(&s(v)?).ok_or("vss is auto, off or require")?
                 }
@@ -1295,6 +1319,8 @@ impl Editor {
             "catch_up": self.catch_up,
             "skip_on_battery": self.skip_on_battery,
             "shared_skip": self.shared_skip,
+            "verify": self.verify,
+            "full_verify_days": self.full_verify_days,
             "found_types": self.found.as_ref().map(|f| f.len()),
         })
     }

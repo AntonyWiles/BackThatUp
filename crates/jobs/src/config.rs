@@ -152,6 +152,14 @@ pub struct Job {
     /// Versioned only: test-restore this many random files after each run.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub test_restore: u32,
+    /// Versioned only: after each run, check that every chunk the
+    /// snapshots need is in the repository (quick; nothing is re-read).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub verify: bool,
+    /// Versioned only: after a run, re-read and re-hash everything stored
+    /// once the last full check is at least this many days old. 0: never.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub full_verify_days: u32,
     /// Versioned only: read the sources from a shadow copy.
     #[serde(default, skip_serializing_if = "Vss::is_auto")]
     pub vss: Vss,
@@ -364,6 +372,9 @@ pub struct State {
     /// Last run that succeeded, per job: the "last backup" date.
     #[serde(default)]
     pub last_ok: BTreeMap<String, RunRecord>,
+    /// When each job's repository last passed a full verify (Unix seconds).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_full_verify: BTreeMap<String, u64>,
 }
 
 /// Where the config, state and sync files live.
@@ -425,6 +436,13 @@ impl Store {
             st.last_ok.insert(job.to_string(), rec.clone());
         }
         st.last.insert(job.to_string(), rec);
+        write_json(&self.state_path(), &st)
+    }
+
+    /// Note that `job`'s repository passed a full verify at `when`.
+    pub fn record_full_verify(&self, job: &str, when: u64) -> Result<(), String> {
+        let mut st = self.load_state();
+        st.last_full_verify.insert(job.to_string(), when);
         write_json(&self.state_path(), &st)
     }
 }

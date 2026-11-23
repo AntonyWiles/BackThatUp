@@ -6,7 +6,9 @@ mod calendar;
 mod clean;
 mod editor;
 mod files;
+mod folder_dialog;
 mod map;
+mod menu;
 mod picker;
 mod raster;
 mod restore;
@@ -15,7 +17,6 @@ mod skip;
 mod skiplist;
 mod soft;
 mod style;
-mod treemap;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -441,6 +442,7 @@ impl App {
         });
         self.drops.extend(dropped);
 
+        menu::set_shared(&ctx, &self.cfg.skip.paths);
         self.nav(ui);
 
         egui::Panel::bottom("status").show(ui, |ui| {
@@ -488,6 +490,12 @@ impl App {
         });
         // Drops only count on the tab they were made on.
         self.drops.clear();
+        if let Some(r) = menu::take(&ctx) {
+            match menu::apply(self, &ctx, r) {
+                Ok(m) => self.toast(m, true),
+                Err(e) => self.toast(e, false),
+            }
+        }
     }
 
     /// The menu down the left side, with the scheduler switch at the bottom.

@@ -14,7 +14,12 @@ btu-vss = { path = "../vss" }
 egui = { version = "0.37.0", default-features = false, features = ["default_fonts"] }
 png = "0.18.1"
 serde_json = "1.0.154"
-windows-sys = { version = "0.61.2", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+] }
 # The window is drawn on the CPU (gui/raster.rs) and shown with softbuffer;
 # winit and egui-winit run it (gui/soft.rs). No GPU is used.
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }

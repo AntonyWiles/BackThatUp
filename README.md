@@ -13,7 +13,7 @@ no installer, no background bloat.
 - **Drive / folder / file picker** for choosing what to protect.
 - **Free-space scanner**: what is using the space on each drive, fast (reads the
   NTFS master file table directly where possible, instead of walking folders).
-- **Map of the PC**: a treemap of every drive, coloured by importance:
+- **Map of the PC**: a tree list of every drive, largest first, with size bars coloured by importance:
   - *Irreplaceable*: documents, photos, projects, mail, browser profiles, keys
   - *Rebuildable*: installed programs, games, package caches, `node_modules`, build output
   - *Junk*: temp files, logs, crash dumps, caches
@@ -41,7 +41,9 @@ no installer, no background bloat.
 ### Trust it
 - **Last backup** date per job, per source, shown up front.
 - **Verification**: re-read the backup and check every chunk against its hash
-  (BLAKE3). Scheduled or on demand.
+  (BLAKE3). On demand, or per job: a quick check after every run and a full
+  re-read every so many days; a check that finds missing or damaged data
+  fails the run.
 - **Test restore**: restore a random sample to a scratch folder and compare
   byte-for-byte with the original, automatically.
 - **Full machine restore**: boot from recovery media, point at the image, put
@@ -79,7 +81,7 @@ Alternatives that were considered:
 ### UI
 [egui](https://github.com/emilk/egui): an immediate-mode GUI drawn by the app
 itself, compiled into the same executable. Native speed, no web view, no
-framework DLLs. It suits custom visuals like the treemap well.
+framework DLLs. It suits custom visuals like the PC map size bars well.
 
 The same executable also runs as a **command-line tool** and as a **Windows
 service**, so scheduled and watched backups run without the GUI open.
@@ -137,7 +139,7 @@ edit in the middle of a large file stores roughly one new chunk.
 6. **GUI** *(done)*: home page (job health, run now), job editor in
    sections (destination, files, skip, schedule, options), the shared skip
    list, a week view of every job's schedule, folder picker, restore browser
-   (restore, test restore, verify), PC map treemap, log viewer, and a
+   (restore, test restore, verify), PC map tree list, log viewer, and a
    control API for scripting it. It uses Windows' own Segoe UI font and
    Fluent icons. It draws itself on the CPU and never uses the GPU, so it
    needs no graphics driver and is fast in VMs and over Remote Desktop.
@@ -219,7 +221,8 @@ Saved jobs:
 
 ```
 btu job add docs --kind versioned --source C:\Users\me\Documents --dest E:\Backups\repo ^
-    --schedule "daily 02:30" --keep-daily 7 --keep-monthly 12 --test-restore 20
+    --schedule "daily 02:30" --keep-daily 7 --keep-monthly 12 --test-restore 20 ^
+    --verify --full-verify-days 30
 btu job add photos --kind mirror --source D:\Photos --dest F:\PhotosCopy --watch
 btu job add work --kind sync --source C:\Work --dest \\nas\share\Work --schedule "every 30m"
 btu job add pc --kind versioned --source C:\Users --dest E:\Backups\repo ^

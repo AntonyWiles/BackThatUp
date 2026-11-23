@@ -1,4 +1,6 @@
-//! The app's own log: `%ProgramData%\BackThatUp\logs\app.log`.
+//! The app's own log: `logs\app.log` next to the job file (normally
+//! `%ProgramData%\BackThatUp\logs\app.log`; with `--config` or `BTU_CONFIG`,
+//! next to that file instead).
 //!
 //! Records starts, exits (with the exit reason), errors and panics, so that a
 //! window that vanishes leaves a trace. Backup activity is logged separately,
@@ -7,15 +9,27 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 const MAX_BYTES: u64 = 1 << 20;
 
+static DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Log next to the job file in `config_dir`. Call once, at start.
+pub fn set_dir(config_dir: &Path) {
+    let _ = DIR.set(config_dir.join("logs"));
+}
+
 fn path() -> PathBuf {
-    let base = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("BackThatUp").join("logs").join("app.log")
+    let dir = DIR.get().cloned().unwrap_or_else(|| {
+        std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("BackThatUp")
+            .join("logs")
+    });
+    dir.join("app.log")
 }
 
 /// Append one line, with the time and process id.

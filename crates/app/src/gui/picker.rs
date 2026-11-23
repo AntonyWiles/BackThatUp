@@ -1,9 +1,8 @@
-//! Drive and folder picker: drives at the top, then folders, one level at a
-//! time. Built in rather than the Windows dialog so it can show free space
-//! and works the same everywhere in the app.
+//! Folder picking. "Browse" buttons open the Windows "Select Folder" dialog
+//! (see `folder_dialog`); the chosen folder comes back through `inline`.
 //!
-//! It opens in place, right under the field it fills ("Browse..." opens and
-//! closes it), instead of in a window floating over the app.
+//! The built-in drive and folder browser below is kept for the automation
+//! API (`picker_open`), which can't drive a native modal dialog.
 
 use std::path::{Path, PathBuf};
 
@@ -37,13 +36,11 @@ pub struct Picker {
     new_folder: String,
     error: Option<String>,
     drives: Vec<drives::Drive>,
+    /// Set when the Windows dialog already chose a folder.
+    chosen: Option<String>,
 }
 
 impl Picker {
-    pub fn target(&self) -> Target {
-        self.target
-    }
-
     pub fn new(target: Target, start: &str) -> Picker {
         let mut p = Picker {
             target,
@@ -53,6 +50,7 @@ impl Picker {
             new_folder: String::new(),
             error: None,
             drives: drives::list(),
+            chosen: None,
         };
         // Start at the given folder, or the nearest one that exists.
         let mut start = PathBuf::from(start.trim());
@@ -65,6 +63,21 @@ impl Picker {
             p.go(Some(start));
         }
         p
+    }
+
+    /// Show the Windows folder dialog for `target`. `None` if cancelled.
+    pub fn native(target: Target, start: &str) -> Option<Picker> {
+        let path = super::folder_dialog::pick_folder("Select folder", start)?;
+        Some(Picker {
+            target,
+            dir: None,
+            folders: Vec::new(),
+            typed: String::new(),
+            new_folder: String::new(),
+            error: None,
+            drives: Vec::new(),
+            chosen: Some(path.to_string_lossy().into_owned()),
+        })
     }
 
     fn go(&mut self, dir: Option<PathBuf>) {
@@ -91,18 +104,13 @@ impl Picker {
     }
 }
 
-/// A "Browse..." button that opens or closes the picker for `target`.
+/// A "Browse..." button that opens the Windows folder dialog for `target`.
 pub fn button(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target, start: &str) {
-    let open = slot.as_ref().is_some_and(|p| p.target == target);
     if ui
-        .add(egui::Button::new(style::label(icon::OPEN_FOLDER, "Browse")).selected(open))
+        .add(egui::Button::new(style::label(icon::OPEN_FOLDER, "Browse")))
         .clicked()
     {
-        *slot = if open {
-            None
-        } else {
-            Some(Picker::new(target, start))
-        };
+        *slot = Picker::native(target, start);
     }
 }
 
@@ -110,6 +118,10 @@ pub fn button(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target, star
 /// once one is chosen (the picker then closes).
 pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> Option<String> {
     let p = slot.as_mut().filter(|p| p.target == target)?;
+    if let Some(path) = p.chosen.take() {
+        *slot = None;
+        return Some(path);
+    }
     let mut chosen: Option<PathBuf> = None;
     let mut close = false;
     let mut nav: Option<Option<PathBuf>> = None;

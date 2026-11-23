@@ -1,0 +1,742 @@
+//! The window, driven end to end through its control API (`btu gui --api`).
+//!
+//! Each test opens its own window on a throwaway job file in a temp folder,
+//! so the real jobs in %ProgramData% are never touched. `BTU_NO_SHELL` stops
+//! the right-click "Open"/"Show in Explorer" items from popping up Explorer.
+//!
+//! Nothing here deletes anything outside the temp folders: `clean_delete`
+//! is only ever sent without `confirm=true`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("btu-gui-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write(p: &Path, data: &[u8]) {
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, data).unwrap();
+}
+
+/// Every file under `root` (relative path with `/`) and its bytes.
+fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for e in fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                out.insert(rel, fs::read(&p).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    if root.exists() {
+        walk(root, root, &mut out);
+    }
+    out
+}
+
+/// A source folder with the awkward cases: nesting, an empty file, a few
+/// MB of non-repeating bytes, non-ASCII names and spaces.
+fn make_source(root: &Path) {
+    write(&root.join("a.txt"), b"hello");
+    write(&root.join("empty.bin"), b"");
+    write(&root.join("sub/deeper/b.txt"), b"nested file");
+    write(&root.join("sub/with space.txt"), b"spaces in the name");
+    write(&root.join("caf\u{e9} \u{65e5}\u{672c}/n\u{e4}me.txt"), "unicode".as_bytes());
+    let mut big = Vec::with_capacity(3 << 20);
+    let mut x: u32 = 12345;
+    while big.len() < 3 << 20 {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        big.extend_from_slice(&x.to_le_bytes());
+    }
+    write(&root.join("sub/big.dat"), &big);
+}
+
+struct Win {
+    child: Child,
+    port: u16,
+    token: String,
+    dir: TempDir,
+}
+
+impl Win {
+    // The child moves into `Win`, whose Drop quits, kills and waits on it.
+    #[allow(clippy::zombie_processes)]
+    fn open(tag: &str) -> Win {
+        let dir = TempDir::new(tag);
+        let cfg = dir.0.join("cfg").join("config.json");
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_btu"))
+            .arg("--config")
+            .arg(&cfg)
+            .args(["gui", "--api"])
+            .env("BTU_NO_SHELL", "1")
+            .spawn()
+            .expect("start btu gui");
+        let info = cfg.parent().unwrap().join("api.json");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let pid = child.id() as u64;
+        loop {
+            if let Ok(text) = fs::read_to_string(&info)
+                && let Ok(v) = serde_json::from_str::<Value>(&text)
+                && v["pid"].as_u64() == Some(pid)
+            {
+                let w = Win {
+                    child,
+                    port: v["port"].as_u64().unwrap() as u16,
+                    token: v["token"].as_str().unwrap().to_string(),
+                    dir,
+                };
+                // The first frame answers once the window is up.
+                w.ok("state", json!({}));
+                return w;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("window did not start its API");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.dir.0.join(rel)
+    }
+
+    fn send(&self, body: Value) -> Value {
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).expect("connect to API");
+        s.set_read_timeout(Some(Duration::from_secs(600))).unwrap();
+        writeln!(s, "{body}").unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad reply {line:?}: {e}"))
+    }
+
+    fn call(&self, cmd: &str, args: Value) -> Result<Value, String> {
+        let mut body = args;
+        body["cmd"] = json!(cmd);
+        body["token"] = json!(self.token);
+        let r = self.send(body);
+        if r["ok"] == json!(true) {
+            Ok(r["result"].clone())
+        } else {
+            Err(r["error"].as_str().unwrap_or("?").to_string())
+        }
+    }
+
+    #[track_caller]
+    fn ok(&self, cmd: &str, args: Value) -> Value {
+        self.call(cmd, args.clone())
+            .unwrap_or_else(|e| panic!("{cmd} {args} failed: {e}"))
+    }
+
+    #[track_caller]
+    fn err(&self, cmd: &str, args: Value) -> String {
+        match self.call(cmd, args.clone()) {
+            Ok(v) => panic!("{cmd} {args} should have failed but gave {v}"),
+            Err(e) => e,
+        }
+    }
+
+    /// Wait for the background task; returns its toast.
+    #[track_caller]
+    fn wait(&self) -> Value {
+        let r = self.ok("wait", json!({ "timeout_ms": 300_000 }));
+        assert_eq!(r["idle"], json!(true));
+        r["toast"].clone()
+    }
+
+    /// Wait and insist the task's toast is green.
+    #[track_caller]
+    fn wait_ok(&self) -> String {
+        let t = self.wait();
+        assert_eq!(t["ok"], json!(true), "task failed: {t}");
+        t["text"].as_str().unwrap_or_default().to_string()
+    }
+
+    fn state(&self) -> Value {
+        self.ok("state", json!({}))
+    }
+
+    fn job(&self, name: &str) -> Value {
+        self.state()["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["name"] == json!(name))
+            .cloned()
+            .unwrap_or_else(|| panic!("no job {name}"))
+    }
+
+    /// Save a job through the editor, the way the Jobs tab does.
+    fn add_job(&self, name: &str, kind: &str, src: &Path, dest: &Path, extra: Value) {
+        self.ok("editor_open", json!({}));
+        let mut fields = json!({
+            "name": name, "kind": kind,
+            "sources": [src.to_string_lossy()],
+            "destination": dest.to_string_lossy(),
+            "schedule": "manual",
+        });
+        if kind == "versioned" {
+            fields["vss"] = json!("off");
+        }
+        for (k, v) in extra.as_object().unwrap() {
+            fields[k] = v.clone();
+        }
+        self.ok("editor_set", fields);
+        self.ok("editor_save", json!({}));
+        assert_eq!(self.job(name)["kind"], json!(kind));
+    }
+
+    /// The saved job file, as it is on disk.
+    fn config_on_disk(&self) -> Value {
+        match fs::read_to_string(self.path("cfg/config.json")) {
+            Ok(text) => serde_json::from_str(&text).unwrap(),
+            Err(_) => Value::Null,
+        }
+    }
+}
+
+impl Drop for Win {
+    fn drop(&mut self) {
+        let _ = self.call("quit", json!({}));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn every_command_in_help_is_handled_and_bad_requests_are_refused() {
+    let w = Win::open("help");
+    let help = w.ok("help", json!({}));
+    let cmds: Vec<String> = help
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().split_whitespace().next().unwrap().to_string())
+        .collect();
+    for must in [
+        "state", "tab", "run_job", "editor_open", "restore_start", "verify", "map_scan",
+        "map_tab", "menu", "menu_items", "clean_delete", "quit",
+    ] {
+        assert!(cmds.iter().any(|c| c == must), "help is missing {must}");
+    }
+    // Every listed command reaches a handler. With no arguments they may
+    // refuse, but never as "unknown command". Ones with side effects
+    // outside the temp folder, or that end the window, are left out.
+    for c in &cmds {
+        if matches!(c.as_str(), "quit" | "wait" | "screenshot" | "clean_scan" | "agent") {
+            continue;
+        }
+        if let Err(e) = w.call(c, json!({})) {
+            assert!(!e.contains("unknown command"), "{c}: {e}");
+        }
+        // Anything it started must finish before the next one.
+        w.ok("wait", json!({ "timeout_ms": 60_000 }));
+    }
+
+    assert!(w.err("no_such_command", json!({})).contains("unknown command"));
+    assert!(w.err("", json!({})).contains("required"));
+
+    // Wrong token, missing token and bad JSON are all refused.
+    let r = w.send(json!({ "cmd": "state", "token": "nope" }));
+    assert_eq!(r["ok"], json!(false));
+    assert!(r["error"].as_str().unwrap().contains("token"));
+    let r = w.send(json!({ "cmd": "state" }));
+    assert_eq!(r["ok"], json!(false));
+    let mut s = TcpStream::connect(("127.0.0.1", w.port)).unwrap();
+    writeln!(s, "{{not json").unwrap();
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).unwrap();
+    assert!(line.contains("bad JSON"), "{line}");
+
+    // Deleting junk always needs an explicit confirm.
+    assert!(w.err("clean_delete", json!({})).contains("confirm"));
+    assert!(w.err("clean_delete", json!({ "confirm": false })).contains("confirm"));
+}
+
+#[test]
+fn versioned_job_backs_up_restores_byte_for_byte_and_checks_out() {
+    let w = Win::open("versioned");
+    let src = w.path("src");
+    let repo = w.path("repo");
+    make_source(&src);
+    let v1 = tree(&src);
+    // Default rules: the second run today must not replace the first.
+    w.add_job("Docs", "versioned", &src, &repo, json!({}));
+    assert_eq!(w.config_on_disk()["jobs"][0]["name"], json!("Docs"));
+
+    w.ok("run_job", json!({ "name": "Docs" }));
+    let text = w.wait_ok();
+    assert!(text.contains("OK 'Docs'"), "{text}");
+    assert_eq!(w.job("Docs")["last"]["ok"], json!(true));
+
+    // Change things and back up again: modified, added, deleted.
+    write(&src.join("a.txt"), b"hello, changed");
+    write(&src.join("new/added.txt"), b"brand new");
+    fs::remove_file(src.join("sub/with space.txt")).unwrap();
+    let v2 = tree(&src);
+    assert_ne!(v1, v2);
+    w.ok("run_job", json!({ "name": "Docs" }));
+    w.wait_ok();
+
+    w.ok("restore_open", json!({ "repo": repo.to_string_lossy() }));
+    w.wait();
+    let st = w.state();
+    let snaps = st["restore"]["snapshots"].as_array().unwrap().clone();
+    assert_eq!(snaps.len(), 2, "{snaps:?}");
+
+    // Each snapshot restores to exactly one of the two states.
+    let mut seen = Vec::new();
+    for i in 0..2 {
+        w.ok("restore_select", json!({ "index": i }));
+        w.ok("restore_pick", json!({ "path": "" }));
+        let out = w.path(&format!("out{i}"));
+        w.ok("restore_target", json!({ "path": out.to_string_lossy() }));
+        w.ok("restore_start", json!({}));
+        w.wait_ok();
+        let got = tree(&out);
+        if got == v1 {
+            seen.push(1);
+        } else if got == v2 {
+            seen.push(2);
+        } else {
+            panic!("snapshot {i} restored to neither state: {:?}", got.keys());
+        }
+    }
+    seen.sort();
+    assert_eq!(seen, vec![1, 2]);
+
+    // Browsing and restoring one item only.
+    let newest = (0..2)
+        .find(|&i| snaps[i]["files"].as_u64() == Some(v2.len() as u64))
+        .expect("a snapshot with the v2 file count");
+    w.ok("restore_select", json!({ "index": newest }));
+    w.ok("restore_cd", json!({ "path": "sub" }));
+    let listing = w.state()["restore"]["listing"].clone();
+    let names: Vec<&str> = listing
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"sub/big.dat"), "{names:?}");
+    assert!(!names.iter().any(|n| n.ends_with("with space.txt")), "deleted file still listed");
+    w.ok("restore_pick", json!({ "path": "sub/big.dat" }));
+    let one = w.path("one");
+    w.ok("restore_target", json!({ "path": one.to_string_lossy() }));
+    w.ok("restore_start", json!({}));
+    w.wait_ok();
+    let got = tree(&one);
+    assert_eq!(got.len(), 1, "{:?}", got.keys());
+    assert_eq!(got.values().next().unwrap(), &v2["sub/big.dat"]);
+
+    // Restoring into a folder that isn't empty is refused, and leaves it alone.
+    w.ok("restore_pick", json!({ "path": "" }));
+    w.ok("restore_target", json!({ "path": one.to_string_lossy() }));
+    let before = tree(&one);
+    if w.call("restore_start", json!({})).is_ok() {
+        let t = w.wait();
+        assert_eq!(t["ok"], json!(false), "restore into a full folder should fail: {t}");
+    }
+    assert_eq!(tree(&one), before);
+
+    // Health checks.
+    w.ok("test_restore", json!({}));
+    w.wait_ok();
+    w.ok("verify", json!({ "full": false }));
+    w.wait_ok();
+    w.ok("verify", json!({ "full": true }));
+    w.wait_ok();
+    w.ok("log_show", json!({ "repo": repo.to_string_lossy() }));
+    w.wait();
+    assert!(w.state()["log_chars"].as_u64().unwrap() > 0);
+
+    // A screenshot of the restore tab is a real PNG.
+    let png = w.path("shot.png");
+    w.ok("screenshot", json!({ "path": png.to_string_lossy() }));
+    let bytes = fs::read(&png).unwrap();
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+}
+
+#[test]
+fn verify_finds_a_damaged_repository() {
+    let w = Win::open("damaged");
+    let src = w.path("src");
+    let repo = w.path("repo");
+    make_source(&src);
+    w.add_job("Docs", "versioned", &src, &repo, json!({}));
+    w.ok("run_job", json!({ "name": "Docs" }));
+    w.wait_ok();
+
+    // Flip a byte in every stored chunk: a full check must go red.
+    let mut damaged = 0;
+    let mut stack = vec![repo.join("chunks")];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            let name = p.file_name().unwrap().to_string_lossy().to_lowercase();
+            if p.is_dir() {
+                stack.push(p);
+            } else if !name.ends_with(".tmp") {
+                let mut b = fs::read(&p).unwrap();
+                if b.len() > 16 {
+                    let mid = b.len() / 2;
+                    b[mid] ^= 0xff;
+                    fs::write(&p, b).unwrap();
+                    damaged += 1;
+                }
+            }
+        }
+    }
+    assert!(damaged > 0, "found no data files to damage under {}", repo.display());
+    w.ok("restore_open", json!({ "repo": repo.to_string_lossy() }));
+    w.wait();
+    w.ok("verify", json!({ "full": true }));
+    let t = w.wait();
+    assert_eq!(t["ok"], json!(false), "a full check passed a damaged repository: {t}");
+}
+
+#[test]
+fn mirror_job_copies_exactly_and_keeps_deleted_files_aside() {
+    let w = Win::open("mirror");
+    let src = w.path("src");
+    let dest = w.path("dest");
+    make_source(&src);
+    w.add_job("Copy", "mirror", &src, &dest, json!({}));
+    w.ok("run_job", json!({ "name": "Copy" }));
+    w.wait_ok();
+    let copied: BTreeMap<_, _> = tree(&dest)
+        .into_iter()
+        .filter(|(k, _)| !k.starts_with(".btu"))
+        .collect();
+    assert_eq!(copied, tree(&src));
+
+    // A file deleted at the source goes to .btu-deleted, not away for good.
+    fs::remove_file(src.join("a.txt")).unwrap();
+    w.ok("run_job", json!({ "name": "Copy" }));
+    w.wait_ok();
+    assert!(!dest.join("a.txt").exists());
+    let kept = tree(&dest.join(".btu-deleted"));
+    assert!(
+        kept.iter().any(|(k, v)| k.ends_with("a.txt") && v == b"hello"),
+        "deleted file not kept: {:?}",
+        kept.keys()
+    );
+}
+
+#[test]
+fn job_list_menu_runs_edits_and_toggles_jobs() {
+    let w = Win::open("jobmenu");
+    let src = w.path("src");
+    let dest = w.path("dest");
+    make_source(&src);
+    w.add_job("Copy", "mirror", &src, &dest, json!({}));
+    w.ok("editor_cancel", json!({}));
+
+    // Toggle from the API and from the menu; both reach the job file.
+    assert_eq!(w.ok("job_toggle", json!({ "name": "Copy" }))["enabled"], json!(false));
+    assert_eq!(w.config_on_disk()["jobs"][0]["enabled"], json!(false));
+    let m = w.ok("menu", json!({ "job": "Copy", "action": "toggle" }));
+    assert!(m.as_str().unwrap().contains("enabled"), "{m}");
+    assert_eq!(w.job("Copy")["enabled"], json!(true));
+    assert_ne!(w.config_on_disk()["jobs"][0]["enabled"], json!(false));
+
+    // Open destination before the first run: nothing there yet.
+    assert!(w.err("menu", json!({ "job": "Copy", "action": "open_dest" })).contains("not there"));
+
+    w.ok("menu", json!({ "job": "Copy", "action": "run" }));
+    w.wait_ok();
+    assert_eq!(tree(&dest).get("a.txt").map(Vec::as_slice), Some(&b"hello"[..]));
+    let shown = w.ok("menu", json!({ "job": "Copy", "action": "open_dest" }));
+    assert!(shown.as_str().unwrap().starts_with("explorer"), "{shown}");
+
+    w.ok("menu", json!({ "job": "copy", "action": "edit" }));
+    let st = w.state();
+    assert_eq!(st["tab"], json!("jobs"));
+    assert_eq!(st["editor"]["name"], json!("Copy"));
+
+    assert!(w.err("menu", json!({ "job": "Nope", "action": "run" })).contains("no job"));
+    assert!(w.err("menu", json!({ "job": "Copy", "action": "delete" })).contains("no job action"));
+    assert!(w.err("job_toggle", json!({ "name": "Nope" })).contains("no job"));
+    assert!(w.err("run_job", json!({ "name": "Nope" })).contains("no job"));
+
+    // run_all runs every enabled job.
+    fs::write(src.join("a.txt"), b"run all").unwrap();
+    w.ok("run_all", json!({}));
+    w.wait_ok();
+    assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"run all");
+
+    // Delete through the editor.
+    w.ok("editor_open", json!({ "name": "Copy" }));
+    w.ok("editor_delete", json!({}));
+    assert!(w.state()["jobs"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn file_menu_leaves_out_of_every_backup_and_back_again() {
+    let w = Win::open("pathmenu");
+    let src = w.path("src");
+    let dest = w.path("dest");
+    make_source(&src);
+    let sub = src.join("sub");
+    let sub_s = sub.to_string_lossy().to_string();
+    let file_s = src.join("a.txt").to_string_lossy().to_string();
+
+    // What the menus offer.
+    let dir_items = w.ok("menu_items", json!({ "path": sub_s }));
+    let file_items = w.ok("menu_items", json!({ "path": file_s }));
+    let has = |v: &Value, s: &str| v.as_array().unwrap().iter().any(|x| x == s);
+    assert!(has(&dir_items, "Open in Explorer") && has(&dir_items, "Map this folder"));
+    assert!(has(&dir_items, "Leave out of every backup"));
+    assert!(has(&file_items, "Open") && !has(&file_items, "Map this folder"));
+
+    // Leave the folder out; it is saved to the job file straight away.
+    let m = w.ok("menu", json!({ "path": sub_s, "action": "skip" }));
+    assert!(m.as_str().unwrap().contains("left out"), "{m}");
+    let saved = w.config_on_disk()["skip"]["paths"].clone();
+    assert!(saved.as_array().unwrap().iter().any(|p| p == &json!(sub_s)), "{saved}");
+    assert!(has(&w.ok("menu_items", json!({ "path": sub_s })), "Back up again (remove from shared exclusions)"));
+    let again = w.ok("menu", json!({ "path": sub_s.to_uppercase(), "action": "skip" }));
+    assert!(again.as_str().unwrap().contains("already"), "{again}");
+    assert_eq!(w.config_on_disk()["skip"]["paths"].as_array().unwrap().len(), 1);
+
+    // A job using the shared list really leaves it out...
+    w.add_job("Copy", "mirror", &src, &dest, json!({ "shared_skip": true }));
+    w.ok("run_job", json!({ "name": "Copy" }));
+    w.wait_ok();
+    assert!(dest.join("a.txt").exists());
+    assert!(!dest.join("sub").exists(), "a skipped folder was copied");
+
+    // ...and backs it up again once it is taken off.
+    w.ok("menu", json!({ "path": sub_s, "action": "unskip" }));
+    assert!(w.config_on_disk()["skip"]["paths"].as_array().is_none_or(|a| a.is_empty()));
+    assert!(w.err("menu", json!({ "path": sub_s, "action": "unskip" })).contains("not in"));
+    w.ok("run_job", json!({ "name": "Copy" }));
+    w.wait_ok();
+    assert_eq!(fs::read(dest.join("sub/deeper/b.txt")).unwrap(), b"nested file");
+
+    // Open, show and copy.
+    let open = w.ok("menu", json!({ "path": sub_s, "action": "open" }));
+    assert!(open.as_str().unwrap().contains(&sub_s), "{open}");
+    let reveal = w.ok("menu", json!({ "path": file_s, "action": "reveal" }));
+    assert!(reveal.as_str().unwrap().contains("/select,"), "{reveal}");
+    w.ok("menu", json!({ "path": file_s, "action": "copy" }));
+    let gone = w.path("not-here").to_string_lossy().to_string();
+    for act in ["open", "reveal", "map"] {
+        assert!(w.err("menu", json!({ "path": gone, "action": act })).contains("not there"));
+    }
+    assert!(w.err("menu", json!({ "path": file_s, "action": "map" })).contains("not a folder"));
+    assert!(w.err("menu", json!({ "path": file_s, "action": "format" })).contains("no action"));
+
+    // Map this folder scans it in the PC map.
+    w.ok("menu", json!({ "path": sub_s, "action": "map" }));
+    w.wait();
+    let st = w.state();
+    assert_eq!(st["tab"], json!("map"));
+    assert_eq!(st["map"]["root_path"], json!(sub_s));
+    assert_eq!(st["map"]["scanned"], json!(true));
+}
+
+#[test]
+fn pc_map_scans_counts_and_zooms() {
+    let w = Win::open("map");
+    let src = w.path("src");
+    make_source(&src);
+    let files = tree(&src);
+    let bytes: u64 = files.values().map(|v| v.len() as u64).sum();
+
+    assert!(w.err("map_zoom", json!({ "path": "sub" })).contains("scan something first"));
+    assert!(w.err("map_scan", json!({ "path": w.path("missing").to_string_lossy() })).contains("not a folder"));
+    w.ok("map_scan", json!({ "path": src.to_string_lossy() }));
+    w.wait();
+    let m = w.state()["map"].clone();
+    assert_eq!(m["scanned"], json!(true));
+    assert_eq!(m["bytes"].as_u64(), Some(bytes));
+    assert_eq!(m["files"].as_u64(), Some(files.len() as u64));
+    // Largest first.
+    let sizes: Vec<u64> = m["children"].as_array().unwrap().iter().map(|c| c["bytes"].as_u64().unwrap()).collect();
+    assert!(sizes.windows(2).all(|p| p[0] >= p[1]), "{sizes:?}");
+
+    w.ok("map_zoom", json!({ "path": "sub/deeper" }));
+    let m = w.state()["map"].clone();
+    assert_eq!(m["path"].as_array().unwrap().last().unwrap(), "deeper");
+    assert_eq!(m["bytes"].as_u64(), Some(b"nested file".len() as u64));
+    assert!(w.err("map_zoom", json!({ "path": "sub/nope" })).contains("no folder"));
+
+    w.ok("map_tab", json!({ "tab": "largest" }));
+    w.ok("map_tab", json!({ "tab": "all" }));
+    assert!(w.err("map_tab", json!({ "tab": "pie" })).contains("no map tab"));
+}
+
+#[test]
+fn shared_exclusions_and_job_editor_tree() {
+    let w = Win::open("shared");
+    let src = w.path("src");
+    make_source(&src);
+
+    w.ok(
+        "shared_set",
+        json!({ "types": "iso, tmp", "exclude": "node_modules/", "max_size": "4GiB" }),
+    );
+    // Saved on the next frame.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let saved = w.config_on_disk()["skip"].clone();
+        if saved["types"] == json!(["iso", "tmp"]) {
+            assert_eq!(saved["exclude"], json!(["node_modules/"]));
+            assert_eq!(saved["max_size"].as_u64(), Some(4 << 30));
+            break;
+        }
+        assert!(Instant::now() < deadline, "shared list not saved: {saved}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(w.err("shared_set", json!({ "max_size": "lots" })).contains("size"));
+    w.ok("shared_set", json!({ "types": "", "exclude": "", "max_size": "none" }));
+
+    // The editor's tree: tick a source, untick a folder inside it.
+    w.ok("editor_open", json!({}));
+    let r = w.ok("tree_tick", json!({ "path": src.to_string_lossy(), "on": true }));
+    assert_eq!(r["sources"].as_array().unwrap().len(), 1);
+    let r = w.ok("tree_tick", json!({ "path": src.join("sub").to_string_lossy(), "on": false }));
+    assert_eq!(r["skip"].as_array().unwrap().len(), 1, "{r}");
+    w.ok("tree_open", json!({ "path": src.to_string_lossy(), "files": true }));
+    w.ok("drop_files", json!({ "paths": [src.join("a.txt").to_string_lossy()] }));
+    w.ok("type_scan", json!({}));
+    w.wait();
+    assert!(w.state()["editor"]["found_types"].as_u64().unwrap_or(0) > 0);
+
+    // A bad job is refused and nothing is saved.
+    w.ok("editor_set", json!({ "name": "" }));
+    assert!(w.call("editor_save", json!({})).is_err());
+    assert!(w.state()["jobs"].as_array().unwrap().is_empty());
+    assert!(w.err("editor_set", json!({ "kind": "teleport" })).contains("kind"));
+    assert!(w.err("editor_set", json!({ "section": "nowhere" })).contains("section"));
+    // The Jobs tab always shows an editor, so leave it first.
+    w.ok("tab", json!({ "tab": "dashboard" }));
+    w.ok("editor_cancel", json!({}));
+    assert!(w.err("editor_set", json!({ "name": "x" })).contains("no job editor"));
+    assert!(w.err("tree_tick", json!({ "path": "C:\\", "on": true })).contains("no job editor"));
+}
+
+#[test]
+fn job_editor_verify_options() {
+    let w = Win::open("verifyopts");
+    let src = w.path("src");
+    make_source(&src);
+    let saved = |name: &str| {
+        w.config_on_disk()["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["name"] == json!(name))
+            .cloned()
+            .unwrap()
+    };
+
+    // New jobs check after every run and re-read everything monthly.
+    w.ok("editor_open", json!({}));
+    let e = w.state()["editor"].clone();
+    assert_eq!((e["verify"].clone(), e["full_verify_days"].clone()), (json!(true), json!(30)));
+    w.ok("tab", json!({ "tab": "dashboard" }));
+    w.ok("editor_cancel", json!({}));
+
+    w.add_job("Default", "versioned", &src, &w.path("r1"), json!({}));
+    let j = saved("Default");
+    assert_eq!((j["verify"].clone(), j["full_verify_days"].clone()), (json!(true), json!(30)));
+
+    w.add_job(
+        "Weekly",
+        "versioned",
+        &src,
+        &w.path("r2"),
+        json!({ "verify": false, "full_verify_days": 7 }),
+    );
+    let j = saved("Weekly");
+    assert!(j.get("verify").is_none(), "off is left out: {j}");
+    assert_eq!(j["full_verify_days"], json!(7));
+
+    // Verify is for repositories: a mirror never saves it.
+    w.add_job(
+        "Copy",
+        "mirror",
+        &src,
+        &w.path("copy"),
+        json!({ "verify": true, "full_verify_days": 7 }),
+    );
+    let j = saved("Copy");
+    assert!(j.get("verify").is_none() && j.get("full_verify_days").is_none(), "{j}");
+
+    w.ok("editor_open", json!({ "name": "Weekly" }));
+    assert!(w.err("editor_set", json!({ "full_verify_days": "often" })).contains("not a number"));
+}
+
+#[test]
+fn tabs_tools_and_the_agent() {
+    let w = Win::open("tabs");
+    for t in ["dashboard", "jobs", "skip", "schedule", "restore", "map", "clean", "log"] {
+        w.ok("tab", json!({ "tab": t }));
+        assert_eq!(w.state()["tab"], json!(t));
+    }
+    assert!(w.err("tab", json!({ "tab": "settings" })).contains("unknown tab"));
+
+    w.ok("picker_open", json!({ "path": w.dir.0.to_string_lossy() }));
+    assert_eq!(w.state()["picker_open"], json!(true));
+    w.ok("picker_close", json!({}));
+    assert_eq!(w.state()["picker_open"], json!(false));
+
+    w.ok("bench_frames", json!({ "n": 5 }));
+    w.ok("reload", json!({}));
+    assert_eq!(w.ok("cancel", json!({})), json!("nothing running"));
+    assert!(w.err("clean_select", json!({ "id": "temp", "on": true })).contains("clean_scan"));
+    assert!(w.err("restore_select", json!({ "index": 0 })).contains("snapshots"));
+    assert!(w.err("verify", json!({})).contains("destination"));
+
+    // The agent runs a due job on its own.
+    let src = w.path("src");
+    let dest = w.path("dest");
+    make_source(&src);
+    w.add_job("Auto", "mirror", &src, &dest, json!({ "schedule": "every 30m" }));
+    w.ok("editor_cancel", json!({}));
+    w.ok("agent", json!({ "on": true }));
+    assert_eq!(w.state()["agent"], json!(true));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !dest.join("a.txt").exists() {
+        assert!(Instant::now() < deadline, "the agent never ran the due job");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    w.ok("agent", json!({ "on": false }));
+    assert_eq!(w.state()["agent"], json!(false));
+}

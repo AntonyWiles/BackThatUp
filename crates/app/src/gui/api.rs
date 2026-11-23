@@ -1,4 +1,4 @@
-//! Control API, so scripts (and tests on the VM) can drive the window
+﻿//! Control API, so scripts (and tests on the VM) can drive the window
 //! without clicking screen positions.
 //!
 //! Off unless the window is started with `btu gui --api`. It then listens on
@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{App, Tab, clean, editor, job_health, map, now_secs, restore};
+use super::{App, Tab, clean, editor, job_health, map, menu, now_secs, restore};
 
 pub struct Request {
     body: Value,
@@ -194,14 +194,15 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
         "help" => Ok(json!([
             "state", "tab tab=dashboard|jobs|skip|schedule|restore|map|clean|log", "reload",
             "run_job name=", "run_all", "job_toggle name=",
-            "editor_open [name=] [section=]", "editor_set <field>=... (name kind sources skip skip_types destination exclude max_size schedule watch catch_up skip_on_battery shared_skip section keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly keep_deleted test_restore vss enabled)",
+            "editor_open [name=] [section=]", "editor_set <field>=... (name kind sources skip skip_types destination exclude max_size schedule watch catch_up skip_on_battery shared_skip section keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly keep_deleted test_restore verify full_verify_days vss enabled)",
             "type_scan", "shared_scan", "shared_set [types=] [exclude=] [paths=] [max_size=]",
             "drop_files paths=",
             "editor_save", "editor_cancel", "editor_delete",
             "tree_tick path= on=", "tree_open path= [open=] [files=]",
             "restore_open repo=", "restore_select index=", "restore_cd path=", "restore_pick path=",
             "restore_target path=", "restore_start", "test_restore", "verify full=",
-            "map_scan path=", "map_zoom path=[names...]",
+            "map_scan path=", "map_zoom path=[names...]", "map_tab tab=all|largest",
+            "menu path= action=open|reveal|copy|map|skip|unskip", "menu job= action=run|edit|toggle|open_dest", "menu_items path=",
             "clean_scan", "clean_select id= on=", "clean_delete confirm=true",
             "log_show repo=", "agent on=",
             "cancel", "wait [timeout_ms=]", "screenshot path=", "quit",
@@ -450,8 +451,38 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
                 zoom.push(i);
                 node = &node.children[i];
             }
-            app.map.zoom = zoom;
+            app.map.reveal(zoom);
             Ok(json!(names))
+        }
+        "menu" => {
+            let action = arg_str(body, "action")?;
+            let r = if let Some(name) = body.get("job").and_then(Value::as_str) {
+                let act = menu::JobAct::parse(action)
+                    .ok_or_else(|| format!("no job action '{action}'; use run, edit, toggle or open_dest"))?;
+                menu::Request::Job(name.to_string(), act)
+            } else {
+                let path = arg_str(body, "path")?;
+                let act = menu::PathAct::parse(action).ok_or_else(|| {
+                    format!("no action '{action}'; use open, reveal, copy, map, skip or unskip")
+                })?;
+                menu::Request::Path(path.to_string(), act)
+            };
+            menu::apply(app, ctx, r).map(Value::from)
+        }
+        "menu_items" => {
+            let path = arg_str(body, "path")?;
+            let dir = std::path::Path::new(path).is_dir();
+            let n = menu::same_path_key(path);
+            let skipped = app.cfg.skip.paths.iter().any(|p| menu::same_path_key(p) == n);
+            Ok(json!(menu::path_items(dir, skipped).into_iter().map(|a| a.label(dir)).collect::<Vec<_>>()))
+        }
+        "map_tab" => {
+            app.map.tab = match arg_str(body, "tab")? {
+                "all" => map::MapTab::All,
+                "largest" => map::MapTab::Largest,
+                t => return Err(format!("no map tab '{t}'; use all or largest")),
+            };
+            Ok(Value::Null)
         }
         "clean_scan" => {
             app.tab = Tab::Clean;
@@ -587,7 +618,7 @@ fn state(app: &App) -> Value {
         Some(root) => {
             let mut node = root;
             let mut path = vec![root.name.clone()];
-            for &i in &m.zoom {
+            for &i in m.selected.iter().flatten() {
                 if let Some(c) = node.children.get(i) {
                     node = c;
                     path.push(c.name.clone());

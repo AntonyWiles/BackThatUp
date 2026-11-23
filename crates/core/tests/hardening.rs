@@ -308,3 +308,52 @@ fn a_failed_chunk_write_fails_the_backup() {
     assert_eq!(repo.get_chunk(&id).unwrap(), b"queued");
     repo.save_snapshot(&snap).unwrap();
 }
+
+#[test]
+fn lost_chunks_of_unchanged_files_are_stored_again_and_reported() {
+    let t = TempDir::new("restored");
+    let src = t.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), b"aaa").unwrap();
+    fs::write(src.join("b.txt"), b"bbb").unwrap();
+    // Old enough that the backup trusts size and time and skips them.
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for f in ["a.txt", "b.txt"] {
+        let f = fs::File::options().write(true).open(src.join(f)).unwrap();
+        f.set_modified(hour_ago).unwrap();
+    }
+    let repo_dir = t.0.join("repo");
+    let mut repo = Repo::init(&repo_dir, Compression::None).unwrap();
+    let (_, first, s) = backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+    assert_eq!(s.restored_files, 0);
+    assert!(first.restored.is_empty());
+
+    // The destination loses a.txt's only chunk.
+    let a = first.entries.iter().find(|e| e.path == "a.txt").unwrap();
+    assert_eq!(a.chunks.len(), 1);
+    let lost = a.chunks[0];
+    let mut repo = Repo::open(&repo_dir).unwrap();
+    repo.delete_chunk(&lost).unwrap();
+    assert!(!verify::verify(&mut repo, false, &mut |_, _| {}).unwrap().ok());
+
+    // a.txt is unchanged but is read again, and the backup says so.
+    let (_, snap, s) = backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+    assert_eq!(s.restored_files, 1);
+    assert_eq!(s.unchanged_files, 1, "b.txt is still skipped");
+    assert_eq!(snap.restored, vec!["a.txt".to_string()]);
+    let log: String = fs::read_dir(repo_dir.join("logs"))
+        .unwrap()
+        .map(|f| fs::read_to_string(f.unwrap().path()).unwrap())
+        .collect();
+    assert!(log.contains("stored again: a.txt"), "{log}");
+
+    // The same content makes the same chunk, so the first snapshot is whole
+    // again too.
+    let r = verify::verify(&mut repo, true, &mut |_, _| {}).unwrap();
+    assert!(r.ok(), "{r:?}");
+
+    // Nothing lost: nothing to report.
+    let (_, snap, s) = backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+    assert_eq!(s.restored_files, 0);
+    assert!(snap.restored.is_empty());
+}

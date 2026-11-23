@@ -44,6 +44,10 @@ pub struct Stats {
     pub errors: u64,
     /// Temporary files from an earlier, interrupted run that were cleaned up.
     pub stray_temp_files: usize,
+    /// Unchanged files whose stored data had gone missing from the
+    /// repository, so they were read and stored again. Anything above 0 means
+    /// the destination lost data (a failing disk, or files deleted from it).
+    pub restored_files: u64,
 }
 
 /// Where and when a backup reads its files.
@@ -121,6 +125,19 @@ fn summary(id: &str, snap: &Snapshot, s: &Stats) -> String {
         s.excluded,
         snap.errors.len()
     );
+    if s.restored_files > 0 {
+        m.push_str(&format!(
+            "
+  WARNING: {} unchanged files had lost their data in the repository and were stored again",
+            s.restored_files
+        ));
+        for f in &snap.restored {
+            m.push_str(&format!(
+                "
+  stored again: {f}"
+            ));
+        }
+    }
     if s.stray_temp_files > 0 {
         m.push_str(&format!(
             "
@@ -212,6 +229,7 @@ fn run(
         excluded: 0,
         ignore: ignore.clone(),
         errors: Vec::new(),
+        restored: Vec::new(),
         entries: Vec::new(),
     };
     let params = repo.config.chunker;
@@ -284,6 +302,10 @@ fn run(
                             all_present = false;
                             break;
                         }
+                    }
+                    if !all_present {
+                        stats.restored_files += 1;
+                        snap.restored.push(rel.clone());
                     }
                     all_present.then(|| p.chunks.clone())
                 }
