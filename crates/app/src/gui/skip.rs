@@ -255,6 +255,11 @@ impl Edit {
         self.set_type(t, true);
     }
 
+    /// Add an ignore rule if not already present.
+    pub fn add_rule(&mut self, rule: &str) {
+        self.set_rule(rule, true);
+    }
+
     fn has_rule(&self, rule: &str) -> bool {
         self.rules
             .iter()

@@ -2,6 +2,7 @@
 
 pub mod drives;
 pub mod map;
+pub mod partitions;
 pub mod tree;
 
 /// Format a byte count as a short human-readable string (binary units).

@@ -9,12 +9,21 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use btu_core::Ignore;
+use btu_core::{Compression, Ignore};
 use btu_core::forget::Policy;
 use serde::{Deserialize, Serialize};
 
 use crate::schedule::Schedule;
 use crate::selection::Selection;
+
+/// Default Windows exclusions applied to new partition jobs (all editable).
+pub const PARTITION_DEFAULT_EXCLUDES: [&str; 5] = [
+    "pagefile.sys",
+    "hiberfil.sys",
+    "swapfile.sys",
+    "system volume information/",
+    "$recycle.bin/",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,15 +41,20 @@ pub enum Kind {
     Update,
     /// Two-way: changes on either side are carried to the other.
     Sync,
+    /// Full partition backup using Volume Shadow Copy (VSS): either a raw
+    /// sector/cluster image or a file-based full partition snapshot stored
+    /// in a deduplicated, compressed repository.
+    Partition,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [
+    pub const ALL: [Kind; 6] = [
         Kind::Versioned,
         Kind::Folders,
         Kind::Mirror,
         Kind::Update,
         Kind::Sync,
+        Kind::Partition,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -50,6 +64,7 @@ impl Kind {
             Kind::Mirror => "mirror",
             Kind::Update => "update",
             Kind::Sync => "sync",
+            Kind::Partition => "partition",
         }
     }
 
@@ -60,18 +75,63 @@ impl Kind {
             "mirror" => Kind::Mirror,
             "update" => Kind::Update,
             "sync" => Kind::Sync,
+            "partition" => Kind::Partition,
             _ => return None,
         })
     }
 
-    /// Mirror, update and sync work on exactly one source folder.
+    /// Mirror, update, sync and partition work on exactly one source.
     pub fn one_source(self) -> bool {
-        matches!(self, Kind::Mirror | Kind::Update | Kind::Sync)
+        matches!(self, Kind::Mirror | Kind::Update | Kind::Sync | Kind::Partition)
     }
 
-    /// Versioned and folders keep old versions, so retention applies.
+    /// Versioned, folders and partition keep old versions, so retention applies.
     pub fn keeps_versions(self) -> bool {
-        matches!(self, Kind::Versioned | Kind::Folders)
+        matches!(self, Kind::Versioned | Kind::Folders | Kind::Partition)
+    }
+
+    /// Versioned and partition store snapshots in a BackThatUp repository
+    /// (supporting compression, deduplication, quick/full verify and test-restore).
+    pub fn uses_repo(self) -> bool {
+        matches!(self, Kind::Versioned | Kind::Partition)
+    }
+}
+
+/// How a partition job captures the partition.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PartitionMode {
+    /// Raw sector/cluster-level partition image stored as compressed,
+    /// deduplicated 1 MiB blocks in the repository; excluded files' clusters
+    /// are zeroed out.
+    #[default]
+    Image,
+    /// File-based full partition snapshot: every file and folder on the
+    /// partition plus partition metadata; browsable and restorable
+    /// file-by-file or in full.
+    Files,
+}
+
+impl PartitionMode {
+    pub const ALL: [PartitionMode; 2] = [PartitionMode::Image, PartitionMode::Files];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PartitionMode::Image => "image",
+            PartitionMode::Files => "files",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<PartitionMode> {
+        Some(match s {
+            "image" => PartitionMode::Image,
+            "files" => PartitionMode::Files,
+            _ => return None,
+        })
+    }
+
+    fn is_default(&self) -> bool {
+        *self == PartitionMode::Image
     }
 }
 
@@ -236,7 +296,19 @@ pub struct Job {
     /// once the last full check is at least this many days old. 0: never.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub full_verify_days: u32,
-    /// Versioned only: read the sources from a shadow copy.
+    /// Versioned and partition: compression level for new data in the
+    /// repository (`None` uses the repository default, `balanced`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<Compression>,
+    /// Partition only: raw sector image vs file-based full partition snapshot.
+    #[serde(default, skip_serializing_if = "PartitionMode::is_default")]
+    pub partition_mode: PartitionMode,
+    /// Partition image mode only: read every sector instead of skipping
+    /// unallocated free space via the volume bitmap.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub image_all_sectors: bool,
+    /// Versioned and partition: read the sources from a shadow copy.
+    /// Always `Vss::Require` for partition jobs.
     #[serde(default, skip_serializing_if = "Vss::is_auto")]
     pub vss: Vss,
     #[serde(default = "yes")]
@@ -320,16 +392,38 @@ impl Job {
             return Err("job names can't contain \\ / : * ? \" < > |".into());
         }
         if self.sources.is_empty() {
-            return Err("a job needs at least one source folder".into());
+            return Err(if self.kind == Kind::Partition {
+                "a partition job needs a partition to back up".into()
+            } else {
+                "a job needs at least one source folder".into()
+            });
         }
         if self.kind.one_source() && self.sources.len() != 1 {
-            return Err(format!(
-                "a {} job has exactly one source folder",
-                self.kind.as_str()
-            ));
+            return Err(if self.kind == Kind::Partition {
+                "a partition job backs up exactly one partition".into()
+            } else {
+                format!("a {} job has exactly one source folder", self.kind.as_str())
+            });
         }
         if self.destination.trim().is_empty() {
             return Err("a job needs a destination".into());
+        }
+        if self.kind == Kind::Partition {
+            if btu_scan::partitions::normalize_root(&self.sources[0]).is_none() {
+                return Err(format!(
+                    "{} is not a partition root (pick a drive such as C:\\)",
+                    self.sources[0]
+                ));
+            }
+            if self.vss != Vss::Require {
+                return Err("a partition backup requires Volume Shadow Copy (VSS)".into());
+            }
+            if self.watch {
+                return Err(
+                    "partition backups run on a schedule or manually, not on every file change"
+                        .into(),
+                );
+            }
         }
         for s in &self.sources {
             self.ignore_for(s).map_err(|e| e.to_string())?;
@@ -341,7 +435,16 @@ impl Job {
                 return Err(format!("the source {s} is inside the source {o}"));
             }
         }
-        if self.kind.one_source() {
+        if self.kind == Kind::Partition {
+            let src = Path::new(&self.sources[0]);
+            let dst = Path::new(&self.destination);
+            if crate::fsutil::inside(dst, src) || crate::fsutil::inside(src, dst) {
+                return Err(format!(
+                    "the destination {} is on the same partition as {}; choose a folder on another drive",
+                    self.destination, self.sources[0]
+                ));
+            }
+        } else if self.kind.one_source() {
             crate::fsutil::check_pair(Path::new(&self.sources[0]), Path::new(&self.destination))?;
         } else {
             for s in &self.sources {

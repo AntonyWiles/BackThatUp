@@ -12,7 +12,7 @@ use fastcdc::v2020::StreamCDC;
 use crate::error::{Error, Result};
 use crate::ignore::Ignore;
 use crate::repo::{Repo, now_secs};
-use crate::snapshot::{ChunkId, Entry, Kind, Snapshot};
+use crate::snapshot::{ChunkId, Entry, Kind, PartitionInfo, Snapshot};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
@@ -62,6 +62,9 @@ pub struct Options {
     /// as the snapshot's start time, so the next backup's unchanged-file
     /// check is measured from the moment the data was really read.
     pub taken_ns: Option<u64>,
+    /// Partition and volume metadata to attach to the snapshot (for full
+    /// partition backups in file mode).
+    pub partition: Option<PartitionInfo>,
 }
 
 pub struct Progress<'a> {
@@ -222,6 +225,8 @@ fn run(
         time,
         time_ns,
         vss: opts.read_from.is_some(),
+        partition: opts.partition.clone(),
+        image: None,
         host: std::env::var("COMPUTERNAME").unwrap_or_default(),
         source: source_str,
         files: 0,

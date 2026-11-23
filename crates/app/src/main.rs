@@ -15,10 +15,13 @@ use std::time::{Duration, Instant};
 use btu_core::forget::{self, Policy};
 use btu_core::ignore::parse_size;
 use btu_core::{
-    Compression, Ignore, Repo, backup, restore, snapshot::Kind, testrestore, time, verify,
+    Compression, Ignore, Repo, backup, partition, restore, snapshot::Kind, testrestore, time,
+    verify,
 };
-use btu_jobs::{Job, Retention, Schedule, Store, mirror, runner};
-use btu_scan::{drives, human_bytes, tree};
+use btu_jobs::{
+    Job, PARTITION_DEFAULT_EXCLUDES, PartitionMode, Retention, Schedule, Store, mirror, runner,
+};
+use btu_scan::{drives, human_bytes, partitions, tree};
 
 const USAGE: &str = "\
 BackThatUp - all-in-one backup tool for Windows
@@ -28,6 +31,7 @@ USAGE:
 
 LOOK AROUND:
     drives                          List drives with type, filesystem and free space
+    partitions                      List local partitions with disk/partition layout and VSS support
     scan <path> [--top N]           Folder size, biggest children, largest files
 
 BACK UP:
@@ -43,10 +47,23 @@ BACK UP:
         --vss MODE                  auto (default): read from a shadow copy when
                                     running as administrator, so open and locked
                                     files are included | off | require
+    partition-backup <repo> <drive> [options]
+                                    Back up a whole partition via Volume Shadow Copy (VSS)
+        --mode M                    image (default): raw sector/cluster image |
+                                    files: full file-based partition snapshot
+        --all-sectors               image mode: read every sector instead of used clusters only
+        --compression C             Compression for new data (none | fast | balanced | max)
+        --exclude P, --exclude-file F, --max-size SIZE   as for backup (image mode zeroes
+                                    clusters of excluded files/folders)
+        --no-default-excludes       Don't add default Windows exclusions (pagefile.sys,
+                                    hiberfil.sys, swapfile.sys, System Volume Information,
+                                    $Recycle.Bin)
     snapshots <repo>                List snapshots and when each source was last backed up
-    ls <repo> <snapshot> [path]     List files in a snapshot
-    restore <repo> <snapshot> <target> [--only path]
-                                    Restore into an empty or new folder
+    ls <repo> <snapshot> [path]     List files in a snapshot (or partition image details)
+    restore <repo> <snapshot> <target> [--only path] [--to-partition --force]
+                                    Restore into an empty or new folder; for raw partition
+                                    images, writes a .img file (or to a non-system partition
+                                    with --to-partition --force)
 
 KEEP IT HEALTHY:
     verify <repo> [--full] [--repair]
@@ -80,6 +97,9 @@ JOBS (saved backups that can run by themselves):
                                       | update (new and changed files are copied
                                           to D; nothing in D is ever deleted)
                                       | sync (two-way between DIR and D)
+                                      | partition (full partition backup via mandatory
+                                          VSS into repository D: raw sector image or
+                                          file-based snapshot)
         --schedule S                manual (default) | 'every 30m' | 'every 2h' |
                                     'every 1h mon-fri 08:00-18:00' (days and hours
                                     optional) | 'daily 02:30' | 'daily 02:30,14:00' |
@@ -96,11 +116,17 @@ JOBS (saved backups that can run by themselves):
         --skip-type EXT             Leave out files of this type (iso, .tmp)
         --keep-last/-daily/-weekly/-monthly/-yearly N    versioned/folders: which
                                     old versions to keep (default: all)
-        --test-restore N            versioned: test-restore N files after each run
-        --verify                    versioned: check the repository after each run
-        --full-verify-days N        versioned: re-read and re-hash all data after a
+        --test-restore N            versioned/partition: test-restore N files (or verify N
+                                    image blocks) after each run
+        --verify                    versioned/partition: check the repository after each run
+        --full-verify-days N        versioned/partition: re-read and re-hash all data after a
                                     run when the last full check is N days old
-        --vss MODE                  versioned: auto (default) | off | require
+        --compression C             versioned/partition: none | fast | balanced | max
+        --partition-mode M          partition: image (default) | files
+        --all-sectors               partition (image): read all sectors instead of used only
+        --no-default-excludes       partition: don't pre-exclude pagefile.sys/hiberfil.sys/etc.
+        --vss MODE                  versioned: auto (default) | off | require (always
+                                    require for partition)
         --no-keep-deleted           mirror/update/sync: delete instead of moving
                                     replaced and deleted files to .btu-deleted
         --undo-days N               mirror/update/sync: empty .btu-deleted of what
@@ -217,6 +243,7 @@ fn main() -> ExitCode {
         }),
         "ctl" => cmd_ctl(&store, rest),
         "drives" => cmd_drives(),
+        "partitions" => cmd_partitions(),
         "scan" => Args::parse(rest, &["--top"], &[]).and_then(|a| cmd_scan(&a)),
         "init" => Args::parse(rest, &["--compression"], &[]).and_then(|a| cmd_init(&a)),
         "backup" => Args::parse(
@@ -225,9 +252,17 @@ fn main() -> ExitCode {
             &[],
         )
         .and_then(|a| cmd_backup(&a)),
+        "partition-backup" => Args::parse(
+            rest,
+            &["--mode", "--compression", "--exclude", "--exclude-file", "--max-size"],
+            &["--all-sectors", "--no-default-excludes"],
+        )
+        .and_then(|a| cmd_partition_backup(&a)),
         "snapshots" => Args::parse(rest, &[], &[]).and_then(|a| cmd_snapshots(&a)),
         "ls" => Args::parse(rest, &[], &[]).and_then(|a| cmd_ls(&a)),
-        "restore" => Args::parse(rest, &["--only"], &[]).and_then(|a| cmd_restore(&a)),
+        "restore" => {
+            Args::parse(rest, &["--only"], &["--to-partition", "--force"]).and_then(|a| cmd_restore(&a))
+        }
         "verify" => Args::parse(rest, &[], &["--full", "--repair"]).and_then(|a| cmd_verify(&a)),
         "test-restore" => Args::parse(rest, &["--sample", "--scratch"], &["--all", "--keep"])
             .and_then(|a| cmd_test_restore(&a)),
@@ -574,6 +609,156 @@ fn vss_mode(a: &Args) -> Result<btu_jobs::Vss, String> {
     }
 }
 
+fn cmd_partition_backup(a: &Args) -> Result<(), String> {
+    let p = a.positional(2, 0, "partition-backup <repo> <drive> [options]")?;
+    let root = partitions::normalize_root(&p[1])
+        .ok_or_else(|| format!("{} is not a partition root (try C:\\)", p[1]))?;
+    let mode = match a.opt("--mode") {
+        None => PartitionMode::Image,
+        Some(m) => PartitionMode::parse(m)
+            .ok_or_else(|| format!("unknown --mode '{m}' (use image or files)"))?,
+    };
+    let all_sectors = a.flag("--all-sectors");
+    let mut repo = open_repo(&p[0])?;
+    if let Some(c) = a.compression()? {
+        repo.set_compression(c);
+    }
+    let mut ignore = a.ignore()?;
+    if !a.flag("--no-default-excludes") {
+        for r in PARTITION_DEFAULT_EXCLUDES {
+            let _ = ignore.add(r);
+        }
+    }
+    let info = runner::partition_info_for(&root);
+    let t0 = Instant::now();
+    let mut status = Status::new();
+    status.show(|| "making a shadow copy".to_string());
+    let shadows = btu_vss::ShadowSet::create(&[&root])
+        .map_err(|e| format!("partition backup requires a shadow copy: {e}"))?;
+    if let Some((path, why)) = shadows.unsupported.first() {
+        return Err(format!("partition backup requires a shadow copy ({path}: {why})"));
+    }
+    let shadow_root = shadows
+        .map(Path::new(&root))
+        .ok_or_else(|| format!("partition backup requires a shadow copy of {root}"))?;
+    let shadow_dev = shadows
+        .shadows()
+        .iter()
+        .find(|sh| sh.volume.eq_ignore_ascii_case(&root))
+        .map(|sh| sh.device.clone())
+        .ok_or_else(|| format!("no shadow copy device found for {root}"))?;
+    let taken_ns = shadows.taken_ns;
+
+    match mode {
+        PartitionMode::Image => {
+            let result = partition::image_volume(
+                &mut repo,
+                &shadow_dev,
+                &shadow_root,
+                info,
+                &ignore,
+                all_sectors,
+                Some(taken_ns),
+                &mut |pr| {
+                    status.show(|| {
+                        let pct = if pr.total > 0 {
+                            (pr.offset as f64 * 100.0 / pr.total as f64).min(100.0)
+                        } else {
+                            0.0
+                        };
+                        format!(
+                            "{pct:.0}%  {} / {}  {} stored",
+                            human_bytes(pr.offset),
+                            human_bytes(pr.total),
+                            human_bytes(pr.stats.bytes_stored)
+                        )
+                    })
+                },
+            );
+            drop(shadows);
+            let (id, snap, s) = result.map_err(|e| e.to_string())?;
+            status.clear();
+            let secs = t0.elapsed().as_secs_f64();
+            println!(
+                "Partition image {} of {} (read from a shadow copy)",
+                &id[..12],
+                snap.source
+            );
+            println!(
+                "  {} total, {} read, {} blocks stored, {} new chunks, {} written",
+                human_bytes(s.total_bytes),
+                human_bytes(s.bytes_read),
+                s.blocks_stored,
+                s.new_chunks,
+                human_bytes(s.bytes_stored)
+            );
+            println!(
+                "  {} unallocated skipped, {} excluded ({} files), {} zero skipped  ({:.1}s)",
+                human_bytes(s.unallocated_bytes),
+                human_bytes(s.excluded_bytes),
+                s.excluded_files,
+                human_bytes(s.zero_bytes),
+                secs
+            );
+            for e in snap.errors.iter().take(20) {
+                println!("  note: {e}");
+            }
+            Ok(())
+        }
+        PartitionMode::Files => {
+            let opts = backup::Options {
+                read_from: Some(shadow_root),
+                taken_ns: Some(taken_ns),
+                partition: Some(info),
+            };
+            let result = backup::backup_with(&mut repo, Path::new(&root), &ignore, &opts, &mut |pr| {
+                status.show(|| {
+                    format!(
+                        "{} files, {} read, {} stored  {}",
+                        pr.stats.files,
+                        human_bytes(pr.stats.bytes_read),
+                        human_bytes(pr.stats.bytes_stored),
+                        pr.current.display()
+                    )
+                })
+            });
+            drop(shadows);
+            let (id, snap, s) = result.map_err(|e| e.to_string())?;
+            status.clear();
+            let secs = t0.elapsed().as_secs_f64();
+            println!(
+                "Partition snapshot {} of {} (read from a shadow copy)",
+                &id[..12],
+                snap.source
+            );
+            println!(
+                "  {} files, {} folders, {}",
+                s.files,
+                s.dirs,
+                human_bytes(s.bytes)
+            );
+            println!(
+                "  {} unchanged files skipped, {} read, {} new chunks, {} written  ({:.1}s)",
+                s.unchanged_files,
+                human_bytes(s.bytes_read),
+                s.new_chunks,
+                human_bytes(s.bytes_stored),
+                secs
+            );
+            if s.excluded > 0 {
+                println!("  {} files/folders excluded by rules", s.excluded);
+            }
+            if !snap.errors.is_empty() {
+                println!("\n  {} items could not be backed up:", snap.errors.len());
+                for e in snap.errors.iter().take(20) {
+                    println!("    {e}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn cmd_snapshots(a: &Args) -> Result<(), String> {
     let p = a.positional(1, 0, "snapshots <repo>")?;
     let repo = open_repo(&p[0])?;
@@ -587,15 +772,36 @@ fn cmd_snapshots(a: &Args) -> Result<(), String> {
         "ID", "Time", "Files", "Size", "Errors"
     );
     for (id, s) in &snaps {
+        let tag = if s.is_image() {
+            if s.vss {
+                "  (partition image, shadow copy)"
+            } else {
+                "  (partition image)"
+            }
+        } else if s.is_partition() {
+            if s.vss {
+                "  (partition files, shadow copy)"
+            } else {
+                "  (partition files)"
+            }
+        } else if s.vss {
+            "  (shadow copy)"
+        } else {
+            ""
+        };
+        let count = match &s.image {
+            Some(img) => format!("{} blk", img.blocks.len()),
+            None => s.files.to_string(),
+        };
         println!(
             "{:<12}  {:<19}  {:>8}  {:>11}  {:>6}  {}{}",
             &id[..12],
             time::format(s.time),
-            s.files,
+            count,
             human_bytes(s.bytes),
             s.errors.len(),
             s.source,
-            if s.vss { "  (shadow copy)" } else { "" }
+            tag
         );
     }
 
@@ -626,7 +832,35 @@ fn cmd_snapshots(a: &Args) -> Result<(), String> {
 fn cmd_ls(a: &Args) -> Result<(), String> {
     let p = a.positional(2, 1, "ls <repo> <snapshot> [path]")?;
     let repo = open_repo(&p[0])?;
-    let (_, snap) = repo.find_snapshot(&p[1]).map_err(|e| e.to_string())?;
+    let (id, snap) = repo.find_snapshot(&p[1]).map_err(|e| e.to_string())?;
+    if let Some(img) = &snap.image {
+        println!("Raw partition image {} ({})", &id[..12], snap.source);
+        if let Some(pi) = &snap.partition {
+            println!(
+                "  Partition: {} {} ({}, block size {})",
+                pi.mount,
+                if pi.label.is_empty() { "(no label)" } else { &pi.label },
+                if pi.filesystem.is_empty() { "?" } else { &pi.filesystem },
+                human_bytes(u64::from(img.block_size))
+            );
+            if let Some(d) = pi.disk_number {
+                println!(
+                    "  Layout:    Disk {d}, Part {}, style {}",
+                    pi.partition_number.map_or("?".into(), |n| n.to_string()),
+                    pi.style.to_uppercase()
+                );
+            }
+        }
+        println!(
+            "  Size:      {} ({} stored blocks, {} unallocated skipped, {} excluded, {} zero skipped)",
+            human_bytes(img.total_bytes),
+            img.blocks.len(),
+            human_bytes(img.unallocated_bytes),
+            human_bytes(img.excluded_bytes),
+            human_bytes(img.zero_bytes)
+        );
+        return Ok(());
+    }
     let prefix = p
         .get(2)
         .map(|s| s.replace('\\', "/").trim_matches('/').to_string())
@@ -651,12 +885,76 @@ fn cmd_ls(a: &Args) -> Result<(), String> {
 }
 
 fn cmd_restore(a: &Args) -> Result<(), String> {
-    let p = a.positional(3, 0, "restore <repo> <snapshot> <target> [--only path]")?;
+    let p = a.positional(
+        3,
+        0,
+        "restore <repo> <snapshot> <target> [--only path] [--to-partition --force]",
+    )?;
     let repo = open_repo(&p[0])?;
     let (id, snap) = repo.find_snapshot(&p[1]).map_err(|e| e.to_string())?;
     let target = PathBuf::from(&p[2]);
     let t0 = Instant::now();
     let mut status = Status::new();
+
+    if snap.is_image() {
+        if a.opt("--only").is_some() {
+            return Err("--only is for file snapshots; raw partition images are restored whole".into());
+        }
+        if a.flag("--to-partition") {
+            let st = partition::restore_image_to_volume(
+                &repo,
+                &snap,
+                &p[2],
+                a.flag("--force"),
+                &mut |s| {
+                    status.show(|| {
+                        format!(
+                            "writing {} / {} ({} blocks)",
+                            human_bytes(s.bytes_written),
+                            human_bytes(s.total_bytes),
+                            s.blocks
+                        )
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            status.clear();
+            println!(
+                "Restored partition image {} directly to {}: {} ({} blocks) in {:.1}s",
+                &id[..12],
+                p[2],
+                human_bytes(st.total_bytes),
+                st.blocks,
+                t0.elapsed().as_secs_f64()
+            );
+            return Ok(());
+        }
+        let (out_path, st) = partition::restore_image_to_file(&repo, &snap, &target, &mut |s| {
+            status.show(|| {
+                format!(
+                    "{} blocks ({} data) of {}",
+                    s.blocks,
+                    human_bytes(s.bytes_written),
+                    human_bytes(s.total_bytes)
+                )
+            })
+        })
+        .map_err(|e| e.to_string())?;
+        status.clear();
+        println!(
+            "Restored partition image {} to {}: {} ({} blocks written) in {:.1}s",
+            &id[..12],
+            out_path.display(),
+            human_bytes(st.total_bytes),
+            st.blocks,
+            t0.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
+    if a.flag("--to-partition") {
+        return Err("--to-partition is for raw partition image snapshots".into());
+    }
+
     let st = restore::restore(&repo, &snap, &target, a.opt("--only"), &mut |s, cur| {
         status.show(|| format!("{} files, {}  {cur}", s.files, human_bytes(s.bytes)))
     })
@@ -758,6 +1056,44 @@ fn cmd_drives() -> Result<(), String> {
             free,
             pct,
             d.label
+        );
+    }
+    Ok(())
+}
+
+fn cmd_partitions() -> Result<(), String> {
+    let parts = partitions::list();
+    if parts.is_empty() {
+        println!("No local partitions found.");
+        return Ok(());
+    }
+    println!(
+        "{:<5} {:<14} {:<5} {:<6} {:>11} {:>11} {:<4}  Label",
+        "Drive", "Disk / Part", "Style", "FS", "Size", "Free", "VSS"
+    );
+    for p in parts {
+        let loc = match (p.disk_number, p.partition_number) {
+            (Some(d), Some(n)) => format!("Disk {d}, Part {n}"),
+            (Some(d), None) => format!("Disk {d}"),
+            _ => "-".into(),
+        };
+        let free = p.free.map_or("-".into(), human_bytes);
+        let label = match (p.label.is_empty(), p.is_system) {
+            (true, true) => "[System]".to_string(),
+            (false, true) => format!("{} [System]", p.label),
+            (true, false) => String::new(),
+            (false, false) => p.label.clone(),
+        };
+        println!(
+            "{:<5} {:<14} {:<5} {:<6} {:>11} {:>11} {:<4}  {}",
+            p.root,
+            loc,
+            p.style.label(),
+            if p.filesystem.is_empty() { "-" } else { &p.filesystem },
+            human_bytes(p.size),
+            free,
+            if p.vss_supported { "yes" } else { "no" },
+            label
         );
     }
     Ok(())
@@ -946,25 +1282,30 @@ fn cmd_test_restore(a: &Args) -> Result<(), String> {
     let scratch = a.opt("--scratch").map(PathBuf::from);
     let mut status = Status::new();
     let t0 = Instant::now();
+    let unit = if snap.is_image() { "blocks" } else { "files" };
     let r = testrestore::test_restore(
         &repo,
         &snap,
         sample,
         scratch.as_deref(),
         a.flag("--keep"),
-        &mut |i, n, cur| status.show(|| format!("file {i} of {n}  {cur}")),
+        &mut |i, n, cur| status.show(|| format!("{} {i} of {n}  {cur}", if snap.is_image() { "block" } else { "file" })),
     )
     .map_err(|e| e.to_string())?;
     status.clear();
     println!(
-        "Test restore of snapshot {} ({}): {} files, {} in {:.1}s",
+        "Test restore of snapshot {} ({}): {} {unit}, {} in {:.1}s",
         &id[..12],
         snap.source,
         r.checked,
         human_bytes(r.bytes),
         t0.elapsed().as_secs_f64()
     );
-    println!("  {} identical to the original", r.identical);
+    if snap.is_image() {
+        println!("  {} verified against BLAKE3 hashes", r.identical);
+    } else {
+        println!("  {} identical to the original", r.identical);
+    }
     if r.changed_since > 0 {
         println!(
             "  {} changed since the backup (restored copy matched its checksums)",
@@ -984,7 +1325,7 @@ fn cmd_test_restore(a: &Args) -> Result<(), String> {
         println!("Test restore: OK");
         Ok(())
     } else {
-        Err(format!("test restore: {} files FAILED", r.failures.len()))
+        Err(format!("test restore: {} {unit} FAILED", r.failures.len()))
     }
 }
 
@@ -1126,6 +1467,8 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     "--keep-yearly",
                     "--test-restore",
                     "--full-verify-days",
+                    "--compression",
+                    "--partition-mode",
                     "--vss",
                     "--skip",
                     "--skip-type",
@@ -1135,6 +1478,8 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 &[
                     "--watch",
                     "--verify",
+                    "--all-sectors",
+                    "--no-default-excludes",
                     "--no-keep-deleted",
                     "--no-catch-up",
                     "--skip-on-battery",
@@ -1147,12 +1492,20 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 0,
                 "job add <name> --kind K --source DIR --dest D [options]",
             )?;
-            let kind = a
-                .opt("--kind")
-                .ok_or("--kind is required (versioned, folders, mirror, update or sync)")?;
+            let kind = a.opt("--kind").ok_or(
+                "--kind is required (versioned, folders, mirror, update, sync or partition)",
+            )?;
             let kind = btu_jobs::Kind::parse(kind).ok_or_else(|| {
-                format!("unknown kind '{kind}' (versioned, folders, mirror, update or sync)")
+                format!(
+                    "unknown kind '{kind}' (versioned, folders, mirror, update, sync or partition)"
+                )
             })?;
+            let partition_mode = match a.opt("--partition-mode") {
+                None => PartitionMode::Image,
+                Some(m) => PartitionMode::parse(m)
+                    .ok_or_else(|| format!("unknown --partition-mode '{m}' (image or files)"))?,
+            };
+            let compression = a.compression()?;
             let conflict = match a.opt("--conflict") {
                 None => btu_jobs::Conflict::default(),
                 Some(c) => btu_jobs::Conflict::parse(c)
@@ -1165,14 +1518,35 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
             };
             let sources = a
                 .opts_all("--source")
-                .map(abs)
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|s| {
+                    if kind == btu_jobs::Kind::Partition {
+                        Ok(partitions::normalize_root(s).unwrap_or_else(|| s.to_string()))
+                    } else {
+                        abs(s)
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()?;
             let dest = abs(a.opt("--dest").ok_or("--dest is required")?)?;
             let (exclude, max_size) = a.exclude_rules()?;
-            let exclude = exclude
+            let mut exclude: Vec<String> = exclude
                 .into_iter()
                 .filter(|r| !r.trim().is_empty() && !r.trim().starts_with('#'))
                 .collect();
+            if kind == btu_jobs::Kind::Partition && !a.flag("--no-default-excludes") {
+                for r in PARTITION_DEFAULT_EXCLUDES {
+                    if !exclude.iter().any(|e| e.eq_ignore_ascii_case(r)) {
+                        exclude.push(r.to_string());
+                    }
+                }
+            }
+            let vss = if kind == btu_jobs::Kind::Partition {
+                match a.opt("--vss") {
+                    None => btu_jobs::Vss::Require,
+                    Some(_) => vss_mode(&a)?,
+                }
+            } else {
+                vss_mode(&a)?
+            };
             let job = Job {
                 name: p[0].clone(),
                 kind,
@@ -1207,7 +1581,14 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 test_restore: a.num("--test-restore")?.unwrap_or(0),
                 verify: a.flag("--verify"),
                 full_verify_days: a.num("--full-verify-days")?.unwrap_or(0),
-                vss: vss_mode(&a)?,
+                compression: if kind.uses_repo() { compression } else { None },
+                partition_mode: if kind == btu_jobs::Kind::Partition {
+                    partition_mode
+                } else {
+                    PartitionMode::Image
+                },
+                image_all_sectors: kind == btu_jobs::Kind::Partition && a.flag("--all-sectors"),
+                vss,
                 enabled: true,
                 catch_up: !a.flag("--no-catch-up"),
                 skip_on_battery: a.flag("--skip-on-battery"),
@@ -1289,7 +1670,25 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 if !j.exclude.is_empty() {
                     println!("    exclude: {}", j.exclude.join("  "));
                 }
-                if j.kind == btu_jobs::Kind::Versioned && j.vss != btu_jobs::Vss::Auto {
+                if j.kind == btu_jobs::Kind::Partition {
+                    println!(
+                        "    partition mode: {}{}",
+                        j.partition_mode.as_str(),
+                        if j.partition_mode == PartitionMode::Image {
+                            if j.image_all_sectors {
+                                " (all sectors)"
+                            } else {
+                                " (used sectors)"
+                            }
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                if let Some(c) = j.compression {
+                    println!("    compression: {}", c.as_str());
+                }
+                if j.kind.uses_repo() && j.vss != btu_jobs::Vss::Auto {
                     println!("    shadow copy: {}", j.vss.as_str());
                 }
                 match state.last_ok.get(&j.name) {

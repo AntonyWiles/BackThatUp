@@ -2,11 +2,14 @@
 //! into sections (files, skip, schedule, destination, options) picked from
 //! a row of tabs. Everything is in the window itself; nothing floats over it.
 
-use btu_core::Ignore;
+use btu_core::{Compression, Ignore};
 use btu_core::ignore::parse_size;
 use btu_jobs::selection::{Selection, within};
 use btu_jobs::typescan::TypeStat;
-use btu_jobs::{Conflict, Job, Kind, Retention, Schedule, Vss};
+use btu_jobs::{
+    Conflict, Job, Kind, PARTITION_DEFAULT_EXCLUDES, PartitionMode, Retention, Schedule, Vss,
+};
+use btu_scan::partitions::{self, Partition};
 use egui::{self, Color32, Margin, RichText, Sense, Stroke};
 
 use super::files::{self, Action};
@@ -71,7 +74,11 @@ pub struct Editor {
     test_restore: u32,
     verify: bool,
     full_verify_days: u32,
+    compression: Option<Compression>,
+    partition_mode: PartitionMode,
+    image_all_sectors: bool,
     vss: Vss,
+    partitions: Vec<Partition>,
     enabled: bool,
     error: Option<String>,
     confirm_delete: bool,
@@ -115,7 +122,15 @@ impl Editor {
                 test_restore: j.test_restore,
                 verify: j.verify,
                 full_verify_days: j.full_verify_days,
+                compression: j.compression,
+                partition_mode: j.partition_mode,
+                image_all_sectors: j.image_all_sectors,
                 vss: j.vss,
+                partitions: if j.kind == Kind::Partition {
+                    partitions::list()
+                } else {
+                    Vec::new()
+                },
                 enabled: j.enabled,
                 error: None,
                 confirm_delete: false,
@@ -156,7 +171,11 @@ impl Editor {
                 test_restore: 20,
                 verify: true,
                 full_verify_days: 30,
+                compression: None,
+                partition_mode: PartitionMode::Image,
+                image_all_sectors: false,
                 vss: Vss::Auto,
+                partitions: Vec::new(),
                 enabled: true,
                 error: None,
                 confirm_delete: false,
@@ -205,9 +224,10 @@ impl Editor {
     /// The job as edited, not yet checked (it may have no destination).
     fn draft(&self) -> Result<Job, String> {
         self.skip.check()?;
-        let versioned = self.kind == Kind::Versioned;
+        let repo_job = self.kind.uses_repo();
         let versions = self.kind_keeps_versions();
         let one_way = !versions;
+        let is_partition = self.kind == Kind::Partition;
         let job = Job {
             name: self.name.trim().to_string(),
             kind: self.kind,
@@ -219,7 +239,7 @@ impl Editor {
             exclude: self.skip.rules(),
             max_size: self.skip.max_size(),
             schedule: self.sched.build()?,
-            watch: self.watch,
+            watch: !is_partition && self.watch,
             catch_up: self.catch_up,
             skip_on_battery: self.skip_on_battery,
             shared_skip: self.shared_skip,
@@ -235,11 +255,26 @@ impl Editor {
             } else {
                 Conflict::default()
             },
-            check_copies: !versioned && self.check_copies,
-            test_restore: if versioned { self.test_restore } else { 0 },
-            verify: versioned && self.verify,
-            full_verify_days: if versioned { self.full_verify_days } else { 0 },
-            vss: if versioned { self.vss } else { Vss::Auto },
+            check_copies: !repo_job && self.check_copies,
+            test_restore: if repo_job { self.test_restore } else { 0 },
+            verify: repo_job && self.verify,
+            full_verify_days: if repo_job { self.full_verify_days } else { 0 },
+            compression: if repo_job { self.compression } else { None },
+            partition_mode: if is_partition {
+                self.partition_mode
+            } else {
+                PartitionMode::Image
+            },
+            image_all_sectors: is_partition
+                && self.partition_mode == PartitionMode::Image
+                && self.image_all_sectors,
+            vss: if is_partition {
+                Vss::Require
+            } else if self.kind == Kind::Versioned {
+                self.vss
+            } else {
+                Vss::Auto
+            },
             enabled: self.enabled,
         };
         Ok(job)
@@ -283,6 +318,11 @@ impl Editor {
         if self.rules.0 != key || self.rules.1.len() != self.sel.sources.len() {
             self.rules = (key, self.source_rules(shared));
         }
+        // Raw partition image size comes straight from the partition's used/total
+        // volume metrics; no need to walk every file on the drive in the background.
+        if self.kind == Kind::Partition && self.partition_mode == PartitionMode::Image {
+            return;
+        }
         let rules = self.rules.1.clone();
         let ctx = ctx.clone();
         self.sizer.update(
@@ -322,13 +362,58 @@ impl Editor {
         }
     }
 
-    /// Versioned and plain-folder versions: many sources, versions kept.
+    /// Versioned, plain-folder versions and partition: versions kept.
     pub fn kind_keeps_versions(&self) -> bool {
-        matches!(self.kind, Kind::Versioned | Kind::Folders)
+        self.kind.keeps_versions()
     }
 
     pub fn kind_many_sources(&self) -> bool {
-        self.kind_keeps_versions()
+        !self.kind.one_source()
+    }
+
+    /// Switch the job kind, keeping dependent fields valid and sensible.
+    fn set_kind(&mut self, k: Kind) {
+        self.kind = k;
+        if !self.kind_many_sources() && self.sel.sources.len() > 1 {
+            self.sel.sources.truncate(1);
+        }
+        if k == Kind::Partition {
+            self.vss = Vss::Require;
+            self.watch = false;
+            if self.sel.sources.len() == 1
+                && partitions::normalize_root(&self.sel.sources[0]).is_none()
+            {
+                self.sel = Selection::default();
+            }
+            if self.skip.rules.is_empty() {
+                self.add_partition_defaults();
+            }
+            if self.partitions.is_empty() {
+                self.partitions = partitions::list();
+            }
+        }
+    }
+
+    fn add_partition_defaults(&mut self) {
+        for r in PARTITION_DEFAULT_EXCLUDES {
+            self.skip.add_rule(r);
+        }
+    }
+
+    fn selected_partition(&self) -> Option<&Partition> {
+        let root = self.sel.sources.first()?;
+        self.partitions
+            .iter()
+            .find(|p| p.root.eq_ignore_ascii_case(root))
+    }
+
+    fn partition_estimated_bytes(&self) -> Option<u64> {
+        let p = self.selected_partition()?;
+        if self.partition_mode == PartitionMode::Image && self.image_all_sectors {
+            Some(p.size)
+        } else {
+            p.used().or(Some(p.size))
+        }
     }
 
     /// Skipped paths that are inside a source.
@@ -446,6 +531,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut scan = false;
     let mut open_shared = false;
     let busy = app.busy();
+    let elevated = app.prefs.elevated;
     let scanning = app.task.as_ref().is_some_and(|t| t.title == SCAN_TITLE);
     let shared_n = app.cfg.skip.types.len()
         + app.cfg.skip.exclude.len()
@@ -570,10 +656,34 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.spacing_mut().item_spacing.x = 6.0;
             // Six tabs share the width.
             let tab_w = ((ui.available_width() - 5.0 * 6.0) / 6.0 - 30.0).max(90.0);
-            let files_sub = match ed.sel.sources.len() {
-                0 => ("Nothing ticked".to_string(), true),
-                1 => ("1 folder".to_string(), false),
-                n => (format!("{n} folders"), false),
+            let files_sub = if ed.kind == Kind::Partition {
+                match ed.sel.sources.first() {
+                    None => ("Pick a partition".to_string(), true),
+                    Some(root) => match ed.partition_estimated_bytes() {
+                        Some(b) => (format!("{root} · {}", btu_scan::human_bytes(b)), false),
+                        None => (root.clone(), false),
+                    },
+                }
+            } else {
+                let raw = match ed.sel.sources.len() {
+                    0 => ("Nothing ticked".to_string(), true),
+                    1 => ("1 folder".to_string(), false),
+                    n => (format!("{n} folders"), false),
+                };
+                if raw.1 {
+                    raw
+                } else {
+                    let c = ed.sizer.count();
+                    (
+                        format!(
+                            "{}, {}{}",
+                            raw.0,
+                            btu_scan::human_bytes(c.bytes),
+                            if c.done { "" } else { "…" }
+                        ),
+                        false,
+                    )
+                }
             };
             let skip_n = ed.skip.count() + ed.skips().len();
             let skip_sub = if ed.shared_skip && shared_n > 0 {
@@ -591,25 +701,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             } else {
                 (short_path(&ed.destination), false)
             };
-            let opt_sub = match ed.kind {
-                Kind::Versioned if ed.verify || ed.test_restore > 0 => "Checks on".to_string(),
-                Kind::Versioned => "No checks".to_string(),
-                _ if ed.check_copies => "Copies checked".to_string(),
-                _ => "Defaults".to_string(),
-            };
-            let c = ed.sizer.count();
-            let files_sub = if files_sub.1 {
-                files_sub
+            let opt_sub = if ed.kind.uses_repo() {
+                let comp = ed.compression.unwrap_or(Compression::DEFAULT).as_str();
+                let checks = if ed.verify || ed.test_restore > 0 || ed.full_verify_days > 0 {
+                    "checks on"
+                } else {
+                    "no checks"
+                };
+                format!("{comp}, {checks}")
+            } else if ed.check_copies {
+                "Copies checked".to_string()
             } else {
-                (
-                    format!(
-                        "{}, {}{}",
-                        files_sub.0,
-                        btu_scan::human_bytes(c.bytes),
-                        if c.done { "" } else { "…" }
-                    ),
-                    false,
-                )
+                "Defaults".to_string()
             };
             let dest_sub = if dest_sub.1 {
                 dest_sub
@@ -619,13 +722,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 dest_sub
             };
             let (_, type_sub) = kind_word(ed.kind);
+            let (files_ic, files_title) = if ed.kind == Kind::Partition {
+                (icon::DISC, "Partition")
+            } else {
+                (icon::FOLDER, "What to back up")
+            };
+            let opt_title = if ed.kind.uses_repo() {
+                "Options"
+            } else {
+                "Checks"
+            };
             for (s, ic, title, (sub, warn)) in [
                 (Section::Type, kind_word(ed.kind).0, "Type of backup", (type_sub.to_string(), false)),
                 (Section::Destination, icon::DRIVE, "Destination", dest_sub),
-                (Section::Files, icon::FOLDER, "What to back up", files_sub),
+                (Section::Files, files_ic, files_title, files_sub),
                 (Section::Skip, icon::BLOCK, "Exclusions", (skip_sub, false)),
                 (Section::Schedule, icon::CALENDAR, "Schedule", (sched_sub, false)),
-                (Section::Options, icon::SETTINGS, "Checks", (opt_sub, false)),
+                (Section::Options, icon::SETTINGS, opt_title, (opt_sub, false)),
             ] {
                 if section_tab(ui, tab_w, ed.section == s, ic, title, &sub, warn).clicked() {
                     ed.section = s;
@@ -642,15 +755,57 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         }
         match ed.section {
             Section::Files => {
-                for p in &drops {
-                    ed.tick(p, true);
+                if ed.kind == Kind::Partition {
+                    egui::ScrollArea::vertical()
+                        .id_salt("partition_scroll")
+                        .show(ui, |ui| pick_partition(ed, ui));
+                } else {
+                    for p in &drops {
+                        ed.tick(p, true);
+                    }
+                    what_to_back_up(ed, &mut app.picker, ui);
                 }
-                what_to_back_up(ed, &mut app.picker, ui);
             }
             Section::Skip => {
                 if !ed.excl_seen {
                     ed.tree.open_sources(&ed.sel);
                     ed.excl_seen = true;
+                }
+                if ed.kind == Kind::Partition {
+                    egui::Frame::new()
+                        .fill(SURFACE)
+                        .stroke(Stroke::new(1.0, style::BORDER))
+                        .corner_radius(8)
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(icon::INFO).color(ACCENT));
+                                ui.label(
+                                    RichText::new(match ed.partition_mode {
+                                        PartitionMode::Image => {
+                                            "Raw sector image: clusters belonging to excluded files and folders are zeroed out so they take no space."
+                                        }
+                                        PartitionMode::Files => {
+                                            "Full partition snapshot: excluded files and folders are left out of the backup."
+                                        }
+                                    })
+                                    .size(12.5)
+                                    .color(MUTED),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if style::button(ui, icon::SHIELD, "Add Windows defaults")
+                                            .clicked()
+                                        {
+                                            ed.add_partition_defaults();
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(6.0);
                 }
                 let mut errors = Vec::new();
                 let paths = ed.skips();
@@ -697,6 +852,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             &mut ed.sched,
                             schedule::Extras {
                                 watch: &mut ed.watch,
+                                allow_watch: ed.kind != Kind::Partition,
                                 catch_up: &mut ed.catch_up,
                                 skip_on_battery: &mut ed.skip_on_battery,
                                 last,
@@ -718,7 +874,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             Section::Options => {
                 egui::ScrollArea::vertical()
                     .id_salt("options_scroll")
-                    .show(ui, |ui| options(ed, ui));
+                    .show(ui, |ui| options(ed, elevated, ui));
             }
         }
     });
@@ -771,6 +927,7 @@ pub fn kind_word(k: Kind) -> (&'static str, &'static str) {
     match k {
         Kind::Folders => (icon::FOLDER, "Versions in plain folders"),
         Kind::Versioned => (icon::LIBRARY, "Versions, compressed"),
+        Kind::Partition => (icon::DISC, "Full partition"),
         Kind::Mirror => (icon::COPY, "Mirror"),
         Kind::Update => (icon::FORWARD, "Copy new and changed"),
         Kind::Sync => (icon::SYNC, "Two-way sync"),
@@ -787,6 +944,10 @@ pub fn kind_about(k: Kind) -> &'static str {
         Kind::Versioned => {
             "Every version, compressed and deduplicated: the smallest backups, \
              but you need BackThatUp to open them."
+        }
+        Kind::Partition => {
+            "Back up a whole partition using Volume Shadow Copy (VSS), as a raw \
+             sector image or a full file snapshot."
         }
         Kind::Mirror => {
             "The destination becomes an exact copy of the source. Files \
@@ -1013,10 +1174,17 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
     style::card(ui, |ui| {
         ui.set_width(ui.available_width());
         style::title(ui, icon::SLIDERS, "Type of backup");
-        // As many cards a row as fit.
-        let kinds = [Kind::Folders, Kind::Versioned, Kind::Mirror, Kind::Update, Kind::Sync];
+        // Six cards: up to 3 per row for two balanced rows.
+        let kinds = [
+            Kind::Folders,
+            Kind::Versioned,
+            Kind::Partition,
+            Kind::Mirror,
+            Kind::Update,
+            Kind::Sync,
+        ];
         let gap = ui.spacing().item_spacing.x;
-        let per_row = (((ui.available_width() + gap) / (220.0 + 30.0 + gap)) as usize).clamp(1, 5);
+        let per_row = (((ui.available_width() + gap) / (220.0 + 30.0 + gap)) as usize).clamp(1, 3);
         let card_w = (ui.available_width() + gap) / per_row as f32 - gap - 30.0;
         for row in kinds.chunks(per_row) {
           ui.horizontal(|ui| {
@@ -1060,15 +1228,62 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
                     );
                 }
                 if r.clicked() {
-                    ed.kind = k;
-                    if !ed.kind_many_sources() && ed.sel.sources.len() > 1 {
-                        ed.sel.sources.truncate(1);
-                    }
+                    ed.set_kind(k);
                 }
             }
           });
         }
     });
+    if ed.kind == Kind::Partition {
+        ui.add_space(10.0);
+        style::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            style::title(ui, icon::DISC, "Partition backup method");
+            style::segmented(
+                ui,
+                &mut ed.partition_mode,
+                &[
+                    (PartitionMode::Image, icon::DISC, "Raw sector image"),
+                    (PartitionMode::Files, icon::FOLDER, "Full file snapshot"),
+                ],
+            );
+            ui.label(
+                RichText::new(match ed.partition_mode {
+                    PartitionMode::Image => {
+                        "Reads partition sectors directly from the VSS volume in deduplicated 1 MiB blocks. Excluded files' clusters are zeroed out."
+                    }
+                    PartitionMode::Files => {
+                        "Backs up every file and folder on the partition plus partition metadata, allowing file-by-file browsing and restore."
+                    }
+                })
+                .size(12.5)
+                .color(MUTED),
+            );
+            if ed.partition_mode == PartitionMode::Image {
+                ui.add_space(6.0);
+                let mut smart = !ed.image_all_sectors;
+                if style::switch_row(
+                    ui,
+                    &mut smart,
+                    icon::SLIDERS,
+                    "Skip unallocated free space (smart sector copy)",
+                )
+                .changed()
+                {
+                    ed.image_all_sectors = !smart;
+                }
+                ui.label(
+                    RichText::new(if smart {
+                        "Uses the volume allocation bitmap to skip unused space: much faster and smaller."
+                    } else {
+                        "Reads every sector on the partition from start to finish (all-zero blocks are still elided)."
+                    })
+                    .size(12.5)
+                    .color(MUTED),
+                );
+            }
+        });
+    }
     ui.add_space(10.0);
     style::card(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1085,6 +1300,19 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
                 "Not readable in Explorer. Use Restore in this app (or \"btu restore\") to get files back.",
                 "Pick this when space matters most, or for many versions of big files that change a little.",
             ],
+            Kind::Partition => match ed.partition_mode {
+                PartitionMode::Image => &[
+                    "A BackThatUp repository storing a compressed, deduplicated raw sector image of the partition (1 MiB blocks, verified with BLAKE3 hashes).",
+                    "Always captured from a frozen Volume Shadow Copy (VSS) so open, locked and system files are consistent. Needs administrator rights.",
+                    "Unallocated free space can be skipped, and clusters of excluded files/folders (like pagefile.sys and hiberfil.sys) are zeroed out.",
+                    "Restore as a .img file from the Restore tab, or directly to a non-system partition with \"btu restore --to-partition --force\".",
+                ],
+                PartitionMode::Files => &[
+                    "A BackThatUp repository storing every file and folder on the partition plus its volume/partition metadata, compressed and deduplicated.",
+                    "Always captured from a frozen Volume Shadow Copy (VSS) so open and locked files are consistent. Needs administrator rights.",
+                    "Browse and restore individual files, folders or the entire partition from the Restore tab.",
+                ],
+            },
             Kind::Mirror => &[
                 "An exact, normal copy of the source folder, readable in Explorer.",
                 "Only the latest state: older versions are not kept, apart from the undo folder below.",
@@ -1142,7 +1370,7 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
             ui,
             icon::DRIVE,
             match ed.kind {
-                Kind::Versioned | Kind::Folders => "Save backups in",
+                Kind::Versioned | Kind::Folders | Kind::Partition => "Save backups in",
                 Kind::Mirror | Kind::Update => "Copy to",
                 Kind::Sync => "Keep in sync with",
             },
@@ -1159,7 +1387,6 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
         if let Some(p) = picker::inline(pick, ui, PickTarget::EditorDest) {
             ed.destination = p;
         }
-        let c = ed.sizer.count();
         let free = free_space(&ed.destination);
         if let Some((free, total)) = free {
             ui.add_space(4.0);
@@ -1176,24 +1403,31 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
                 );
             });
         }
+        let (est_bytes, est_done) = if ed.kind == Kind::Partition {
+            (ed.partition_estimated_bytes().unwrap_or(0), true)
+        } else {
+            let c = ed.sizer.count();
+            (c.bytes, c.done)
+        };
         ui.horizontal(|ui| {
-            ui.label(RichText::new(icon::FOLDER).color(MUTED));
-            let what = match ed.kind {
-                Kind::Versioned => "The first backup needs up to",
-                _ => "The first backup needs about",
+            ui.label(RichText::new(if ed.kind == Kind::Partition { icon::DISC } else { icon::FOLDER }).color(MUTED));
+            let what = if ed.kind.uses_repo() {
+                "The first backup needs up to"
+            } else {
+                "The first backup needs about"
             };
-            ui.label(format!("{what} {}", btu_scan::human_bytes(c.bytes)));
-            if !c.done {
+            ui.label(format!("{what} {}", btu_scan::human_bytes(est_bytes)));
+            if !est_done {
                 super::busy_marker(ui);
                 ui.label(RichText::new("still counting").size(12.5).color(MUTED));
             }
             if let Some((free, _)) = free
-                && c.bytes > free
+                && est_bytes > free
             {
                 ui.colored_label(style::AMBER, style::label(icon::WARNING, "more than is free"));
             }
         });
-        if ed.kind == Kind::Versioned {
+        if ed.kind.uses_repo() {
             ui.label(
                 RichText::new("Compression and deduplication usually make it smaller.")
                     .size(12.5)
@@ -1345,9 +1579,9 @@ fn free_space(path: &str) -> Option<(u64, u64)> {
     Some((d.free?, d.total?))
 }
 
-/// Checks after each run, and open files.
-fn options(ed: &mut Editor, ui: &mut egui::Ui) {
-    if ed.kind != Kind::Versioned {
+/// Compression, checks after each run, and open/locked files (VSS).
+fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
+    if !ed.kind.uses_repo() {
         style::card(ui, |ui| {
             ui.set_width(ui.available_width());
             style::title(ui, icon::DONE, "Check the copies");
@@ -1367,15 +1601,60 @@ fn options(ed: &mut Editor, ui: &mut egui::Ui) {
     }
     style::card(ui, |ui| {
         ui.set_width(ui.available_width());
+        style::title(ui, icon::BOX, "Compression");
+        let mut comp = ed.compression.unwrap_or(Compression::DEFAULT);
+        if style::segmented(
+            ui,
+            &mut comp,
+            &[
+                (Compression::None, icon::CLOSE, "None"),
+                (Compression::Fast, icon::FORWARD, "Fast"),
+                (Compression::Balanced, icon::SLIDERS, "Balanced"),
+                (Compression::Max, icon::BOX, "Max"),
+            ],
+        ) {
+            ed.compression = Some(comp);
+        }
+        ui.label(
+            RichText::new(match comp {
+                Compression::None => {
+                    "No compression: fastest CPU usage, stores raw deduplicated data."
+                }
+                Compression::Fast => {
+                    "zstd level 1: very fast with good space savings for large partitions."
+                }
+                Compression::Balanced => {
+                    "zstd level 3 (default): strong compression at high multi-core speed."
+                }
+                Compression::Max => {
+                    "zstd level 19: smallest backups, much slower CPU compression."
+                }
+            })
+            .size(12.5)
+            .color(MUTED),
+        );
+    });
+    ui.add_space(10.0);
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
         style::title(ui, icon::DONE, "Check after each run");
+        let is_img = ed.kind == Kind::Partition && ed.partition_mode == PartitionMode::Image;
         ui.horizontal(|ui| {
             let mut on = ed.test_restore > 0;
-            if style::switch_row(ui, &mut on, "", "Test restore").changed() {
+            let label = if is_img { "Verify sample" } else { "Test restore" };
+            if style::switch_row(ui, &mut on, "", label).changed() {
                 ed.test_restore = if on { 20 } else { 0 };
             }
             ui.add_enabled_ui(on, |ui| {
                 ui.add(egui::DragValue::new(&mut ed.test_restore).range(0..=10_000));
-                ui.label(RichText::new("random files to a scratch folder and compare them").color(MUTED));
+                ui.label(
+                    RichText::new(if is_img {
+                        "random image blocks: decompress and verify BLAKE3 hashes"
+                    } else {
+                        "random files to a scratch folder and compare them"
+                    })
+                    .color(MUTED),
+                );
             });
         });
         ui.horizontal(|ui| {
@@ -1397,24 +1676,201 @@ fn options(ed: &mut Editor, ui: &mut egui::Ui) {
     ui.add_space(10.0);
     style::card(ui, |ui| {
         ui.set_width(ui.available_width());
-        style::title(ui, icon::KEY, "Files that are open or locked");
-        style::segmented(
-            ui,
-            &mut ed.vss,
-            &[
-                (Vss::Auto, icon::SHIELD, "Shadow copy when possible"),
-                (Vss::Require, icon::SHIELD, "Always shadow copy"),
-                (Vss::Off, icon::CLOSE, "Never"),
-            ],
-        );
+        style::title(ui, icon::KEY, "Volume Shadow Copy (VSS)");
+        if ed.kind == Kind::Partition {
+            ed.vss = Vss::Require;
+            ui.horizontal(|ui| {
+                style::badge(
+                    ui,
+                    &style::label(icon::SHIELD, "Required (always on)"),
+                    Color32::WHITE,
+                    Color32::from_rgb(28, 92, 54),
+                );
+                if !elevated {
+                    style::badge(
+                        ui,
+                        &style::label(icon::WARNING, "Needs administrator rights to run"),
+                        Color32::WHITE,
+                        Color32::from_rgb(130, 88, 22),
+                    );
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Full partition backups always read from a frozen Volume Shadow Copy so open, \
+                     locked and system files are captured from one consistent moment. Runs fail \
+                     instead of falling back if VSS is unavailable.",
+                )
+                .size(12.5)
+                .color(MUTED),
+            );
+        } else {
+            style::segmented(
+                ui,
+                &mut ed.vss,
+                &[
+                    (Vss::Auto, icon::SHIELD, "Shadow copy when possible"),
+                    (Vss::Require, icon::SHIELD, "Always shadow copy"),
+                    (Vss::Off, icon::CLOSE, "Never"),
+                ],
+            );
+            ui.label(
+                RichText::new(
+                    "A shadow copy reads files as they were at one moment, even ones open in \
+                     other programs. It needs administrator rights.",
+                )
+                .size(12.5)
+                .color(MUTED),
+            );
+        }
+    });
+}
+
+/// Partition picker for full partition jobs.
+fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
+    if ed.partitions.is_empty() {
+        ed.partitions = partitions::list();
+    }
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            style::title(ui, icon::DISC, "Choose a partition to back up");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if style::button(ui, icon::REFRESH, "Refresh").clicked() {
+                    ed.partitions = partitions::list();
+                }
+                if !ed.sel.sources.is_empty()
+                    && style::button(ui, icon::BLOCK, "Edit exclusions").clicked()
+                {
+                    ed.section = Section::Skip;
+                }
+            });
+        });
         ui.label(
             RichText::new(
-                "A shadow copy reads files as they were at one moment, even ones open in \
-                 other programs. It needs administrator rights.",
+                "One partition per job. Every file and folder on it is backed up via Volume Shadow Copy (VSS), \
+                 minus anything you exclude in the Exclusions tab.",
             )
             .size(12.5)
             .color(MUTED),
         );
+        ui.add_space(6.0);
+
+        let selected_root = ed.sel.sources.first().cloned().unwrap_or_default();
+        let mut pick: Option<String> = None;
+        for p in &ed.partitions {
+            let is_sel = selected_root.eq_ignore_ascii_case(&p.root);
+            let used = p.used().unwrap_or(0);
+            let frac = if p.size > 0 {
+                used as f32 / p.size as f32
+            } else {
+                0.0
+            };
+            let resp = egui::Frame::new()
+                .fill(if is_sel { ACCENT_BG } else { style::FIELD })
+                .stroke(Stroke::new(
+                    if is_sel { 2.0 } else { 1.0 },
+                    if is_sel { ACCENT } else { style::BORDER },
+                ))
+                .corner_radius(10)
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon::DISC).size(22.0).color(if is_sel {
+                            Color32::WHITE
+                        } else {
+                            ACCENT
+                        }));
+                        ui.label(
+                            RichText::new(&p.root)
+                                .family(style::semibold())
+                                .size(17.0),
+                        );
+                        let name = if p.label.is_empty() {
+                            p.kind.as_str()
+                        } else {
+                            &p.label
+                        };
+                        ui.label(RichText::new(name).size(15.0));
+                        if !p.filesystem.is_empty() {
+                            style::badge(ui, &p.filesystem, MUTED, SURFACE2);
+                        }
+                        let loc = p.location();
+                        if !loc.is_empty() {
+                            style::badge(ui, &loc, MUTED, SURFACE2);
+                        }
+                        if p.is_system {
+                            style::badge(
+                                ui,
+                                "System",
+                                Color32::WHITE,
+                                Color32::from_rgb(56, 80, 128),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if p.vss_supported {
+                                style::badge(
+                                    ui,
+                                    &style::label(icon::SHIELD, "VSS ready"),
+                                    Color32::WHITE,
+                                    Color32::from_rgb(28, 92, 54),
+                                );
+                            } else {
+                                style::badge(
+                                    ui,
+                                    &style::label(icon::WARNING, "No VSS"),
+                                    Color32::WHITE,
+                                    Color32::from_rgb(130, 88, 22),
+                                );
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        style::bar(
+                            ui,
+                            240.0,
+                            frac,
+                            if frac > 0.9 { RED } else { ACCENT },
+                        );
+                        let space = match (p.free, p.total) {
+                            (Some(f), Some(t)) => format!(
+                                "{} used · {} free of {}",
+                                btu_scan::human_bytes(t.saturating_sub(f)),
+                                btu_scan::human_bytes(f),
+                                btu_scan::human_bytes(t)
+                            ),
+                            _ => btu_scan::human_bytes(p.size),
+                        };
+                        ui.label(RichText::new(space).size(12.5).color(MUTED));
+                    });
+                })
+                .response
+                .interact(Sense::click());
+            if resp.hovered() && !is_sel {
+                ui.painter().rect_stroke(
+                    resp.rect,
+                    10,
+                    Stroke::new(1.0, MUTED),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if resp.clicked() {
+                pick = Some(p.root.clone());
+            }
+            ui.add_space(6.0);
+        }
+        if let Some(root) = pick {
+            let keep_skips = if selected_root.eq_ignore_ascii_case(&root) {
+                ed.sel.skip.clone()
+            } else {
+                Vec::new()
+            };
+            ed.sel = Selection::new(std::slice::from_ref(&root), &keep_skips);
+            ed.details.folder = Some(root.clone());
+            ed.tree.selected = Some(root);
+        }
     });
 }
 
@@ -1645,12 +2101,17 @@ impl Editor {
         let b = |v: &serde_json::Value| -> Result<bool, String> {
             v.as_bool().ok_or_else(|| format!("{v} is not true/false"))
         };
+        // Apply `kind` first so explicit fields in the same call override kind defaults.
+        if let Some(v) = obj.get("kind") {
+            let k = Kind::parse(&s(v)?).ok_or(
+                "kind is versioned, folders, mirror, update, sync or partition",
+            )?;
+            self.set_kind(k);
+        }
         for (k, v) in obj {
             match k.as_str() {
+                "kind" => {}
                 "name" => self.name = s(v)?,
-                "kind" => {
-                    self.kind = Kind::parse(&s(v)?).ok_or("kind is versioned, mirror or sync")?
-                }
                 "sources" => self.sel = Selection::new(&list(v)?, &self.sel.skip),
                 "skip" => self.sel = Selection::new(&self.sel.sources, &list(v)?),
                 "skip_types" => {
@@ -1713,6 +2174,20 @@ impl Editor {
                 "test_restore" => self.test_restore = n(v)?,
                 "verify" => self.verify = b(v)?,
                 "full_verify_days" => self.full_verify_days = n(v)?,
+                "compression" => {
+                    let c = s(v)?;
+                    self.compression = match c.trim() {
+                        "" | "default" => None,
+                        other => Some(Compression::parse(other).ok_or(
+                            "compression is none, fast, balanced, max or default",
+                        )?),
+                    };
+                }
+                "partition_mode" => {
+                    self.partition_mode = PartitionMode::parse(&s(v)?)
+                        .ok_or("partition_mode is image or files")?;
+                }
+                "image_all_sectors" => self.image_all_sectors = b(v)?,
                 "vss" => {
                     self.vss = Vss::parse(&s(v)?).ok_or("vss is auto, off or require")?
                 }
@@ -1746,6 +2221,11 @@ impl Editor {
             "shared_skip": self.shared_skip,
             "verify": self.verify,
             "full_verify_days": self.full_verify_days,
+            "test_restore": self.test_restore,
+            "compression": self.compression.map(Compression::as_str),
+            "partition_mode": self.partition_mode.as_str(),
+            "image_all_sectors": self.image_all_sectors,
+            "vss": self.vss.as_str(),
             "found_types": self.found.as_ref().map(|f| f.len()),
             "kind": self.kind.as_str(),
             "kind_words": kind_word(self.kind).1,

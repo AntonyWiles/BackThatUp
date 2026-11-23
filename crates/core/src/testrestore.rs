@@ -46,6 +46,10 @@ pub fn test_restore(
     keep: bool,
     progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Result<Report> {
+    if let Some(img) = &snap.image {
+        return test_restore_image(repo, snap, img, sample, progress);
+    }
+
     let mut files: Vec<&Entry> = snap
         .entries
         .iter()
@@ -135,6 +139,59 @@ pub fn test_restore(
         r.identical,
         r.changed_since,
         r.original_gone,
+        r.failures.len(),
+        r.failures.iter().map(|f| format!("\n  {f}")).collect::<String>()
+    ));
+    Ok(r)
+}
+
+/// Sample-verify blocks of a raw partition image snapshot by reading,
+/// decompressing and re-hashing each chosen block (checking exact length).
+fn test_restore_image(
+    repo: &Repo,
+    snap: &Snapshot,
+    img: &crate::snapshot::PartitionImage,
+    sample: Option<usize>,
+    progress: &mut dyn FnMut(usize, usize, &str),
+) -> Result<Report> {
+    let mut blocks: Vec<&crate::snapshot::ImageBlock> = img.blocks.iter().collect();
+    if let Some(n) = sample
+        && n < blocks.len()
+    {
+        shuffle(&mut blocks, now_secs() ^ u64::from(std::process::id()) << 32);
+        blocks.truncate(n);
+        blocks.sort_by_key(|b| b.offset);
+    }
+    let mut r = Report::default();
+    let total = blocks.len();
+    for (i, b) in blocks.iter().enumerate() {
+        let label = format!("offset {:#x}", b.offset);
+        progress(i + 1, total, &label);
+        r.checked += 1;
+        r.bytes += u64::from(b.length);
+        match repo.get_chunk(&b.chunk) {
+            Ok(data) => {
+                if data.len() as u32 != b.length {
+                    r.failures.push(format!(
+                        "{label}: restored {} bytes, expected {}",
+                        data.len(),
+                        b.length
+                    ));
+                } else {
+                    r.identical += 1;
+                }
+            }
+            Err(err) => {
+                r.failures.push(format!("{label}: restore failed: {err}"));
+            }
+        }
+    }
+    repo.log(&format!(
+        "test restore of {} image blocks ({} bytes) from {}: {} verified, {} FAILED{}",
+        r.checked,
+        r.bytes,
+        snap.source,
+        r.identical,
         r.failures.len(),
         r.failures.iter().map(|f| format!("\n  {f}")).collect::<String>()
     ));

@@ -160,6 +160,7 @@ impl Edit {
 /// The settings beside the schedule itself.
 pub struct Extras<'a> {
     pub watch: &'a mut bool,
+    pub allow_watch: bool,
     pub catch_up: &'a mut bool,
     pub skip_on_battery: &'a mut bool,
     /// When the job last started, for "next run".
@@ -201,11 +202,19 @@ pub fn show(ui: &mut egui::Ui, e: &mut Edit, x: Extras, now: u64) {
     style::card(ui, |ui| {
         ui.set_width(ui.available_width());
         style::title(ui, icon::SLIDERS, "Also");
-        style::switch_row(ui, x.watch, icon::EYE, "Run when files change");
+        if x.allow_watch {
+            style::switch_row(ui, x.watch, icon::EYE, "Run when files change");
+        } else {
+            ui.label(
+                RichText::new("Full partition backups run on a schedule or manually (not on every file change).")
+                    .size(12.5)
+                    .color(MUTED),
+            );
+        }
         if matches!(e.mode, Mode::Weekly | Mode::Monthly) {
             style::switch_row(ui, x.catch_up, icon::HISTORY, "Catch up if the PC was off");
         }
-        if e.mode != Mode::Manual || *x.watch {
+        if e.mode != Mode::Manual || (x.allow_watch && *x.watch) {
             style::switch_row(ui, x.skip_on_battery, icon::BATTERY, "Wait while on battery");
         }
     });

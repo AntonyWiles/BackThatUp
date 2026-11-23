@@ -2658,3 +2658,188 @@ fn service_install_start_stop_uninstall_when_elevated() {
     let log = fs::read_to_string(&app_log).unwrap();
     assert!(log.contains("service: started") && log.contains("service: stopped"), "{log}");
 }
+
+#[test]
+fn partitions_lists_system_partition_and_help_mentions_partition_commands() {
+    let t = T::new("partitions-list");
+    t.run(&["help"])
+        .ok()
+        .says("partitions")
+        .says("partition-backup")
+        .says("--partition-mode");
+    t.run(&["partitions"]).ok().says("C:\\").says("[System]");
+}
+
+#[test]
+fn partition_job_add_options_defaults_and_validation() {
+    let t = T::new("partition-job");
+    // Adding a partition job with defaults populates Windows exclusions and requires VSS.
+    t.run(&[
+        "job",
+        "add",
+        "SysPart",
+        "--kind",
+        "partition",
+        "--source",
+        "C:\\",
+        "--dest",
+        "Z:\\Backups\\C-Image",
+        "--compression",
+        "fast",
+        "--verify",
+        "--full-verify-days",
+        "14",
+        "--test-restore",
+        "10",
+        "--keep-daily",
+        "7",
+    ])
+    .ok()
+    .says("Added partition job 'SysPart'");
+
+    let cfg = t.store().load().unwrap();
+    assert_eq!(cfg.jobs.len(), 1);
+    let j = &cfg.jobs[0];
+    assert_eq!(j.kind, Kind::Partition);
+    assert_eq!(j.sources, ["C:\\"]);
+    assert_eq!(j.vss, Vss::Require);
+    assert_eq!(j.compression, Some(btu_core::Compression::Fast));
+    assert_eq!(j.partition_mode, btu_jobs::PartitionMode::Image);
+    assert!(!j.image_all_sectors);
+    assert!(j.verify && j.full_verify_days == 14 && j.test_restore == 10);
+    assert!(j.exclude.iter().any(|e| e.eq_ignore_ascii_case("pagefile.sys")));
+    assert!(j.exclude.iter().any(|e| e.eq_ignore_ascii_case("hiberfil.sys")));
+    assert!(j.exclude.iter().any(|e| e.eq_ignore_ascii_case("swapfile.sys")));
+
+    t.run(&["job", "list"])
+        .ok()
+        .says("SysPart")
+        .says("partition mode: image (used sectors)")
+        .says("compression: fast")
+        .says("shadow copy: require");
+
+    // Files mode + --no-default-excludes + --all-sectors + custom excludes.
+    t.run(&[
+        "job",
+        "add",
+        "SysFiles",
+        "--kind",
+        "partition",
+        "--source",
+        "c:",
+        "--dest",
+        "Z:\\Backups\\C-Files",
+        "--partition-mode",
+        "files",
+        "--compression",
+        "max",
+        "--no-default-excludes",
+        "--exclude",
+        "Games/",
+    ])
+    .ok();
+    let cfg = t.store().load().unwrap();
+    let jf = cfg.jobs.iter().find(|j| j.name == "SysFiles").unwrap();
+    assert_eq!(jf.sources, ["C:\\"]);
+    assert_eq!(jf.partition_mode, btu_jobs::PartitionMode::Files);
+    assert_eq!(jf.compression, Some(btu_core::Compression::Max));
+    assert_eq!(jf.exclude, ["Games/"]);
+
+    // Rejections: non-root source, same partition destination, --vss off/auto, --watch, bad mode.
+    t.run(&[
+        "job", "add", "Bad1", "--kind", "partition", "--source", "C:\\Users", "--dest", "Z:\\r",
+    ])
+    .fails("not a partition root");
+    t.run(&[
+        "job", "add", "Bad2", "--kind", "partition", "--source", "C:\\", "--dest", "C:\\Backups",
+    ])
+    .fails("same partition");
+    t.run(&[
+        "job", "add", "Bad3", "--kind", "partition", "--source", "C:\\", "--dest", "Z:\\r", "--vss", "off",
+    ])
+    .fails("Volume Shadow Copy");
+    t.run(&[
+        "job", "add", "Bad4", "--kind", "partition", "--source", "C:\\", "--dest", "Z:\\r", "--vss", "auto",
+    ])
+    .fails("Volume Shadow Copy");
+    t.run(&[
+        "job", "add", "Bad5", "--kind", "partition", "--source", "C:\\", "--dest", "Z:\\r", "--watch",
+    ])
+    .fails("not on every file change");
+    t.run(&[
+        "job", "add", "Bad6", "--kind", "partition", "--source", "C:\\", "--dest", "Z:\\r", "--partition-mode", "raw",
+    ])
+    .fails("unknown --partition-mode");
+}
+
+#[test]
+fn partition_image_cli_snapshots_ls_verify_test_restore_and_restore() {
+    use btu_core::{Compression, Ignore, PartitionInfo, partition};
+    use std::io::Cursor;
+
+    let t = T::new("part-img-cli");
+    let repo_dir = t.p("repo");
+    let mut repo = Repo::init(&repo_dir, Compression::Balanced).unwrap();
+
+    // Create a synthetic raw partition image snapshot directly in the repo.
+    let mut disk = vec![0u8; 128 * 1024];
+    for (i, b) in disk[0..65536].iter_mut().enumerate() {
+        *b = (i % 199) as u8;
+    }
+    let opts = partition::ImageOptions {
+        partition: PartitionInfo {
+            mount: "X:\\".into(),
+            label: "Data".into(),
+            filesystem: "NTFS".into(),
+            style: "gpt".into(),
+            disk_number: Some(1),
+            partition_number: Some(2),
+            size: disk.len() as u64,
+            sector_size: 512,
+            cluster_size: 4096,
+            ..Default::default()
+        },
+        total_bytes: disk.len() as u64,
+        block_size: 64 * 1024,
+        used_clusters_only: false,
+        vss: true,
+        taken_ns: Some(T0 * 1_000_000_000),
+        ignore: Ignore::new(),
+        excluded_files: 0,
+        errors: Vec::new(),
+    };
+    let mut cursor = Cursor::new(&disk);
+    partition::image_reader(&mut repo, &mut cursor, None, &[], &opts, &mut |_| {}).unwrap();
+    drop(repo);
+
+    t.run(&["snapshots", s(&repo_dir)])
+        .ok()
+        .says("partition image")
+        .says("1 blk");
+    t.run(&["ls", s(&repo_dir), "latest"])
+        .ok()
+        .says("Raw partition image")
+        .says("Disk 1, Part 2");
+    t.run(&["verify", s(&repo_dir), "--full"])
+        .ok()
+        .says("OK");
+    t.run(&["test-restore", s(&repo_dir), "latest"])
+        .ok()
+        .says("verified against BLAKE3 hashes")
+        .says("Test restore: OK");
+
+    // Restore to .img file and verify exact bytes.
+    let out_img = t.p("out.img");
+    t.run(&["restore", s(&repo_dir), "latest", s(&out_img)])
+        .ok()
+        .says("Restored partition image");
+    assert_eq!(fs::read(&out_img).unwrap(), disk);
+
+    // Safety guards on --to-partition: requires --force and refuses system drive C:\.
+    t.run(&["restore", s(&repo_dir), "latest", "C:\\", "--to-partition"])
+        .fails("--force");
+    t.run(&["restore", s(&repo_dir), "latest", "C:\\", "--to-partition", "--force"])
+        .fails("system partition");
+    t.run(&["restore", s(&repo_dir), "latest", s(&t.p("x.img")), "--only", "foo"])
+        .fails("raw partition images are restored whole");
+}

@@ -963,3 +963,127 @@ fn settings_always_admin_and_the_service_state() {
         assert_eq!(w.state()["banner"], json!(false));
     }
 }
+
+#[test]
+fn partition_job_editor_options_exclusions_and_image_restore() {
+    use btu_core::{Compression, Ignore, PartitionInfo, Repo, partition};
+    use std::io::Cursor;
+
+    let w = Win::open("partition");
+
+    // Open a new job, switch to Partition kind: sets VSS require, adds Windows defaults, clears watch.
+    w.ok("editor_open", json!({}));
+    w.ok("editor_set", json!({ "kind": "partition" }));
+    let ed = w.state()["editor"].clone();
+    assert_eq!(ed["kind"], json!("partition"));
+    assert_eq!(ed["kind_words"], json!("Full partition"));
+    assert_eq!(ed["vss"], json!("require"));
+    assert_eq!(ed["partition_mode"], json!("image"));
+    assert_eq!(ed["image_all_sectors"], json!(false));
+    let excludes: Vec<String> = ed["exclude"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_lowercase())
+        .collect();
+    assert!(excludes.contains(&"pagefile.sys".to_string()), "{excludes:?}");
+    assert!(excludes.contains(&"hiberfil.sys".to_string()), "{excludes:?}");
+
+    // Configure partition, destination on another drive, compression, verification, exclusions.
+    w.ok(
+        "editor_set",
+        json!({
+            "name": "SystemImage",
+            "sources": ["C:\\"],
+            "destination": "Z:\\Backups\\C-Image",
+            "compression": "fast",
+            "partition_mode": "image",
+            "image_all_sectors": true,
+            "verify": true,
+            "full_verify_days": 14,
+            "test_restore": 15,
+            "skip": ["C:\\Games"],
+            "skip_types": ["iso", "tmp"],
+            "schedule": "weekly sun 03:00",
+        }),
+    );
+    // Validate bad enum values are refused.
+    assert!(w.err("editor_set", json!({ "compression": "ultra" })).contains("compression"));
+    assert!(w.err("editor_set", json!({ "partition_mode": "sector" })).contains("partition_mode"));
+
+    // Save and verify persisted JSON on disk.
+    w.ok("editor_save", json!({}));
+    let saved = w.config_on_disk()["jobs"][0].clone();
+    assert_eq!(saved["name"], json!("SystemImage"));
+    assert_eq!(saved["kind"], json!("partition"));
+    assert_eq!(saved["sources"], json!(["C:\\"]));
+    assert_eq!(saved["compression"], json!("fast"));
+    assert_eq!(saved["image_all_sectors"], json!(true));
+    assert_eq!(saved["vss"], json!("require"));
+    assert_eq!(saved["verify"], json!(true));
+    assert_eq!(saved["full_verify_days"], json!(14));
+    assert_eq!(saved["test_restore"], json!(15));
+    assert_eq!(saved["skip"], json!(["C:\\Games"]));
+    assert_eq!(saved["skip_types"], json!(["iso", "tmp"]));
+
+    // Visit Type, Partition picker, Exclusions, and Options sections to ensure they render cleanly.
+    for sec in ["type", "files", "exclusions", "destination", "schedule", "options"] {
+        w.ok("editor_set", json!({ "section": sec }));
+        let _ = w.state();
+    }
+
+    // Also test opening a raw partition image repo in the Restore tab, verifying, and restoring .img!
+    let repo_dir = w.path("img_repo");
+    let mut repo = Repo::init(&repo_dir, Compression::Fast).unwrap();
+    let mut disk = vec![0u8; 128 * 1024];
+    for (i, b) in disk[0..65536].iter_mut().enumerate() {
+        *b = ((i * 5 + 1) % 251) as u8;
+    }
+    let opts = partition::ImageOptions {
+        partition: PartitionInfo {
+            mount: "X:\\".into(),
+            label: "Archive".into(),
+            filesystem: "NTFS".into(),
+            style: "gpt".into(),
+            disk_number: Some(2),
+            partition_number: Some(1),
+            size: disk.len() as u64,
+            sector_size: 512,
+            cluster_size: 4096,
+            ..Default::default()
+        },
+        total_bytes: disk.len() as u64,
+        block_size: 64 * 1024,
+        used_clusters_only: false,
+        vss: true,
+        taken_ns: Some(1_700_000_000_000_000_000),
+        ignore: Ignore::new(),
+        excluded_files: 0,
+        errors: Vec::new(),
+    };
+    let mut cursor = Cursor::new(&disk);
+    partition::image_reader(&mut repo, &mut cursor, None, &[], &opts, &mut |_| {}).unwrap();
+    drop(repo);
+
+    w.ok("restore_open", json!({ "repo": repo_dir.to_string_lossy() }));
+    w.wait();
+    let snaps = w.state()["restore"]["snapshots"].clone();
+    assert_eq!(snaps.as_array().unwrap().len(), 1);
+    assert_eq!(snaps[0]["is_partition"], json!(true));
+    assert_eq!(snaps[0]["is_image"], json!(true));
+    assert_eq!(snaps[0]["blocks"], json!(1));
+
+    w.ok("test_restore", json!({}));
+    let msg = w.wait_ok();
+    assert!(msg.contains("verified against BLAKE3"), "{msg}");
+
+    w.ok("verify", json!({ "full": true }));
+    w.wait_ok();
+
+    let out_img = w.path("restored_part.img");
+    w.ok("restore_target", json!({ "path": out_img.to_string_lossy() }));
+    w.ok("restore_start", json!({}));
+    let rmsg = w.wait_ok();
+    assert!(rmsg.contains("Restored partition image"), "{rmsg}");
+    assert_eq!(fs::read(&out_img).unwrap(), disk);
+}

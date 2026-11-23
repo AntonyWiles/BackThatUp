@@ -18,7 +18,10 @@ pub mod sync;
 pub mod typescan;
 pub mod watch;
 
-pub use config::{Config, Conflict, Job, Kind, Retention, RunRecord, SkipList, State, Store, Vss};
+pub use config::{
+    Config, Conflict, Job, Kind, PARTITION_DEFAULT_EXCLUDES, PartitionMode, Retention, RunRecord,
+    SkipList, State, Store, Vss,
+};
 pub use runner::{next_run, on_battery};
 pub use schedule::{DAY_SHORT, Schedule, Window};
 pub use typescan::{TypeStat, scan_types};

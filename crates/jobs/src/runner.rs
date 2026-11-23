@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use btu_core::{Compression, Repo, backup, forget, testrestore, verify};
+use btu_core::{Compression, PartitionInfo, Repo, backup, forget, partition, testrestore, verify};
 
-use crate::config::{Job, Kind, RunRecord, State, Store, Vss};
+use crate::config::{Job, Kind, PartitionMode, RunRecord, State, Store, Vss};
 use crate::watch::Watch;
 use crate::{folders, mirror, sync};
 
@@ -95,17 +95,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
         .map_err(|e| e.to_string())?;
     match job.kind {
         Kind::Versioned => {
-            let dest = Path::new(&job.destination);
-            let empty = !dest.exists()
-                || std::fs::read_dir(dest)
-                    .map(|mut d| d.next().is_none())
-                    .unwrap_or(false);
-            let mut repo = if empty {
-                Repo::init(dest, Compression::DEFAULT)
-            } else {
-                Repo::open(dest)
-            }
-            .map_err(|e| e.to_string())?;
+            let mut repo = open_or_init_repo(Path::new(&job.destination), job.compression)?;
 
             let mut parts = Vec::new();
             let mut warnings = 0u64;
@@ -149,6 +139,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                     Some((root, taken)) => backup::Options {
                         read_from: Some(root),
                         taken_ns: Some(taken),
+                        partition: None,
                     },
                     None => backup::Options::default(),
                 };
@@ -277,6 +268,225 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
             prune_undo(job, &[a, b], &mut summary, &mut s.errors);
             Ok(Outcome::new(summary, 0, &s.errors, "copied"))
         }
+        Kind::Partition => run_partition(store, job, &shared, progress),
+    }
+}
+
+fn open_or_init_repo(dest: &Path, compression: Option<Compression>) -> Result<Repo, String> {
+    let empty = !dest.exists()
+        || std::fs::read_dir(dest)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false);
+    let mut repo = if empty {
+        Repo::init(dest, compression.unwrap_or(Compression::DEFAULT))
+    } else {
+        Repo::open(dest)
+    }
+    .map_err(|e| e.to_string())?;
+    if let Some(c) = compression {
+        repo.set_compression(c);
+    }
+    Ok(repo)
+}
+
+/// Convert `btu_scan::partitions::Partition` into snapshot metadata.
+pub fn partition_info_for(root: &str) -> PartitionInfo {
+    match btu_scan::partitions::inspect(root) {
+        Some(p) => PartitionInfo {
+            mount: p.root,
+            volume_guid: p.volume_guid,
+            label: p.label,
+            filesystem: p.filesystem,
+            style: p.style.as_str().to_string(),
+            disk_number: p.disk_number,
+            partition_number: p.partition_number,
+            offset: p.offset,
+            size: p.size,
+            sector_size: p.sector_size,
+            cluster_size: p.cluster_size,
+            partition_id: p.partition_id,
+            partition_type: p.partition_type,
+            is_system: p.is_system,
+        },
+        None => PartitionInfo {
+            mount: root.to_string(),
+            ..Default::default()
+        },
+    }
+}
+
+fn run_partition(
+    store: &Store,
+    job: &Job,
+    shared: &crate::config::SkipList,
+    progress: Progress,
+) -> Result<Outcome, String> {
+    let root = btu_scan::partitions::normalize_root(&job.sources[0])
+        .ok_or_else(|| format!("{} is not a partition root", job.sources[0]))?;
+    let info = partition_info_for(&root);
+    let ignore = job.ignore_with(&root, shared).map_err(|e| e.to_string())?;
+    let mut repo = open_or_init_repo(Path::new(&job.destination), job.compression)?;
+
+    // VSS is mandatory for full partition backups.
+    progress("making a shadow copy");
+    let shadows = btu_vss::ShadowSet::create(&[&root])
+        .map_err(|e| format!("partition backup requires a shadow copy: {e}"))?;
+    if let Some((p, why)) = shadows.unsupported.first() {
+        return Err(format!("partition backup requires a shadow copy ({p}: {why})"));
+    }
+    let shadow_root = shadows
+        .map(Path::new(&root))
+        .ok_or_else(|| format!("partition backup requires a shadow copy of {root}"))?;
+    let shadow_dev = shadows
+        .shadows()
+        .iter()
+        .find(|sh| sh.volume.eq_ignore_ascii_case(&root))
+        .map(|sh| sh.device.clone())
+        .ok_or_else(|| format!("no shadow copy device found for {root}"))?;
+    let taken_ns = shadows.taken_ns;
+
+    let mut parts = Vec::new();
+    let mut warnings = 0u64;
+    let mut unreadable: Vec<String> = Vec::new();
+    let mut failed = Vec::new();
+    let mut lost: Vec<String> = Vec::new();
+
+    let snap_result = match job.partition_mode {
+        PartitionMode::Image => {
+            progress(&format!("imaging partition {root}"));
+            match partition::image_volume(
+                &mut repo,
+                &shadow_dev,
+                &shadow_root,
+                info,
+                &ignore,
+                job.image_all_sectors,
+                Some(taken_ns),
+                &mut |p| {
+                    let pct = if p.total > 0 {
+                        (p.offset as f64 * 100.0 / p.total as f64).min(100.0)
+                    } else {
+                        0.0
+                    };
+                    progress(&format!(
+                        "{pct:.0}% ({} / {})  {} stored",
+                        btu_core_human(p.offset),
+                        btu_core_human(p.total),
+                        btu_core_human(p.stats.bytes_stored)
+                    ));
+                },
+            ) {
+                Ok((id, snap, s)) => {
+                    unreadable.extend(snap.errors.iter().cloned());
+                    let mut desc = format!(
+                        "{root}: partition image {} (shadow copy), {}, {} blocks, {} new data",
+                        &id[..12],
+                        btu_core_human(s.total_bytes),
+                        s.blocks_stored,
+                        btu_core_human(s.bytes_stored)
+                    );
+                    if s.unallocated_bytes > 0 {
+                        desc.push_str(&format!(", {} free skipped", btu_core_human(s.unallocated_bytes)));
+                    }
+                    if s.excluded_bytes > 0 {
+                        desc.push_str(&format!(", {} excluded", btu_core_human(s.excluded_bytes)));
+                    }
+                    parts.push(desc);
+                    Ok(snap)
+                }
+                Err(e) => Err(format!("{root}: {e}")),
+            }
+        }
+        PartitionMode::Files => {
+            let opts = backup::Options {
+                read_from: Some(shadow_root),
+                taken_ns: Some(taken_ns),
+                partition: Some(info),
+            };
+            match backup::backup_with(&mut repo, Path::new(&root), &ignore, &opts, &mut |p| {
+                progress(&format!(
+                    "{} files, {} read  {}",
+                    p.stats.files,
+                    btu_core_human(p.stats.bytes_read),
+                    p.current.display()
+                ))
+            }) {
+                Ok((id, snap, s)) => {
+                    unreadable.extend(snap.errors.iter().cloned());
+                    parts.push(format!(
+                        "{root}: partition snapshot {} (shadow copy), {} files, {} new data",
+                        &id[..12],
+                        s.files,
+                        btu_core_human(s.bytes_stored)
+                    ));
+                    if s.restored_files > 0 {
+                        warnings += s.restored_files;
+                        lost.push(restored_warning(&root, &snap.restored));
+                    }
+                    Ok(snap)
+                }
+                Err(e) => Err(format!("{root}: {e}")),
+            }
+        }
+    };
+
+    // Release the shadow copy before verification and pruning.
+    drop(shadows);
+
+    match snap_result {
+        Ok(snap) => {
+            if job.test_restore > 0 {
+                progress(if snap.is_image() {
+                    "verifying sample image blocks"
+                } else {
+                    "test restore"
+                });
+                match testrestore::test_restore(
+                    &repo,
+                    &snap,
+                    Some(job.test_restore as usize),
+                    None,
+                    false,
+                    &mut |_, _, _| {},
+                ) {
+                    Ok(t) if t.ok() => {}
+                    Ok(t) => failed.push(format!(
+                        "{root}: test restore failed for {} {}",
+                        t.failures.len(),
+                        if snap.is_image() { "blocks" } else { "files" }
+                    )),
+                    Err(e) => failed.push(format!("{root}: test restore: {e}")),
+                }
+            }
+        }
+        Err(e) => failed.push(e),
+    }
+
+    if !job.retention.is_empty() {
+        progress("removing old snapshots");
+        let f = forget::forget(&mut repo, &job.retention.policy(), false)
+            .map_err(|e| e.to_string())?;
+        if f.forgotten > 0 {
+            let p = forget::prune(&mut repo, false, &mut |_, _| {})
+                .map_err(|e| e.to_string())?;
+            parts.push(format!(
+                "forgot {} old snapshots, freed {}",
+                f.forgotten,
+                btu_core_human(p.bytes_freed)
+            ));
+        }
+    }
+    match verify_after_run(store, job, &mut repo, &mut *progress) {
+        Ok(Some(p)) => parts.push(p),
+        Ok(None) => {}
+        Err(e) => failed.push(e),
+    }
+    if failed.is_empty() {
+        lost.extend(parts);
+        Ok(Outcome::new(lost.join("; "), warnings, &unreadable, "read"))
+    } else {
+        lost.extend(failed);
+        Err(lost.join("; "))
     }
 }
 
@@ -557,7 +767,7 @@ fn sync_watches(
     log: &mut dyn FnMut(&str),
 ) {
     let mut wanted = Vec::new();
-    for j in jobs.iter().filter(|j| j.enabled && j.watch) {
+    for j in jobs.iter().filter(|j| j.enabled && j.watch && j.kind != Kind::Partition) {
         let mut folders = j.sources.clone();
         if j.kind == Kind::Sync {
             folders.push(j.destination.clone());

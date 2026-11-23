@@ -82,6 +82,7 @@ fn backs_up_a_locked_file_from_a_shadow_copy() {
     let opts = Options {
         read_from: Some(root),
         taken_ns: Some(set.taken_ns),
+        partition: None,
     };
     let (_, snap, stats) =
         backup::backup_with(&mut repo, &src, &Ignore::new(), &opts, &mut |_| {}).unwrap();

@@ -6,10 +6,11 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use btu_core::snapshot::Kind as EntryKind;
-use btu_core::{Repo, Snapshot, restore, testrestore, time, verify};
+use btu_core::{Repo, Snapshot, partition, restore, testrestore, time, verify};
 use btu_scan::human_bytes;
 use egui::{self, RichText};
 
+use super::style::{self, ACCENT, MUTED, icon};
 use super::{App, Done, PickTarget, picker};
 
 #[derive(Default)]
@@ -69,7 +70,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         .cfg
         .jobs
         .iter()
-        .filter(|j| j.kind == btu_jobs::Kind::Versioned)
+        .filter(|j| j.kind.uses_repo())
         .map(|j| j.destination.clone())
         .collect();
     if !repos.is_empty() {
@@ -144,14 +145,25 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.heading("Snapshots");
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for (i, (id, s)) in app.restore.snaps.iter().enumerate() {
+                    let kind_tag = if s.is_image() {
+                        "  [Partition image]"
+                    } else if s.is_partition() {
+                        "  [Partition]"
+                    } else {
+                        ""
+                    };
+                    let detail = match &s.image {
+                        Some(img) => format!("{} blocks, {}", img.blocks.len(), human_bytes(img.total_bytes)),
+                        None => format!("{} files, {}", s.files, human_bytes(s.bytes)),
+                    };
                     let text = format!(
-                        "{}  {}{}\n{}  |  {} files, {}{}",
+                        "{}  {}{}{}\n{}  |  {}{}",
                         time::format(s.time),
                         &id[..8],
+                        kind_tag,
                         if s.vss { "  (shadow copy)" } else { "" },
                         s.source,
-                        s.files,
-                        human_bytes(s.bytes),
+                        detail,
                         if s.errors.is_empty() {
                             String::new()
                         } else {
@@ -176,95 +188,177 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     };
     let v = &mut app.restore;
     let snap = &v.snaps[sel].1;
+    let is_image = snap.is_image();
 
-    // Breadcrumb.
-    let mut go: Option<String> = None;
-    ui.horizontal_wrapped(|ui| {
-        if ui.link(RichText::new(&snap.source).strong()).clicked() {
-            go = Some(String::new());
-        }
-        let mut acc = String::new();
-        for part in v.cwd.split('/').filter(|p| !p.is_empty()) {
-            ui.label(">");
-            if !acc.is_empty() {
-                acc.push('/');
-            }
-            acc.push_str(part);
-            if ui.link(part).clicked() {
-                go = Some(acc.clone());
-            }
-        }
-    });
-
-    // Room under the list for "Restore to" (and its folder picker).
-    let below = if app.picker.is_some() { 400.0 } else { 110.0 };
-    let list_h = (ui.available_height() - below).max(120.0);
-    egui::ScrollArea::vertical()
-        .max_height(list_h)
-        .show(ui, |ui| {
+    if let Some(img) = &snap.image {
+        style::card(ui, |ui| {
             ui.set_width(ui.available_width());
-            let mut items: Vec<usize> = v.children.get(&v.cwd).cloned().unwrap_or_default();
-            items.sort_by(|&a, &b| {
-                let (ea, eb) = (&snap.entries[a], &snap.entries[b]);
-                (eb.kind == EntryKind::Dir)
-                    .cmp(&(ea.kind == EntryKind::Dir))
-                    .then_with(|| ea.path.to_lowercase().cmp(&eb.path.to_lowercase()))
-            });
-            if items.is_empty() {
-                ui.weak("(empty)");
-            }
-            for idx in items {
-                let e = &snap.entries[idx];
-                let name = e.path.rsplit('/').next().unwrap_or(&e.path);
-                ui.horizontal(|ui| {
-                    let label = match e.kind {
-                        EntryKind::Dir => format!("{name}/"),
-                        EntryKind::File => name.to_string(),
-                    };
-                    let r = ui.selectable_label(v.pick == e.path, label);
-                    if r.clicked() {
-                        v.pick = e.path.clone();
-                    }
-                    if r.double_clicked() && e.kind == EntryKind::Dir {
-                        go = Some(e.path.clone());
-                    }
-                    r.context_menu(|ui| {
-                        if ui.button("Select for restore").clicked() {
-                            v.pick = e.path.clone();
-                            ui.close();
-                        }
-                        if e.kind == EntryKind::Dir && ui.button("Open").clicked() {
-                            go = Some(e.path.clone());
-                            ui.close();
-                        }
-                        if ui.button("Copy path").clicked() {
-                            ui.ctx().copy_text(e.path.clone());
-                            ui.close();
-                        }
+            style::title(ui, icon::DISC, &format!("Raw partition image of {}", snap.source));
+            if let Some(pi) = &snap.partition {
+                let mut meta = Vec::new();
+                if !pi.label.is_empty() {
+                    meta.push(pi.label.clone());
+                }
+                if !pi.filesystem.is_empty() {
+                    meta.push(pi.filesystem.clone());
+                }
+                if let Some(d) = pi.disk_number {
+                    meta.push(match pi.partition_number {
+                        Some(n) => format!("Disk {d}, Part {n}"),
+                        None => format!("Disk {d}"),
                     });
-                    if e.kind == EntryKind::File {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.weak(format!(
-                                "{}   {}",
-                                time::format((e.mtime_ns.max(0) / 1_000_000_000) as u64),
-                                human_bytes(e.size)
-                            ));
-                        });
-                    }
-                });
+                }
+                if !pi.style.is_empty() && pi.style != "unknown" {
+                    meta.push(pi.style.to_uppercase());
+                }
+                if pi.is_system {
+                    meta.push("System partition".into());
+                }
+                if !meta.is_empty() {
+                    ui.label(RichText::new(meta.join("  ·  ")).color(ACCENT));
+                }
+            }
+            ui.add_space(6.0);
+            ui.label(format!(
+                "Partition size: {}  (block size: {})",
+                human_bytes(img.total_bytes),
+                human_bytes(u64::from(img.block_size))
+            ));
+            ui.label(format!(
+                "Stored blocks: {}  |  Unallocated skipped: {}  |  Excluded zeroed: {} ({} files)  |  Zero blocks skipped: {}",
+                img.blocks.len(),
+                human_bytes(img.unallocated_bytes),
+                human_bytes(img.excluded_bytes),
+                img.excluded_files,
+                human_bytes(img.zero_bytes)
+            ));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Restore below writes a verified raw .img file. To write directly to a non-system \
+                     partition, run \"btu restore <repo> <snapshot> <drive> --to-partition --force\".",
+                )
+                .size(12.5)
+                .color(MUTED),
+            );
+        });
+        ui.add_space(8.0);
+    } else {
+        if let Some(pi) = &snap.partition {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(icon::DISC).color(ACCENT));
+                let mut meta = vec![pi.mount.clone()];
+                if !pi.label.is_empty() {
+                    meta.push(pi.label.clone());
+                }
+                if !pi.filesystem.is_empty() {
+                    meta.push(pi.filesystem.clone());
+                }
+                if let Some(d) = pi.disk_number {
+                    meta.push(match pi.partition_number {
+                        Some(n) => format!("Disk {d}, Part {n}"),
+                        None => format!("Disk {d}"),
+                    });
+                }
+                if !pi.style.is_empty() && pi.style != "unknown" {
+                    meta.push(pi.style.to_uppercase());
+                }
+                ui.label(RichText::new(meta.join(" · ")).size(12.5).color(MUTED));
+            });
+        }
+        // Breadcrumb.
+        let mut go: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui.link(RichText::new(&snap.source).strong()).clicked() {
+                go = Some(String::new());
+            }
+            let mut acc = String::new();
+            for part in v.cwd.split('/').filter(|p| !p.is_empty()) {
+                ui.label(">");
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(part);
+                if ui.link(part).clicked() {
+                    go = Some(acc.clone());
+                }
             }
         });
-    if let Some(g) = go {
-        v.cwd = g.clone();
-        v.pick = g;
+
+        // Room under the list for "Restore to" (and its folder picker).
+        let below = if app.picker.is_some() { 400.0 } else { 110.0 };
+        let list_h = (ui.available_height() - below).max(120.0);
+        egui::ScrollArea::vertical()
+            .max_height(list_h)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let mut items: Vec<usize> = v.children.get(&v.cwd).cloned().unwrap_or_default();
+                items.sort_by(|&a, &b| {
+                    let (ea, eb) = (&snap.entries[a], &snap.entries[b]);
+                    (eb.kind == EntryKind::Dir)
+                        .cmp(&(ea.kind == EntryKind::Dir))
+                        .then_with(|| ea.path.to_lowercase().cmp(&eb.path.to_lowercase()))
+                });
+                if items.is_empty() {
+                    ui.weak("(empty)");
+                }
+                for idx in items {
+                    let e = &snap.entries[idx];
+                    let name = e.path.rsplit('/').next().unwrap_or(&e.path);
+                    ui.horizontal(|ui| {
+                        let label = match e.kind {
+                            EntryKind::Dir => format!("{name}/"),
+                            EntryKind::File => name.to_string(),
+                        };
+                        let r = ui.selectable_label(v.pick == e.path, label);
+                        if r.clicked() {
+                            v.pick = e.path.clone();
+                        }
+                        if r.double_clicked() && e.kind == EntryKind::Dir {
+                            go = Some(e.path.clone());
+                        }
+                        r.context_menu(|ui| {
+                            if ui.button("Select for restore").clicked() {
+                                v.pick = e.path.clone();
+                                ui.close();
+                            }
+                            if e.kind == EntryKind::Dir && ui.button("Open").clicked() {
+                                go = Some(e.path.clone());
+                                ui.close();
+                            }
+                            if ui.button("Copy path").clicked() {
+                                ui.ctx().copy_text(e.path.clone());
+                                ui.close();
+                            }
+                        });
+                        if e.kind == EntryKind::File {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.weak(format!(
+                                    "{}   {}",
+                                    time::format((e.mtime_ns.max(0) / 1_000_000_000) as u64),
+                                    human_bytes(e.size)
+                                ));
+                            });
+                        }
+                    });
+                }
+            });
+        if let Some(g) = go {
+            v.cwd = g.clone();
+            v.pick = g;
+        }
     }
 
     ui.separator();
     ui.horizontal(|ui| {
-        ui.label("Restore to:");
+        ui.label(if is_image { "Restore image to:" } else { "Restore to:" });
         ui.add(
             egui::TextEdit::singleline(&mut v.target)
-                .hint_text("an empty or new folder")
+                .hint_text(if is_image {
+                    "a folder or new .img file"
+                } else {
+                    "an empty or new folder"
+                })
                 .desired_width(340.0),
         );
         picker::button(&mut app.picker, ui, PickTarget::RestoreTarget, &v.target);
@@ -272,7 +366,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if let Some(p) = picker::inline(&mut app.picker, ui, PickTarget::RestoreTarget) {
         v.target = p;
     }
-    let what = if v.pick.is_empty() {
+    let what = if is_image {
+        "image (.img)".to_string()
+    } else if v.pick.is_empty() {
         "everything".to_string()
     } else {
         format!("'{}'", v.pick)
@@ -292,13 +388,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             do_restore = true;
         }
         if ui
-            .add_enabled(!busy, egui::Button::new("Test restore"))
-            .on_hover_text("Restore 50 random files in memory and compare them with the originals")
+            .add_enabled(
+                !busy,
+                egui::Button::new(if is_image { "Verify sample blocks" } else { "Test restore" }),
+            )
+            .on_hover_text(if is_image {
+                "Read and BLAKE3-verify 50 random blocks of this partition image"
+            } else {
+                "Restore 50 random files in memory and compare them with the originals"
+            })
             .clicked()
         {
             do_test = true;
         }
-        if !pick.is_empty() && ui.button("Select everything").clicked() {
+        if !is_image && !pick.is_empty() && ui.button("Select everything").clicked() {
             app.restore.pick.clear();
         }
     });
@@ -323,7 +426,9 @@ pub fn start_restore(app: &mut App, ctx: &egui::Context) -> Result<String, Strin
     let (snap_id, snap) = v.snaps[sel].clone();
     let target = PathBuf::from(v.target.trim());
     let pick = v.pick.clone();
-    let what = if pick.is_empty() {
+    let what = if snap.is_image() {
+        "partition image".to_string()
+    } else if pick.is_empty() {
         "everything".to_string()
     } else {
         format!("'{pick}'")
@@ -331,6 +436,24 @@ pub fn start_restore(app: &mut App, ctx: &egui::Context) -> Result<String, Strin
     app.spawn(ctx, format!("Restoring {what}"), None, move |set, _| {
         let r = (|| {
             let repo = Repo::open(&repo).map_err(|e| e.to_string())?;
+            if snap.is_image() {
+                let (out_path, st) = partition::restore_image_to_file(&repo, &snap, &target, &mut |s| {
+                    set(format!(
+                        "{} blocks ({} written) of {}",
+                        s.blocks,
+                        human_bytes(s.bytes_written),
+                        human_bytes(s.total_bytes)
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+                return Ok(format!(
+                    "Restored partition image {} ({}, {} blocks) to {}",
+                    &snap_id[..8],
+                    human_bytes(st.total_bytes),
+                    st.blocks,
+                    out_path.display()
+                ));
+            }
             let only = (!pick.is_empty()).then_some(pick.as_str());
             let st = restore::restore(&repo, &snap, &target, only, &mut |s, cur| {
                 set(format!(
@@ -378,13 +501,24 @@ pub fn start_test(app: &mut App, ctx: &egui::Context) -> Result<String, String> 
         let r = (|| {
             let repo = Repo::open(&repo).map_err(|e| e.to_string())?;
             let t = testrestore::test_restore(&repo, &snap, Some(50), None, false, &mut |i, n, cur| {
-                set(format!("file {i} of {n}  {cur}"))
+                set(format!(
+                    "{} {i} of {n}  {cur}",
+                    if snap.is_image() { "block" } else { "file" }
+                ))
             })
             .map_err(|e| e.to_string())?;
-            let msg = format!(
-                "Test restore: {} files checked, {} identical, {} changed since the backup, {} no longer on disk",
-                t.checked, t.identical, t.changed_since, t.original_gone
-            );
+            let msg = if snap.is_image() {
+                format!(
+                    "Image block check: {} blocks ({}) verified against BLAKE3 hashes",
+                    t.checked,
+                    human_bytes(t.bytes)
+                )
+            } else {
+                format!(
+                    "Test restore: {} files checked, {} identical, {} changed since the backup, {} no longer on disk",
+                    t.checked, t.identical, t.changed_since, t.original_gone
+                )
+            };
             if t.ok() {
                 Ok(msg)
             } else {

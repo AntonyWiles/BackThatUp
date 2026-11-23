@@ -202,9 +202,7 @@ pub fn prune(
     report.snapshots = snaps.len();
     let mut used: HashSet<ChunkId> = HashSet::new();
     for (_, s) in &snaps {
-        for e in &s.entries {
-            used.extend(e.chunks.iter().copied());
-        }
+        used.extend(s.referenced_chunks());
     }
 
     let mut unused: Vec<ChunkId> = repo
@@ -246,6 +244,8 @@ mod tests {
             host: "PC".into(),
             source: source.into(),
             vss: false,
+            partition: None,
+            image: None,
             files: 0,
             dirs: 0,
             bytes: 0,

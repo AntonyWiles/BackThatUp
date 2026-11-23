@@ -195,12 +195,7 @@ impl App {
                 Err(e) => app.toast(e, false),
             }
         }
-        if let Some(j) = app
-            .cfg
-            .jobs
-            .iter()
-            .find(|j| j.kind == btu_jobs::Kind::Versioned)
-        {
+        if let Some(j) = app.cfg.jobs.iter().find(|j| j.kind.uses_repo()) {
             app.restore.repo = j.destination.clone();
             app.log_repo = j.destination.clone();
         }
@@ -759,7 +754,11 @@ impl App {
                         });
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon::FOLDER).color(AMBER));
+                        ui.label(RichText::new(if job.kind == btu_jobs::Kind::Partition {
+                            icon::DISC
+                        } else {
+                            icon::FOLDER
+                        }).color(AMBER));
                         ui.label(job.sources.join(", "));
                         ui.label(RichText::new(icon::FORWARD).color(MUTED));
                         ui.label(RichText::new(icon::DRIVE).color(ACCENT));
@@ -864,7 +863,7 @@ impl App {
             .cfg
             .jobs
             .iter()
-            .filter(|j| j.kind == btu_jobs::Kind::Versioned)
+            .filter(|j| j.kind.uses_repo())
             .map(|j| j.destination.clone())
             .collect();
         if !repos.is_empty() {

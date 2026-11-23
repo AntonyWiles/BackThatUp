@@ -300,6 +300,9 @@ fn skipped_paths_and_types_are_left_out() {
         test_restore: 0,
         verify: false,
         full_verify_days: 0,
+        compression: None,
+        partition_mode: btu_jobs::PartitionMode::Image,
+        image_all_sectors: false,
         vss: btu_jobs::Vss::Off,
         enabled: true,
         catch_up: true,
@@ -364,6 +367,9 @@ fn saved_jobs_run_and_record_history() {
         test_restore: 5,
         verify: false,
         full_verify_days: 0,
+        compression: None,
+        partition_mode: btu_jobs::PartitionMode::Image,
+        image_all_sectors: false,
         vss: btu_jobs::Vss::Off,
         enabled: true,
         catch_up: true,
@@ -456,6 +462,9 @@ fn the_shared_skip_list_applies_to_jobs_that_use_it() {
         test_restore: 0,
         verify: false,
         full_verify_days: 0,
+        compression: None,
+        partition_mode: btu_jobs::PartitionMode::Image,
+        image_all_sectors: false,
         vss: btu_jobs::Vss::Off,
         enabled: true,
         catch_up: true,
@@ -554,6 +563,9 @@ fn verify_job(t: &TempDir, name: &str, verify: bool, full_days: u32) -> Job {
         test_restore: 0,
         verify,
         full_verify_days: full_days,
+        compression: None,
+        partition_mode: btu_jobs::PartitionMode::Image,
+        image_all_sectors: false,
         vss: btu_jobs::Vss::Off,
         enabled: true,
         catch_up: true,
@@ -728,6 +740,9 @@ fn plain_job(name: &str, kind: Kind, sources: &[&Path], dest: &Path) -> Job {
         test_restore: 0,
         verify: false,
         full_verify_days: 0,
+        compression: None,
+        partition_mode: btu_jobs::PartitionMode::Image,
+        image_all_sectors: false,
         vss: btu_jobs::Vss::Off,
         enabled: true,
         catch_up: true,
@@ -1023,4 +1038,82 @@ fn validate_rules_for_folders_and_update() {
     assert!(plain_job("u", Kind::Update, &[&x], &dest).validate().is_ok());
     assert!(plain_job("u", Kind::Update, &[&x], &x.join("in")).validate().is_err());
     assert!(Kind::Folders.keeps_versions() && !Kind::Update.keeps_versions());
+    assert!(Kind::Partition.keeps_versions() && Kind::Partition.uses_repo() && Kind::Partition.one_source());
+}
+
+#[test]
+fn partition_job_validation_and_options() {
+    use btu_core::Compression;
+    use btu_jobs::{PARTITION_DEFAULT_EXCLUDES, PartitionMode, Vss};
+
+    let base = || Job {
+        name: "sys".into(),
+        kind: Kind::Partition,
+        sources: vec![r"C:\".into()],
+        destination: r"D:\Backups\C-Part".into(),
+        skip: Vec::new(),
+        skip_types: Vec::new(),
+        exclude: PARTITION_DEFAULT_EXCLUDES.iter().map(|s| s.to_string()).collect(),
+        max_size: None,
+        schedule: Schedule::Manual,
+        watch: false,
+        retention: Retention::default(),
+        keep_deleted: true,
+        undo_days: 0,
+        conflict: Conflict::KeepBoth,
+        check_copies: false,
+        test_restore: 20,
+        verify: true,
+        full_verify_days: 30,
+        compression: Some(Compression::Fast),
+        partition_mode: PartitionMode::Image,
+        image_all_sectors: false,
+        vss: Vss::Require,
+        enabled: true,
+        catch_up: true,
+        skip_on_battery: false,
+        shared_skip: true,
+    };
+
+    assert!(base().validate().is_ok());
+
+    // Must be a partition root, not a subfolder.
+    let mut sub = base();
+    sub.sources = vec![r"C:\Users".into()];
+    assert!(sub.validate().unwrap_err().contains("not a partition root"));
+
+    // Must be exactly one partition.
+    let mut two = base();
+    two.sources = vec![r"C:\".into(), r"E:\".into()];
+    assert!(two.validate().unwrap_err().contains("exactly one partition"));
+
+    // Destination cannot be on the same partition.
+    let mut same = base();
+    same.destination = r"C:\Backups".into();
+    assert!(same.validate().unwrap_err().contains("same partition"));
+
+    // VSS is mandatory.
+    for bad_vss in [Vss::Auto, Vss::Off] {
+        let mut j = base();
+        j.vss = bad_vss;
+        assert!(j.validate().unwrap_err().contains("Volume Shadow Copy"));
+    }
+
+    // Watch is disallowed for whole partitions.
+    let mut watched = base();
+    watched.watch = true;
+    assert!(watched.validate().unwrap_err().contains("not on every file change"));
+
+    // Serde round-trip keeps defaults omitted and non-defaults intact.
+    let mut j = base();
+    j.partition_mode = PartitionMode::Files;
+    j.image_all_sectors = true;
+    j.compression = Some(Compression::Max);
+    let json = serde_json::to_string(&j).unwrap();
+    assert!(json.contains(r#""kind":"partition""#), "{json}");
+    assert!(json.contains(r#""partition_mode":"files""#), "{json}");
+    assert!(json.contains(r#""image_all_sectors":true"#), "{json}");
+    assert!(json.contains(r#""compression":"max""#), "{json}");
+    let back: Job = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, j);
 }

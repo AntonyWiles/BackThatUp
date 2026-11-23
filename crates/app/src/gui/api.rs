@@ -195,7 +195,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "state", "tab tab=dashboard|jobs|skip|schedule|restore|map|clean|log|settings", "reload",
             "settings_set always_admin=", "service action=install|uninstall|start|stop", "banner_close",
             "run_job name=", "run_all", "job_toggle name=",
-            "editor_open [name=] [section=]", "editor_set <field>=... (name kind sources skip skip_types destination exclude max_size schedule watch catch_up skip_on_battery shared_skip section keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly keep_deleted undo_days conflict check_copies test_restore verify full_verify_days vss enabled folder picked show_hidden only_backed_up filter)", "files_pane",
+            "editor_open [name=] [section=]", "editor_set <field>=... (name kind sources skip skip_types destination exclude max_size schedule watch catch_up skip_on_battery shared_skip section keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly keep_deleted undo_days conflict check_copies test_restore verify full_verify_days compression partition_mode image_all_sectors vss enabled folder picked show_hidden only_backed_up filter)", "files_pane",
             "type_scan", "shared_scan", "shared_set [types=] [exclude=] [paths=] [max_size=]",
             "drop_files paths=",
             "editor_save", "editor_cancel", "editor_delete",
@@ -603,6 +603,10 @@ fn state(app: &App) -> Value {
                 "skip": j.skip,
                 "skip_types": j.skip_types,
                 "destination": j.destination,
+                "compression": j.compression.map(btu_core::Compression::as_str),
+                "partition_mode": j.partition_mode.as_str(),
+                "image_all_sectors": j.image_all_sectors,
+                "vss": j.vss.as_str(),
                 "health": health,
                 "last": app.state.last.get(&j.name).map(|r| json!({"ok": r.ok, "summary": r.summary, "finished": r.finished, "warnings": r.warnings, "unreadable": r.unreadable})),
             })
@@ -618,6 +622,8 @@ fn state(app: &App) -> Value {
         "snapshots": r.snaps.iter().map(|(id, s)| json!({
             "id": id, "time": btu_core::time::format(s.time), "source": s.source,
             "files": s.files, "bytes": s.bytes, "skipped": s.errors.len(),
+            "is_partition": s.is_partition(), "is_image": s.is_image(),
+            "blocks": s.image.as_ref().map(|i| i.blocks.len()),
         })).collect::<Vec<_>>(),
         "selected": r.selected,
         "cwd": r.cwd,

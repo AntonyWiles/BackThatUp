@@ -48,9 +48,7 @@ pub fn verify(
         Ok(snaps) => {
             report.snapshots = snaps.len();
             for (_, s) in &snaps {
-                for e in &s.entries {
-                    referenced.extend(e.chunks.iter().copied());
-                }
+                referenced.extend(s.referenced_chunks());
             }
         }
         Err(e) => report.bad_snapshots.push(e.to_string()),
