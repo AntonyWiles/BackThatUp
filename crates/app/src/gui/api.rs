@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{App, Tab, clean, editor, job_health, map, menu, now_secs, restore};
+use super::{App, Tab, clean, commander, editor, job_health, map, menu, now_secs, restore};
 
 pub struct Request {
     body: Value,
@@ -206,6 +206,8 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "menu path= action=open|reveal|copy|map|skip|unskip", "menu job= action=run|edit|toggle|open_dest", "menu_items path=",
             "clean_scan", "clean_select id= on=", "clean_delete confirm=true",
             "log_show repo=", "agent on=",
+            "commander_open [path=]", "commander_rows", "commander_select paths=[...]",
+            "commander_act action=backup|new_job|add_to|exclude|include|run|edit|restore [job=] [paths=[...]]",
             "cancel", "wait [timeout_ms=]", "screenshot path=", "quit",
             "picker_open [path=]", "picker_close", "bench_frames [n=60]",
         ])),
@@ -234,6 +236,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
         "tab" => {
             app.tab = match arg_str(body, "tab")? {
                 "dashboard" => Tab::Dashboard,
+                "commander" => Tab::Commander,
                 "jobs" => Tab::Jobs,
                 "skip" => Tab::Skip,
                 "schedule" => Tab::Schedule,
@@ -486,6 +489,25 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             };
             menu::apply(app, ctx, r).map(Value::from)
         }
+        "commander_open" => {
+            app.tab = Tab::Commander;
+            let to = body.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string);
+            commander::apply(app, ctx, commander::Act::Navigate(to))?;
+            Ok(json!(app.commander.folder))
+        }
+        "commander_rows" => Ok(commander::rows_json(app)),
+        "commander_select" => {
+            app.commander.selected = match arg(body, "paths")? {
+                Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+                Value::String(p) => p.split('|').map(str::to_string).collect(),
+                _ => return Err("'paths' must be a list".into()),
+            };
+            Ok(json!(app.commander.selected))
+        }
+        "commander_act" => {
+            let act = commander::parse_act(body)?;
+            commander::apply(app, ctx, act).map(Value::from)
+        }
         "menu_items" => {
             let path = arg_str(body, "path")?;
             let dir = std::path::Path::new(path).is_dir();
@@ -561,6 +583,7 @@ fn state(app: &App) -> Value {
     let now = now_secs();
     let tab = match app.tab {
         Tab::Dashboard => "dashboard",
+        Tab::Commander => "commander",
         Tab::Jobs => "jobs",
         Tab::Skip => "skip",
         Tab::Schedule => "schedule",

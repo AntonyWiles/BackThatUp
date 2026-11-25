@@ -457,6 +457,94 @@ fn mirror_job_copies_exactly_and_keeps_deleted_files_aside() {
     );
 }
 
+/// The commander row for `name` in the open folder.
+fn cmd_row(w: &Win, name: &str) -> Value {
+    let rows = w.ok("commander_rows", json!({}));
+    rows["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == json!(name))
+        .cloned()
+        .unwrap_or_else(|| panic!("no row {name} in {rows}"))
+}
+
+#[test]
+fn backup_commander_shows_every_job_together_and_acts_on_the_selection() {
+    let w = Win::open("commander");
+    let docs = w.path("data").join("docs");
+    let photos = w.path("data").join("photos");
+    let other = w.path("data").join("other");
+    make_source(&docs);
+    write(&photos.join("p.jpg"), b"photo");
+    write(&other.join("o.txt"), b"other");
+    let s = |p: &Path| p.to_string_lossy().to_string();
+    w.add_job("Docs", "folders", &docs, &w.path("dest").join("docs"), json!({}));
+    w.add_job("Photos", "mirror", &photos, &w.path("dest").join("photos"), json!({}));
+
+    // Every folder under data, with the jobs that cover it.
+    w.ok("commander_open", json!({ "path": s(&w.path("data")) }));
+    assert_eq!(w.state()["tab"], json!("commander"));
+    let d = cmd_row(&w, "docs");
+    assert_eq!(d["status"], json!("Backed"));
+    assert_eq!(d["jobs"], json!(["Docs"]));
+    assert!(d["word"].as_str().unwrap().contains("never ran"), "{d}");
+    assert_eq!(cmd_row(&w, "other")["status"], json!("None"));
+    // The parent holds two jobs' folders: partly backed up, by both.
+    w.ok("commander_open", json!({ "path": s(&w.path("")) }));
+    let data = cmd_row(&w, "data");
+    assert_eq!(data["status"], json!("Partly"));
+    assert_eq!(data["hits"].as_array().unwrap().len(), 2);
+
+    // Nothing covers 'other' yet, so it can't be backed up now.
+    let e = w.err("commander_act", json!({ "action": "backup", "paths": [s(&other)] }));
+    assert!(e.contains("No job"), "{e}");
+
+    // Back up two folders at once: both jobs run.
+    let m = w.ok("commander_act", json!({ "action": "backup", "paths": [s(&docs), s(&photos)] }));
+    assert!(m.as_str().unwrap().contains("Docs") && m.as_str().unwrap().contains("Photos"), "{m}");
+    w.wait_ok();
+    w.ok("commander_open", json!({ "path": s(&docs) }));
+    let a = cmd_row(&w, "a.txt");
+    assert_eq!((a["status"].clone(), a["word"].clone()), (json!("Backed"), json!("Backed up")), "{a}");
+    assert!(a["last"].as_u64().is_some());
+    // Mirrored files are found in the destination.
+    w.ok("commander_open", json!({ "path": s(&photos) }));
+    assert_eq!(cmd_row(&w, "p.jpg")["word"], json!("Backed up"));
+
+    // Exclude a folder from Docs: saved at once, and shown as excluded.
+    w.ok("commander_act", json!({ "action": "exclude", "job": "Docs", "paths": [s(&docs.join("sub"))] }));
+    let saved = w.config_on_disk()["jobs"][0]["skip"].clone();
+    assert!(saved.as_array().unwrap().iter().any(|p| p == &json!(s(&docs.join("sub")))), "{saved}");
+    w.ok("commander_open", json!({ "path": s(&docs) }));
+    let sub = cmd_row(&w, "sub");
+    assert_eq!(sub["status"], json!("Excluded"));
+    assert_eq!(sub["hits"][0]["cover"], json!("Unticked"));
+    assert_eq!(cmd_row(&w, "a.txt")["status"], json!("Backed"));
+    w.ok("commander_act", json!({ "action": "include", "job": "Docs", "paths": [s(&docs.join("sub"))] }));
+    assert_eq!(cmd_row(&w, "sub")["status"], json!("Backed"));
+    // Excluding everything a job has is refused.
+    assert!(w.err("commander_act", json!({ "action": "exclude", "job": "Docs", "paths": [s(&docs)] })).contains("everything"));
+
+    // Add 'other' to Docs: covered, but not in a run yet.
+    w.ok("commander_act", json!({ "action": "add_to", "job": "Docs", "paths": [s(&other)] }));
+    assert_eq!(w.job("Docs")["sources"].as_array().unwrap().len(), 2);
+    w.ok("commander_open", json!({ "path": s(&w.path("data")) }));
+    let o = cmd_row(&w, "other");
+    assert_eq!(o["status"], json!("Backed"));
+    assert!(o["word"].as_str().unwrap().contains("added after"), "{o}");
+    // A mirror backs up one folder only.
+    assert!(w.err("commander_act", json!({ "action": "add_to", "job": "Photos", "paths": [s(&other)] })).contains("one folder"));
+
+    // A new job from a selection opens the editor with it ticked.
+    let m = w.ok("commander_act", json!({ "action": "new_job", "paths": [s(&other)] }));
+    assert!(m.as_str().unwrap().contains("new job"), "{m}");
+    let st = w.state();
+    assert_eq!(st["tab"], json!("jobs"));
+    assert_eq!(st["editor"]["name"], json!("other"));
+    assert_eq!(st["editor"]["sources"], json!([s(&other)]));
+}
+
 #[test]
 fn job_list_menu_runs_edits_and_toggles_jobs() {
     let w = Win::open("jobmenu");

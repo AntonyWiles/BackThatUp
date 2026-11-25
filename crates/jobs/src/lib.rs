@@ -8,6 +8,7 @@
 //! - [`typescan`]: how many files and bytes of each file type a folder holds.
 
 pub mod config;
+pub mod coverage;
 pub mod folders;
 pub mod fsutil;
 pub mod mirror;

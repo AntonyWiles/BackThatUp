@@ -4,6 +4,7 @@
 mod api;
 mod calendar;
 mod clean;
+mod commander;
 mod details;
 mod editor;
 mod files;
@@ -58,6 +59,7 @@ pub fn run(store: Store, api: bool) -> Result<(), String> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Dashboard,
+    Commander,
     Jobs,
     Skip,
     Schedule,
@@ -127,6 +129,8 @@ pub struct App {
     shared: skiplist::View,
     /// The Settings tab and the administrator banner.
     prefs: prefs::View,
+    /// The Explorer-style view of every job together.
+    commander: commander::View,
 }
 
 /// How expensive drawing is, for the control API.
@@ -187,6 +191,7 @@ impl App {
             drops: Vec::new(),
             shared: skiplist::View::default(),
             prefs: prefs::View::default(),
+            commander: commander::View::default(),
         };
         app.reload();
         if api {
@@ -485,6 +490,7 @@ impl App {
 
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Dashboard => self.dashboard(ui, &ctx),
+            Tab::Commander => commander::show(self, ui, &ctx),
             Tab::Jobs => editor::show(self, ui, &ctx),
             Tab::Skip => skiplist::show(self, ui, &ctx),
             Tab::Schedule => calendar::show(self, ui, &ctx),
@@ -526,6 +532,7 @@ impl App {
                 ui.add_space(16.0);
                 for (t, ic, label) in [
                     (Tab::Dashboard, icon::HOME, "Home"),
+                    (Tab::Commander, icon::SHIELD, "Backup commander"),
                     (Tab::Jobs, icon::LIBRARY, "Jobs"),
                     (Tab::Skip, icon::BLOCK, "Shared exclusions"),
                     (Tab::Schedule, icon::CALENDAR, "Schedule"),

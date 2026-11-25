@@ -480,6 +480,37 @@ pub fn open(app: &mut App, name: Option<&str>) {
     app.editor = Some(Editor::new(job));
 }
 
+/// Open the Jobs tab on a new job that backs up `paths` (from the backup
+/// commander). Files and folders are ticked; the job is named after the
+/// first one.
+pub fn open_new_with(app: &mut App, paths: &[String]) -> Result<String, String> {
+    open(app, None);
+    let Some(ed) = app.editor.as_mut().filter(|ed| ed.is_new() && ed.switch_to.is_none()) else {
+        return Err("Save or discard the job that is open first".into());
+    };
+    ed.sel = Selection::default();
+    for p in paths {
+        ed.tick(p, true);
+    }
+    if ed.name.trim().is_empty()
+        && let Some(first) = paths.first()
+    {
+        let p = std::path::Path::new(first);
+        ed.name = match p.file_name() {
+            Some(n) => n.to_string_lossy().into_owned(),
+            None => format!("Drive {}", first.trim_end_matches(['\\', ':'])),
+        };
+    }
+    ed.tree.reveal(&ed.sel);
+    ed.details.folder = ed.sel.sources.first().cloned();
+    ed.tree.selected = ed.details.folder.clone();
+    ed.section = Section::Type;
+    Ok(format!(
+        "new job for {}: pick the type of backup and where it goes, then save",
+        if paths.len() == 1 { paths[0].clone() } else { format!("{} items", paths.len()) }
+    ))
+}
+
 /// Open a job straight at one section.
 pub fn open_at(app: &mut App, name: &str, section: Section) {
     open(app, Some(name));

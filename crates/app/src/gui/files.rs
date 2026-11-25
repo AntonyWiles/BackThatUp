@@ -350,7 +350,7 @@ impl Tree {
 }
 
 /// A small open/closed triangle.
-fn arrow(ui: &mut egui::Ui, open: bool) -> egui::Response {
+pub(super) fn arrow(ui: &mut egui::Ui, open: bool) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
     let c = r.center();
     let s = 4.5;

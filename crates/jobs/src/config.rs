@@ -503,7 +503,7 @@ impl SkipList {
 
     /// Add the list to `ig`, for the backup source `source`: the paths
     /// inside it become rules anchored to it, as a job's own skips do.
-    fn add_to(&self, ig: &mut Ignore, source: &str) -> btu_core::Result<()> {
+    pub fn add_to(&self, ig: &mut Ignore, source: &str) -> btu_core::Result<()> {
         for t in &self.types {
             ig.add_type(t)?;
         }
@@ -542,6 +542,10 @@ pub struct RunRecord {
     /// counts as ok, but they are missing from the backup.
     #[serde(default)]
     pub unreadable: u64,
+    /// The job's sources when it ran, so a folder added to the job since
+    /// isn't taken for backed up. Empty in records from before this existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -136,7 +136,8 @@ edit in the middle of a large file stores roughly one new chunk.
    saved in `%ProgramData%\BackThatUp\config.json`; `btu agent` runs them on
    schedule and when watched folders change. (The NTFS change journal for
    faster change detection is still to do.)
-6. **GUI** *(done)*: home page (job health, run now), job editor in
+6. **GUI** *(done)*: home page (job health, run now), Backup commander
+   (every drive, folder and file with all jobs' backup status), job editor in
    sections (destination, files, skip, schedule, options), the shared skip
    list, a week view of every job's schedule, folder picker, restore browser
    (restore, test restore, verify), PC map tree list, log viewer, and a
@@ -320,6 +321,36 @@ Temp files and update downloads newer than a day, and logs newer than a week,
 are not offered (`--min-age HOURS` changes that). The recycle bin is never
 ticked by default in the window.
 
+**Backup commander** (second item in the window's menu) shows every drive,
+folder and file in an Explorer-style view, with what all the jobs together
+do with each one: a folder tree on the left, the open folder's contents in
+the middle, and the selected item's details on the right. Each row has a
+status mark and columns for the backup status, the jobs that back it up,
+when that last happened and where it went:
+
+| Mark | Meaning |
+|---|---|
+| green dot | backed up, by an enabled job whose last run went well |
+| blue ring | partly backed up (a job backs up something inside it, or leaves part of it out) |
+| amber dot | needs a look: changed since the last backup, the job is overdue or never ran, or the folder was added to the job after its last run |
+| red dot | the job that backs it up failed last time |
+| crossed ring | inside a job's folders, but unticked, left out by a rule, or on the shared exclusions |
+| empty ring | not backed up |
+
+The details pane lists every job that has a say about the item: how it
+treats it, the job's health, source and destination, last good run, last
+run and its result, last full check of the repository, schedule and next
+run, and, for plain-copy jobs, where the backed-up copy is. Filter the list
+to *Not backed up*, *Backed up* or *Needs a look*. Select with click,
+Ctrl+click and Shift+click, and right-click to: back up now (runs every job
+that covers the selection), make a new job from it, add it to a job,
+exclude it from a job or include it again, run or edit one job, restore it
+or open the backed-up copy, plus Open, Show in Explorer, Copy path, Map this
+folder and Leave out of every backup. Changes to jobs are saved at once.
+The status comes from the job definitions and the run history (each run
+now records the sources it covered), so it is instant for any folder; it
+does not open the backups themselves.
+
 The window:
 
 ```
@@ -332,6 +363,9 @@ btu ctl editor_open name=docs section=exclusions
 btu ctl shared_set types=iso,tmp exclude=node_modules/ max_size=4GiB
 btu ctl drop_files paths=C:\Users\me\Downloads   as if dropped from Explorer
 btu ctl restore_open repo=E:\Backups\repo
+btu ctl commander_open path=C:\Users\me   the Backup commander, at a folder
+btu ctl commander_rows                  its rows: status, jobs, last backup (JSON)
+btu ctl commander_act action=backup paths=C:\Users\me\Documents
 btu ctl screenshot path=D:\shot.png
 ```
 

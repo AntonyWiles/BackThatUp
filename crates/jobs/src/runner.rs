@@ -36,6 +36,7 @@ pub fn run_job(store: &Store, job: &Job, progress: Progress) -> RunRecord {
         summary,
         warnings,
         unreadable,
+        sources: job.sources.clone(),
     };
     if let Err(e) = store.record(&job.name, rec.clone()) {
         progress(&format!("could not save run history: {e}"));
