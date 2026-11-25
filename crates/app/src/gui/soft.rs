@@ -131,6 +131,10 @@ impl Soft {
         let mut raw = win.state.take_egui_input(&win.window);
         raw.viewports = std::iter::once((ViewportId::ROOT, self.info.clone())).collect();
         self.info.events.clear();
+        if let Some(ev) = app.take_injected() {
+            raw.events.extend(ev);
+            self.ctx.request_repaint();
+        }
 
         let frame_ms = self.frame_ms;
         let out = self.ctx.run_ui(raw, |ui| app.frame(ui, frame_ms));

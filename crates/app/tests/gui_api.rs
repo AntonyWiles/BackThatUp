@@ -133,7 +133,9 @@ impl Win {
         s.set_read_timeout(Some(Duration::from_secs(600))).unwrap();
         writeln!(s, "{body}").unwrap();
         let mut line = String::new();
-        BufReader::new(s).read_line(&mut line).unwrap();
+        if let Err(e) = BufReader::new(s).read_line(&mut line) {
+            panic!("no answer to {body}: {e}");
+        }
         serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad reply {line:?}: {e}"))
     }
 
@@ -224,6 +226,10 @@ impl Win {
 
 impl Drop for Win {
     fn drop(&mut self) {
+        if let Ok(Some(st)) = self.child.try_wait() {
+            eprintln!("the window had already exited: {st}");
+            return;
+        }
         let _ = self.call("quit", json!({}));
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -543,6 +549,55 @@ fn backup_commander_shows_every_job_together_and_acts_on_the_selection() {
     assert_eq!(st["tab"], json!("jobs"));
     assert_eq!(st["editor"]["name"], json!("other"));
     assert_eq!(st["editor"]["sources"], json!([s(&other)]));
+}
+
+#[test]
+fn backup_commander_keyboard_and_folders_changed_since_backup() {
+    let w = Win::open("cmdkeys");
+    let photos = w.path("data").join("photos");
+    write(&photos.join("deep").join("p.jpg"), b"photo");
+    write(&w.path("data").join("z.txt"), b"z");
+    let s = |p: &Path| p.to_string_lossy().to_string();
+    w.add_job("Photos", "mirror", &photos, &w.path("dest").join("photos"), json!({}));
+    w.ok("menu", json!({ "job": "Photos", "action": "run" }));
+    w.wait_ok();
+
+    // The keyboard: down moves the cursor, Enter opens, Backspace comes
+    // back up with the folder we left selected.
+    w.ok("commander_open", json!({ "path": s(&w.path("data")) }));
+    let k = w.ok("commander_key", json!({ "key": "down" }));
+    assert_eq!(k["cursor"], json!(s(&photos)), "{k}");
+    let k = w.ok("commander_key", json!({ "key": "down", "shift": true }));
+    assert_eq!(k["selected"].as_array().unwrap().len(), 2, "{k}");
+    w.ok("commander_key", json!({ "key": "home" }));
+    let k = w.ok("commander_key", json!({ "key": "enter" }));
+    assert_eq!(k["folder"], json!(s(&photos)), "{k}");
+    let k = w.ok("commander_key", json!({ "key": "backspace" }));
+    assert_eq!(k["folder"], json!(s(&w.path("data"))), "{k}");
+    assert_eq!(k["selected"], json!([s(&photos)]), "{k}");
+    let k = w.ok("commander_key", json!({ "key": "back" }));
+    assert_eq!(k["folder"], json!(s(&photos)), "{k}");
+    assert!(w.err("commander_key", json!({ "key": "f13" })).contains("no commander key"));
+
+    // A folder is fine until a file deep inside it is written after the run.
+    w.ok("commander_open", json!({ "path": s(&w.path("data")) }));
+    let p = cmd_row(&w, "photos");
+    assert_eq!(p["word"], json!("Backed up"), "{p}");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write(&photos.join("deep").join("new.jpg"), b"new");
+    // Folders are looked through again every half minute, or on F5.
+    w.ok("commander_key", json!({ "key": "f5" }));
+    let mut row = Value::Null;
+    for _ in 0..50 {
+        row = cmd_row(&w, "photos");
+        if row["changed"].is_string() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(row["word"], json!("Changed since last backup"), "{row}");
+    assert!(row["changed"].as_str().unwrap().ends_with("new.jpg"), "{row}");
+    assert_eq!(row["attention"], json!(true));
 }
 
 #[test]

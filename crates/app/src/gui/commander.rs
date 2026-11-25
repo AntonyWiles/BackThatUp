@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use btu_core::time;
@@ -68,6 +69,11 @@ pub struct Look {
     pub last: Option<u64>,
     /// Enabled jobs that back it up (indexes into the jobs).
     pub jobs: Vec<usize>,
+    /// The job whose run the look comes from, and when that run started:
+    /// a folder is checked for files written since.
+    pub since: Option<(usize, u64)>,
+    /// A file in this folder written after that run started.
+    pub changed: Option<String>,
 }
 
 pub struct Row {
@@ -93,6 +99,49 @@ pub enum Act {
     Path(String, PathAct),
 }
 
+/// A key press in the list (when nothing is being typed).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Nav {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    /// Enter: open the folder or file under the cursor.
+    Open,
+    /// Backspace or Alt+Up.
+    Parent,
+    /// Alt+Left.
+    Back,
+    /// Ctrl+A.
+    All,
+    /// Escape.
+    Clear,
+    /// F5: read the folders again and look through them again.
+    Refresh,
+}
+
+impl Nav {
+    pub fn parse(s: &str) -> Option<Nav> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "up" => Nav::Up,
+            "down" => Nav::Down,
+            "pageup" => Nav::PageUp,
+            "pagedown" => Nav::PageDown,
+            "home" => Nav::Home,
+            "end" => Nav::End,
+            "enter" | "open" => Nav::Open,
+            "backspace" | "parent" => Nav::Parent,
+            "back" => Nav::Back,
+            "all" => Nav::All,
+            "escape" | "clear" => Nav::Clear,
+            "f5" | "refresh" => Nav::Refresh,
+            _ => return None,
+        })
+    }
+}
+
 /// A folder read from disk (`None`: the drives), and when.
 type Listing = (Option<String>, Result<Vec<Entry>, String>, Instant);
 
@@ -105,6 +154,13 @@ pub struct View {
     /// Selected rows (full paths).
     pub selected: Vec<String>,
     anchor: Option<String>,
+    /// The row the keyboard moves from (the last one clicked or moved to).
+    pub cursor: Option<String>,
+    /// Bring this row into view on the next frame.
+    scroll_to: Option<String>,
+    /// The list's scroll position and how many rows fit, last frame.
+    list_off: f32,
+    page: usize,
     pub sort: Sort,
     pub descending: bool,
     pub show: Show,
@@ -118,7 +174,8 @@ pub struct View {
     drives: Vec<drives::Drive>,
     listing: Option<Listing>,
     /// The coverage of the job file it was built from.
-    cov: Option<(String, Coverage)>,
+    cov: Option<(String, Arc<Coverage>)>,
+    changes: Changes,
     scroll_tree: bool,
 }
 
@@ -131,6 +188,10 @@ impl Default for View {
             path_edit_for: None,
             selected: Vec::new(),
             anchor: None,
+            cursor: None,
+            scroll_to: None,
+            list_off: 0.0,
+            page: 10,
             sort: Sort::Name,
             descending: false,
             show: Show::All,
@@ -143,6 +204,7 @@ impl Default for View {
             drives: Vec::new(),
             listing: None,
             cov: None,
+            changes: Changes::default(),
             scroll_tree: false,
         }
     }
@@ -240,6 +302,8 @@ pub fn look(cfg: &Config, state: &State, cov: &Coverage, hits: &[Hit], e: &Entry
         attention: false,
         last,
         jobs: jobs.clone(),
+        since: None,
+        changed: None,
     };
     match status {
         Status::None => return quiet("Not backed up"),
@@ -263,6 +327,8 @@ pub fn look(cfg: &Config, state: &State, cov: &Coverage, hits: &[Hit], e: &Entry
         attention: true,
         last,
         jobs: jobs.clone(),
+        since: None,
+        changed: None,
     };
     let Some(b) = best else { return quiet(base) };
     let job = &cfg.jobs[b];
@@ -290,6 +356,151 @@ pub fn look(cfg: &Config, state: &State, cov: &Coverage, hits: &[Hit], e: &Entry
         attention: false,
         last,
         jobs,
+        since: e.dir.then_some((b, ok.started)),
+        changed: None,
+    }
+}
+
+impl Look {
+    /// A folder with a file written since its last backup started.
+    fn mark_changed(&mut self, file: String) {
+        self.color = AMBER;
+        self.word = "Changed since last backup".into();
+        self.attention = true;
+        self.changed = Some(file);
+    }
+}
+
+/// What a look through a folder found.
+#[derive(Clone, Debug, PartialEq)]
+enum Found {
+    /// This file was written after the run started.
+    Newer(String),
+    Clean,
+    /// Too big to look through all of it.
+    TooMany,
+}
+
+/// The most files and folders one look goes through.
+const LOOK_BUDGET: usize = 50_000;
+/// How long an answer holds before the folder is looked at again.
+const LOOK_FOR: Duration = Duration::from_secs(30);
+
+/// Walk `dir` for a file job `job` backs up that was written after `since`.
+/// Skips what the job leaves out.
+fn find_newer(cov: &Coverage, job: usize, dir: &str, since: u64) -> Found {
+    let backs_up = |p: &str, is_dir: bool| {
+        cov.hits(p, is_dir, 0)
+            .iter()
+            .any(|h| h.job == job && h.cover.backs_up())
+    };
+    let mut todo = vec![dir.to_string()];
+    let mut seen = 0usize;
+    while let Some(d) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > LOOK_BUDGET {
+                return Found::TooMany;
+            }
+            let Ok(md) = e.metadata() else { continue };
+            let full = norm(&e.path().to_string_lossy());
+            if md.is_dir() {
+                if backs_up(&full, true) {
+                    todo.push(full);
+                }
+                continue;
+            }
+            let modified = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            if modified > since && backs_up(&full, false) {
+                return Found::Newer(full);
+            }
+        }
+    }
+    Found::Clean
+}
+
+/// A folder to look through: generation, folder, job, run start, rules.
+type Ask = (u64, String, usize, u64, Arc<Coverage>, egui::Context);
+/// What came back: generation, (folder key, job, run start), the answer.
+type Answer = (u64, (String, usize, u64), Found);
+
+/// Looks through backed-up folders on a thread of its own, one at a time.
+#[derive(Default)]
+struct Changes {
+    tx: Option<mpsc::Sender<Ask>>,
+    rx: Option<mpsc::Receiver<Answer>>,
+    /// Bumped when the answers are dropped, so late ones are ignored.
+    generation: u64,
+    /// By folder key, job and run start: the answer (None while looking).
+    found: HashMap<(String, usize, u64), (Option<Found>, Instant)>,
+}
+
+impl Changes {
+    fn start(&mut self) {
+        let (tx, rx) = mpsc::channel::<Ask>();
+        let (btx, brx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("commander-changes".into())
+            .spawn(move || {
+                while let Ok((g, dir, job, since, cov, ctx)) = rx.recv() {
+                    let f = find_newer(&cov, job, &dir, since);
+                    if btx.send((g, (key(&dir), job, since), f)).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            })
+            .ok();
+        self.tx = Some(tx);
+        self.rx = Some(brx);
+    }
+
+    /// Forget every answer (the folders or the rules changed).
+    fn clear(&mut self) {
+        self.found.clear();
+        self.generation += 1;
+    }
+
+    /// The answer for this folder so far; asks for one when there is none
+    /// or it is old.
+    fn get(&mut self, dir: &str, job: usize, since: u64, cov: &Arc<Coverage>, ctx: &egui::Context) -> Option<Found> {
+        if let Some(rx) = &self.rx {
+            for (g, k, f) in rx.try_iter() {
+                if g == self.generation {
+                    self.found.insert(k, (Some(f), Instant::now()));
+                }
+            }
+        }
+        let k = (key(dir), job, since);
+        match self.found.get(&k) {
+            Some((None, _)) => return None,
+            Some((Some(f), at)) if at.elapsed() < LOOK_FOR => return Some(f.clone()),
+            _ => {}
+        }
+        if self.tx.is_none() {
+            self.start();
+        }
+        let old = self.found.get(&k).and_then(|x| x.0.clone());
+        if let Some(tx) = &self.tx
+            && tx.send((self.generation, dir.to_string(), job, since, cov.clone(), ctx.clone())).is_ok()
+        {
+            // Keep showing the old answer while looking again.
+            match old {
+                Some(f) => {
+                    self.found.insert(k, (Some(f.clone()), Instant::now()));
+                    return Some(f);
+                }
+                None => {
+                    self.found.insert(k, (None, Instant::now()));
+                }
+            }
+        }
+        None
     }
 }
 
@@ -297,14 +508,26 @@ impl View {
     fn coverage(&mut self, cfg: &Config) -> &Coverage {
         let k = serde_json::to_string(cfg).unwrap_or_default();
         if self.cov.as_ref().is_none_or(|(c, _)| *c != k) {
-            self.cov = Some((k, Coverage::new(cfg)));
+            self.cov = Some((k, Arc::new(Coverage::new(cfg))));
+            self.changes.clear();
         }
         &self.cov.as_ref().expect("just built").1
+    }
+
+    /// Folders: flag one with a file written since its last backup (looked
+    /// for in the background; nothing changes until the answer is in).
+    fn check_folder(&mut self, l: &mut Look, e: &Entry, ctx: &egui::Context) {
+        let (Some((job, since)), false, true) = (l.since, l.attention, e.dir) else { return };
+        let Some(cov) = self.cov.as_ref().map(|c| c.1.clone()) else { return };
+        if let Some(Found::Newer(f)) = self.changes.get(&e.full, job, since, &cov, ctx) {
+            l.mark_changed(f);
+        }
     }
 
     pub fn refresh(&mut self) {
         self.dirs.clear();
         self.listing = None;
+        self.changes.clear();
         self.drives = drives::list();
     }
 
@@ -313,14 +536,113 @@ impl View {
         if self.folder.as_deref().map(key) == to.as_deref().map(key) {
             return;
         }
-        self.back.push(self.folder.take());
+        let from = self.folder.take();
+        self.back.push(from.clone());
         if self.back.len() > 100 {
             self.back.remove(0);
         }
         self.folder = to;
+        self.land(from);
+    }
+
+    /// Go to the folder before this one. False when there is none.
+    pub fn go_back(&mut self) -> bool {
+        let Some(b) = self.back.pop() else { return false };
+        let from = std::mem::replace(&mut self.folder, b);
+        self.land(from);
+        true
+    }
+
+    /// Just arrived in a new folder from `from`: like Explorer, select the
+    /// folder we came out of when it is in this one.
+    fn land(&mut self, from: Option<String>) {
         self.selected.clear();
         self.anchor = None;
+        self.cursor = None;
+        if let Some(f) = from {
+            let parent = Path::new(&f).parent().map(|p| norm(&p.to_string_lossy()));
+            if parent.as_deref().map(key) == self.folder.as_deref().map(key) {
+                self.selected = vec![f.clone()];
+                self.anchor = Some(f.clone());
+                self.cursor = Some(f.clone());
+                self.scroll_to = Some(f);
+            }
+        }
         self.reveal();
+    }
+
+    /// The folder above the open one: `Some(None)` is "This PC", `None`
+    /// when this already is "This PC".
+    fn parent(&self) -> Option<Option<String>> {
+        self.folder
+            .as_ref()
+            .map(|f| Path::new(f).parent().map(|p| norm(&p.to_string_lossy())))
+    }
+
+    /// A key press: move the cursor and selection, or say what to open.
+    pub fn nav(&mut self, rows: &[Row], n: Nav, shift: bool) -> Option<Act> {
+        let at = self
+            .cursor
+            .as_ref()
+            .and_then(|c| rows.iter().position(|r| same(&r.e.full, c)));
+        let last = rows.len().checked_sub(1)?;
+        let page = self.page.max(1);
+        let to = match n {
+            Nav::Open => {
+                let i = at.or_else(|| match self.selected.as_slice() {
+                    [one] => rows.iter().position(|r| same(&r.e.full, one)),
+                    _ => None,
+                })?;
+                let r = &rows[i];
+                return Some(if r.e.dir {
+                    Act::Navigate(Some(r.e.full.clone()))
+                } else {
+                    Act::Path(r.e.full.clone(), PathAct::Open)
+                });
+            }
+            Nav::Parent => return self.parent().map(Act::Navigate),
+            Nav::Back => {
+                self.go_back();
+                return None;
+            }
+            Nav::All => {
+                self.selected = rows.iter().map(|r| r.e.full.clone()).collect();
+                return None;
+            }
+            Nav::Clear => {
+                self.selected.clear();
+                self.anchor = None;
+                return None;
+            }
+            Nav::Refresh => {
+                self.refresh();
+                return None;
+            }
+            Nav::Up => at.map_or(last, |i| i.saturating_sub(1)),
+            Nav::Down => at.map_or(0, |i| (i + 1).min(last)),
+            Nav::PageUp => at.map_or(0, |i| i.saturating_sub(page)),
+            Nav::PageDown => at.map_or(0, |i| (i + page).min(last)),
+            Nav::Home => 0,
+            Nav::End => last,
+        };
+        let p = rows[to].e.full.clone();
+        let anchor = self
+            .anchor
+            .as_ref()
+            .and_then(|a| rows.iter().position(|r| same(&r.e.full, a)));
+        match anchor {
+            Some(a) if shift => {
+                let (lo, hi) = (a.min(to), a.max(to));
+                self.selected = rows[lo..=hi].iter().map(|r| r.e.full.clone()).collect();
+            }
+            _ => {
+                self.selected = vec![p.clone()];
+                self.anchor = Some(p.clone());
+            }
+        }
+        self.cursor = Some(p.clone());
+        self.scroll_to = Some(p);
+        None
     }
 
     /// Open the tree down to the open folder.
@@ -363,7 +685,7 @@ impl View {
     }
 
     /// The rows of the open folder, filtered and sorted, with their looks.
-    pub fn rows(&mut self, cfg: &Config, state: &State) -> (Vec<Row>, Option<String>) {
+    pub fn rows(&mut self, cfg: &Config, state: &State, ctx: &egui::Context) -> (Vec<Row>, Option<String>) {
         let now = now_secs();
         let (all, err) = match self.entries() {
             Ok(v) => (v, None),
@@ -371,14 +693,16 @@ impl View {
         };
         let f = self.filter.trim().to_lowercase();
         let (show, hidden) = (self.show, self.show_hidden);
-        let cov = self.coverage(cfg);
+        self.coverage(cfg);
+        let cov = self.cov.as_ref().expect("just built").1.clone();
         let mut rows: Vec<Row> = all
             .into_iter()
             .filter(|e| hidden || e.attrs & (HIDDEN | SYSTEM) == 0)
             .filter(|e| f.is_empty() || e.name.to_lowercase().contains(&f))
             .map(|e| {
                 let hits = cov.hits(&e.full, e.dir, e.size);
-                let look = look(cfg, state, cov, &hits, &e, now);
+                let mut look = look(cfg, state, &cov, &hits, &e, now);
+                self.check_folder(&mut look, &e, ctx);
                 Row { e, hits, look }
             })
             .filter(|r| match show {
@@ -419,8 +743,10 @@ impl View {
         {
             let (lo, hi) = (i.min(j), i.max(j));
             self.selected = rows[lo..=hi].iter().map(|r| r.e.full.clone()).collect();
+            self.cursor = Some(path.to_string());
             return;
         }
+        self.cursor = Some(path.to_string());
         if mods.command || mods.ctrl {
             if let Some(i) = self.selected.iter().position(|s| same(s, path)) {
                 self.selected.remove(i);
@@ -431,6 +757,14 @@ impl View {
             self.selected = vec![path.to_string()];
         }
         self.anchor = Some(path.to_string());
+    }
+
+    /// Select these, the cursor on the last one (for the control API).
+    pub fn select(&mut self, paths: Vec<String>) {
+        self.anchor = paths.first().cloned();
+        self.cursor = paths.last().cloned();
+        self.scroll_to = self.cursor.clone();
+        self.selected = paths;
     }
 
     fn is_selected(&self, path: &str) -> bool {
@@ -562,7 +896,16 @@ fn context_menu(ui: &mut egui::Ui, cfg: &Config, cov: &Coverage, paths: &[String
                 }
             });
         }
-        let excl: Vec<usize> = sayers.iter().copied().filter(|&i| backs(i)).collect();
+        // Not a job whose every folder is in the selection: that would leave
+        // it nothing (switch it off instead).
+        let keeps_some = |i: usize| {
+            cfg.jobs[i]
+                .selection()
+                .sources
+                .iter()
+                .any(|s| !paths.iter().any(|p| within(s, p)))
+        };
+        let excl: Vec<usize> = sayers.iter().copied().filter(|&i| backs(i) && keeps_some(i)).collect();
         if !excl.is_empty() {
             ui.menu_button(style::label(icon::BLOCK, "Exclude from job"), |ui| {
                 for i in excl {
@@ -650,7 +993,51 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
     let now = now_secs();
     let busy = app.busy();
-    let (rows, err) = v.rows(&app.cfg, &app.state);
+    let ctx = ui.ctx().clone();
+    let (mut rows, mut err) = v.rows(&app.cfg, &app.state, &ctx);
+
+    // The keyboard, like Explorer's, when nothing is being typed and no
+    // menu is open.
+    if !ctx.egui_wants_keyboard_input() && !egui::Popup::is_any_open(&ctx) {
+        let (keys, shift) = ctx.input(|i| {
+            use egui::Key as K;
+            let alt = i.modifiers.alt;
+            let mut k = Vec::new();
+            for (key, n) in [
+                (K::ArrowUp, if alt { Nav::Parent } else { Nav::Up }),
+                (K::ArrowDown, Nav::Down),
+                (K::PageUp, Nav::PageUp),
+                (K::PageDown, Nav::PageDown),
+                (K::Home, Nav::Home),
+                (K::End, Nav::End),
+                (K::Enter, Nav::Open),
+                (K::Backspace, Nav::Parent),
+                (K::Escape, Nav::Clear),
+                (K::F5, Nav::Refresh),
+            ] {
+                if i.key_pressed(key) {
+                    k.push(n);
+                }
+            }
+            if alt && i.key_pressed(K::ArrowLeft) {
+                k.push(Nav::Back);
+            }
+            if i.modifiers.command && i.key_pressed(K::A) {
+                k.push(Nav::All);
+            }
+            (k, i.modifiers.shift)
+        });
+        let refresh = keys.contains(&Nav::Refresh);
+        let before = v.folder.clone();
+        for n in keys {
+            if let Some(a) = v.nav(&rows, n, shift) {
+                acts.push(a);
+            }
+        }
+        if refresh || v.folder.as_deref().map(key) != before.as_deref().map(key) {
+            (rows, err) = v.rows(&app.cfg, &app.state, &ctx);
+        }
+    }
 
     // Toolbar.
     ui.horizontal(|ui| {
@@ -658,26 +1045,21 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         ui.add_space(12.0);
         if ui
             .add_enabled(!v.back.is_empty(), egui::Button::new(icon::UNDO))
-            .on_hover_text("Back")
+            .on_hover_text("Back (Alt+Left)")
             .clicked()
-            && let Some(b) = v.back.pop()
         {
-            v.folder = b;
-            v.selected.clear();
-            v.reveal();
+            v.go_back();
         }
-        let parent = v.folder.as_ref().map(|f| {
-            Path::new(f).parent().map(|p| norm(&p.to_string_lossy()))
-        });
+        let parent = v.parent();
         if ui
             .add_enabled(parent.is_some(), egui::Button::new(icon::UP))
-            .on_hover_text("Up one folder")
+            .on_hover_text("Up one folder (Backspace)")
             .clicked()
             && let Some(p) = parent
         {
             acts.push(Act::Navigate(p));
         }
-        if style::icon_button(ui, icon::REFRESH, "Read the drives and folders again").clicked() {
+        if style::icon_button(ui, icon::REFRESH, "Read the drives and folders again (F5)").clicked() {
             v.refresh();
         }
         if v.path_edit_for.as_ref() != Some(&v.folder) {
@@ -774,6 +1156,8 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                     attention: false,
                     last: None,
                     jobs: Vec::new(),
+                    since: None,
+                    changed: None,
                 },
             );
             ui.label(RichText::new(text).size(12.5).color(MUTED));
@@ -874,7 +1258,7 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         let step = row_h + ui.spacing().item_spacing.y;
         area = area.vertical_scroll_offset((i as f32 - 4.0).max(0.0) * step);
     }
-    let cov = v.cov.as_ref().map(|c| &c.1);
+    let cov = v.cov.as_ref().map(|c| c.1.clone());
     let now = now_secs();
     let mut toggle = None;
     area.show_rows(ui, row_h, rows.len(), |ui, range| {
@@ -888,7 +1272,7 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                     if files::arrow(ui, open).clicked() {
                         toggle = Some(r.full.clone());
                     }
-                    if let Some(cov) = cov {
+                    if let Some(cov) = &cov {
                         let e = Entry {
                             name: r.name.clone(),
                             full: r.full.clone(),
@@ -900,7 +1284,8 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                             attrs: 0,
                         };
                         let hits = cov.hits(&r.full, true, 0);
-                        let l = look(&app.cfg, &app.state, cov, &hits, &e, now);
+                        let mut l = look(&app.cfg, &app.state, cov, &hits, &e, now);
+                        v.check_folder(&mut l, &e, ui.ctx());
                         mark(ui, &l).on_hover_text(&l.word);
                     }
                 }
@@ -919,7 +1304,7 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                 if l.clicked() {
                     acts.push(Act::Navigate((!pc).then(|| r.full.clone())));
                 }
-                if !pc && let Some(cov) = cov {
+                if !pc && let Some(cov) = &cov {
                     let p = vec![r.full.clone()];
                     l.context_menu(|ui| context_menu(ui, &app.cfg, cov, &p, acts));
                 }
@@ -993,10 +1378,23 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
             let cov = v.cov.as_ref().map(|c| &c.1);
             let mut clicked: Option<(String, egui::Modifiers)> = None;
             let mut menu_on: Option<String> = None;
-            egui::ScrollArea::vertical()
+            let step = row_h + ui.spacing().item_spacing.y;
+            let mut area = egui::ScrollArea::vertical()
                 .id_salt("cmd_list_rows")
-                .auto_shrink([false, false])
-                .show_rows(ui, row_h, rows.len(), |ui, range| {
+                .auto_shrink([false, false]);
+            if let Some(p) = v.scroll_to.take()
+                && let Some(i) = rows.iter().position(|r| same(&r.e.full, &p))
+            {
+                // Only scroll when the row is out of view.
+                let (top, bottom) = (i as f32 * step, (i + 1) as f32 * step);
+                let shown = v.page.max(1) as f32 * step;
+                if top < v.list_off {
+                    area = area.vertical_scroll_offset(top);
+                } else if bottom > v.list_off + shown {
+                    area = area.vertical_scroll_offset(bottom - shown);
+                }
+            }
+            let out = area.show_rows(ui, row_h, rows.len(), |ui, range| {
                     for r in &rows[range] {
                         let sel = v.is_selected(&r.e.full);
                         let resp = ui
@@ -1097,6 +1495,8 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                         }
                     }
                 });
+            v.list_off = out.state.clamped_offset().y;
+            v.page = ((out.inner_rect.height() / step).floor() as usize).max(1);
             if let Some((p, m)) = clicked {
                 v.click(rows, &p, m);
             }
@@ -1168,7 +1568,11 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
         return;
     };
     let hits = cov.hits(&e.full, e.dir, e.size);
-    let l = look(&app.cfg, &app.state, cov, &hits, &e, now);
+    let l = rows
+        .iter()
+        .find(|r| same(&r.e.full, &e.full))
+        .map(|r| r.look.clone())
+        .unwrap_or_else(|| look(&app.cfg, &app.state, cov, &hits, &e, now));
     ui.horizontal(|ui| {
         ui.label(RichText::new(if e.dir { icon::FOLDER } else { icon::FILE }).size(20.0).color(AMBER));
         ui.add(egui::Label::new(RichText::new(&e.name).family(style::semibold()).size(16.0)).truncate());
@@ -1197,6 +1601,13 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
                 ui.label(
                     RichText::new(format!("Last backed up {} ({})", time::ago(t, now), time::format(t)))
                         .size(12.5),
+                );
+            }
+            if let Some(f) = &l.changed {
+                let short = f.strip_prefix(e.full.as_str()).unwrap_or(f).trim_start_matches('\\');
+                ui.add(
+                    egui::Label::new(RichText::new(format!("For one, {short} was written since")).size(12.5))
+                        .wrap(),
                 );
             }
         });
@@ -1512,6 +1923,21 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<String, Strin
     }
 }
 
+/// For the control API: a key press, as if typed in the list.
+pub fn press(app: &mut App, ctx: &egui::Context, n: Nav, shift: bool) -> Result<Value, String> {
+    let (rows, _) = app.commander.rows(&app.cfg, &app.state, ctx);
+    let msg = match app.commander.nav(&rows, n, shift) {
+        Some(a) => apply(app, ctx, a)?,
+        None => String::new(),
+    };
+    Ok(json!({
+        "folder": app.commander.folder,
+        "selected": app.commander.selected,
+        "cursor": app.commander.cursor,
+        "message": msg,
+    }))
+}
+
 fn short_list(paths: &[String]) -> String {
     match paths {
         [one] => one.clone(),
@@ -1520,8 +1946,8 @@ fn short_list(paths: &[String]) -> String {
 }
 
 /// For the control API: the open folder's rows.
-pub fn rows_json(app: &mut App) -> Value {
-    let (rows, err) = app.commander.rows(&app.cfg, &app.state);
+pub fn rows_json(app: &mut App, ctx: &egui::Context) -> Value {
+    let (rows, err) = app.commander.rows(&app.cfg, &app.state, ctx);
     json!({
         "folder": app.commander.folder,
         "error": err,
@@ -1532,6 +1958,7 @@ pub fn rows_json(app: &mut App) -> Value {
             "dir": r.e.dir,
             "status": format!("{:?}", r.look.status),
             "word": r.look.word,
+            "changed": r.look.changed,
             "attention": r.look.attention,
             "last": r.look.last,
             "jobs": r.look.jobs.iter().map(|&i| app.cfg.jobs[i].name.clone()).collect::<Vec<_>>(),
@@ -1642,6 +2069,82 @@ mod tests {
         let out = entry("D:\\x.txt", false, 1);
         let l = look(&cfg, &st, &cov, &[], &out, now);
         assert_eq!((l.status, l.word.as_str()), (Status::None, "Not backed up"));
+    }
+
+    #[test]
+    fn the_keyboard_moves_like_explorer() {
+        let row = |p: &str, dir: bool| Row {
+            e: entry(p, dir, 0),
+            hits: Vec::new(),
+            look: Look {
+                status: Status::None,
+                color: MUTED,
+                word: String::new(),
+                attention: false,
+                last: None,
+                jobs: Vec::new(),
+                since: None,
+                changed: None,
+            },
+        };
+        let rows = vec![row("C:\\T\\a", true), row("C:\\T\\b", true), row("C:\\T\\c.txt", false)];
+        let mut v = View { folder: Some("C:\\T".into()), page: 2, ..View::default() };
+
+        assert_eq!(v.nav(&rows, Nav::Down, false), None);
+        assert_eq!(v.selected, ["C:\\T\\a"]);
+        v.nav(&rows, Nav::Down, true);
+        v.nav(&rows, Nav::Down, true);
+        assert_eq!(v.selected, ["C:\\T\\a", "C:\\T\\b", "C:\\T\\c.txt"]);
+        v.nav(&rows, Nav::Down, false);
+        assert_eq!(v.selected, ["C:\\T\\c.txt"], "stops at the end");
+        assert_eq!(v.nav(&rows, Nav::Open, false), Some(Act::Path("C:\\T\\c.txt".into(), PathAct::Open)));
+        v.nav(&rows, Nav::Home, false);
+        assert_eq!(v.nav(&rows, Nav::Open, false), Some(Act::Navigate(Some("C:\\T\\a".into()))));
+        v.nav(&rows, Nav::PageDown, false);
+        assert_eq!(v.cursor.as_deref(), Some("C:\\T\\c.txt"));
+        v.nav(&rows, Nav::All, false);
+        assert_eq!(v.selected.len(), 3);
+        v.nav(&rows, Nav::Clear, false);
+        assert!(v.selected.is_empty());
+        assert_eq!(v.nav(&rows, Nav::Parent, false), Some(Act::Navigate(Some("C:\\".into()))));
+
+        // Going up selects the folder we came out of; back returns.
+        v.navigate(Some("C:\\T\\a".into()));
+        v.navigate(Some("C:\\T".into()));
+        assert_eq!(v.selected, ["C:\\T\\a"]);
+        assert!(v.go_back());
+        assert_eq!(v.folder.as_deref(), Some("C:\\T\\a"));
+
+        let mut pc = View::default();
+        assert_eq!(pc.nav(&rows, Nav::Parent, false), None, "nothing above This PC");
+    }
+
+    #[test]
+    fn a_folder_with_a_newer_file_inside_is_found() {
+        let d = std::env::temp_dir().join(format!("btu-cmd-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("deep").join("er")).unwrap();
+        std::fs::create_dir_all(d.join("skipped")).unwrap();
+        std::fs::write(d.join("deep").join("er").join("new.txt"), "x").unwrap();
+        std::fs::write(d.join("skipped").join("new.txt"), "x").unwrap();
+        let root = norm(&d.to_string_lossy());
+        let cfg: Config = serde_json::from_value(json!({
+            "jobs": [{ "name": "t", "kind": "mirror", "sources": [root], "destination": "E:\\b",
+                       "exclude": ["skipped"] }]
+        }))
+        .unwrap();
+        let cov = Coverage::new(&cfg);
+        let deep = norm(&d.join("deep").to_string_lossy());
+        match find_newer(&cov, 0, &deep, 0) {
+            Found::Newer(f) => assert!(f.ends_with("new.txt"), "{f}"),
+            f => panic!("{f:?}"),
+        }
+        // Nothing written after "now + an hour".
+        assert_eq!(find_newer(&cov, 0, &deep, now_secs() + 3600), Found::Clean);
+        // Left out by a rule: not looked at.
+        let skipped = norm(&d.join("skipped").to_string_lossy());
+        assert_eq!(find_newer(&cov, 0, &skipped, 0), Found::Clean);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

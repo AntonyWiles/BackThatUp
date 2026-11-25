@@ -131,6 +131,8 @@ pub struct App {
     prefs: prefs::View,
     /// The Explorer-style view of every job together.
     commander: commander::View,
+    /// Pointer events from the control API, one batch per frame.
+    injected: std::collections::VecDeque<Vec<egui::Event>>,
 }
 
 /// How expensive drawing is, for the control API.
@@ -192,6 +194,7 @@ impl App {
             shared: skiplist::View::default(),
             prefs: prefs::View::default(),
             commander: commander::View::default(),
+            injected: Default::default(),
         };
         app.reload();
         if api {
@@ -396,6 +399,11 @@ fn now_secs() -> u64 {
 }
 
 impl App {
+    /// Events the control API wants in the next frame (`pointer_click`).
+    pub fn take_injected(&mut self) -> Option<Vec<egui::Event>> {
+        self.injected.pop_front()
+    }
+
     /// The window is closing.
     fn on_exit(&mut self) {
         if let Some((stop, _)) = &self.agent {

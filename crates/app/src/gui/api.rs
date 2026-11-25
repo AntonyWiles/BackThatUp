@@ -97,6 +97,18 @@ fn serve(stream: TcpStream, tx: &Sender<Request>, ctx: &egui::Context, token: &s
             Ok(body) if body.get("token").and_then(Value::as_str) != Some(token) => {
                 json!({ "ok": false, "error": "wrong or missing token" })
             }
+            Ok(body) if body.get("cmd").and_then(Value::as_str) == Some("quit") => {
+                // Answer first: the window may be gone before a reply from
+                // it could be written, and the caller would see the
+                // connection reset instead.
+                let _ = writeln!(out, "{}", ok("closing"));
+                let _ = out.flush();
+                let _ = out.shutdown(std::net::Shutdown::Write);
+                let (reply, _) = channel();
+                let _ = tx.send(Request { body, reply });
+                ctx.request_repaint();
+                return;
+            }
             Ok(body) => {
                 let (reply, wait) = channel();
                 if tx.send(Request { body, reply }).is_err() {
@@ -207,8 +219,10 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "clean_scan", "clean_select id= on=", "clean_delete confirm=true",
             "log_show repo=", "agent on=",
             "commander_open [path=]", "commander_rows", "commander_select paths=[...]",
+            "commander_key key=up|down|pageup|pagedown|home|end|enter|backspace|back|all|escape|f5 [shift=]",
             "commander_act action=backup|new_job|add_to|exclude|include|run|edit|restore [job=] [paths=[...]]",
             "cancel", "wait [timeout_ms=]", "screenshot path=", "quit",
+            "pointer_click x= y= [button=left|right] [double=]",
             "picker_open [path=]", "picker_close", "bench_frames [n=60]",
         ])),
         "picker_open" => {
@@ -495,14 +509,21 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             commander::apply(app, ctx, commander::Act::Navigate(to))?;
             Ok(json!(app.commander.folder))
         }
-        "commander_rows" => Ok(commander::rows_json(app)),
+        "commander_rows" => Ok(commander::rows_json(app, ctx)),
         "commander_select" => {
-            app.commander.selected = match arg(body, "paths")? {
+            let paths = match arg(body, "paths")? {
                 Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
                 Value::String(p) => p.split('|').map(str::to_string).collect(),
                 _ => return Err("'paths' must be a list".into()),
             };
+            app.commander.select(paths);
             Ok(json!(app.commander.selected))
+        }
+        "commander_key" => {
+            let k = arg_str(body, "key")?;
+            let n = commander::Nav::parse(k).ok_or_else(|| format!("no commander key '{k}'"))?;
+            let shift = body.get("shift").and_then(Value::as_bool).unwrap_or(false);
+            commander::press(app, ctx, n, shift)
         }
         "commander_act" => {
             let act = commander::parse_act(body)?;
@@ -570,6 +591,31 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             }
             None => Ok(json!("nothing running")),
         },
+        "pointer_click" => {
+            // A real click, in points, through egui's input: for checking
+            // menus and other things only the mouse reaches.
+            let num = |k: &str| body.get(k).and_then(Value::as_f64).ok_or_else(|| format!("'{k}' must be a number"));
+            let pos = egui::pos2(num("x")? as f32, num("y")? as f32);
+            let button = match body.get("button").and_then(Value::as_str).unwrap_or("left") {
+                "left" => egui::PointerButton::Primary,
+                "right" => egui::PointerButton::Secondary,
+                b => return Err(format!("no button '{b}'; use left or right")),
+            };
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            app.injected.push_back(vec![egui::Event::PointerMoved(pos)]);
+            let times = if body.get("double").and_then(Value::as_bool) == Some(true) { 2 } else { 1 };
+            for _ in 0..times {
+                app.injected.push_back(vec![press(true)]);
+                app.injected.push_back(vec![press(false)]);
+            }
+            ctx.request_repaint();
+            Ok(json!("clicked"))
+        }
         "quit" => {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             Ok(json!("closing"))

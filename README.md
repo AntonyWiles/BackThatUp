@@ -349,7 +349,17 @@ or open the backed-up copy, plus Open, Show in Explorer, Copy path, Map this
 folder and Leave out of every backup. Changes to jobs are saved at once.
 The status comes from the job definitions and the run history (each run
 now records the sources it covered), so it is instant for any folder; it
-does not open the backups themselves.
+does not open the backups themselves. A backed-up folder also turns amber,
+*Changed since last backup*, when any file inside it that the job backs up
+was written after the job's last good run started. A background thread
+looks through folders as they come on screen (up to 50,000 items each, again
+every half minute or on F5), and the details pane names one such file.
+
+The keyboard works as in Explorer: arrow keys, Page Up/Down, Home and End
+move the selection (with Shift to extend it), Enter opens a folder or file,
+Backspace or Alt+Up goes up a folder (selecting the one you came out of),
+Alt+Left goes back, Ctrl+A selects all, Escape clears the selection, and F5
+reads everything again.
 
 The window:
 
@@ -366,6 +376,8 @@ btu ctl restore_open repo=E:\Backups\repo
 btu ctl commander_open path=C:\Users\me   the Backup commander, at a folder
 btu ctl commander_rows                  its rows: status, jobs, last backup (JSON)
 btu ctl commander_act action=backup paths=C:\Users\me\Documents
+btu ctl commander_key key=down shift=true   a key press in its list
+btu ctl pointer_click x=580 y=276 button=right   a real mouse click (in points), e.g. to open a menu
 btu ctl screenshot path=D:\shot.png
 ```
 
