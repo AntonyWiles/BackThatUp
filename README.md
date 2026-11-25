@@ -185,6 +185,8 @@ cargo build --release
 ```
 
 Output is a single `target\release\btu.exe` with no DLLs to ship alongside it.
+Its icon (`crates/app/assets/btu.ico`, drawn by `python tools/make-icon.py`) is
+built in by `crates/app/build.rs` with the toolchain's `llvm-windres`.
 
 The toolchain is Rust's `x86_64-pc-windows-gnu` target. Its bundled `dlltool`
 can't run by itself, so `env.ps1` points rustc at llvm-mingw's `llvm-dlltool`

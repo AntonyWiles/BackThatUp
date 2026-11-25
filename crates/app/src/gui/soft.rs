@@ -81,6 +81,14 @@ impl Soft {
             .with_title("BackThatUp")
             .with_inner_size(LogicalSize::new(super::DEFAULT_SIZE[0], super::DEFAULT_SIZE[1]))
             .with_min_inner_size(LogicalSize::new(super::MIN_SIZE[0], super::MIN_SIZE[1]));
+        // The icon build.rs put into the exe (resource 1), when it is there.
+        let attrs = {
+            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            use winit::window::Icon;
+            attrs
+                .with_window_icon(Icon::from_resource(1, None).ok())
+                .with_taskbar_icon(Icon::from_resource(1, None).ok())
+        };
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
         let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
         let surface =

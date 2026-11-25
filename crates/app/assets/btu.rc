@@ -1,0 +1,2 @@
+// The program icon (see tools/make-icon.py). Compiled by build.rs.
+1 ICON "btu.ico"
