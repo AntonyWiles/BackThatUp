@@ -127,7 +127,7 @@ pub fn banner(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         )
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(icon::SHIELD).color(AMBER).size(18.0));
+                ui.label(RichText::new(icon::SHIELD).color(AMBER).size(16.0));
                 ui.label(RichText::new("Not running as administrator.").strong());
                 if style::primary(ui, true, icon::SHIELD, "Restart as administrator").clicked() {
                     restart = true;
@@ -165,7 +165,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 
     egui::ScrollArea::vertical().id_salt("settings_scroll").show(ui, |ui| {
         ui.add_space(6.0);
-        ui.label(RichText::new("Settings").family(style::semibold()).size(22.0));
+        ui.label(RichText::new("Settings").family(style::semibold()).size(18.0));
         ui.add_space(8.0);
 
         style::card(ui, |ui| {
@@ -260,7 +260,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.set_width(ui.available_width());
             style::title(ui, icon::LIBRARY, "About");
             ui.label(format!("BackThatUp {}", env!("CARGO_PKG_VERSION")));
-            ui.label(RichText::new(app.perf.renderer.clone()).size(12.5).color(MUTED));
+            ui.label(RichText::new(app.perf.renderer.clone()).size(11.5).color(MUTED));
         });
     });
 

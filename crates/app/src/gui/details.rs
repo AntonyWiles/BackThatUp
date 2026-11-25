@@ -296,7 +296,7 @@ impl Details {
                 human_bytes(bytes),
                 human_bytes(in_bytes)
             ))
-            .size(12.5)
+            .size(11.5)
             .color(MUTED),
         );
 
@@ -341,7 +341,7 @@ impl Details {
                     ui,
                     cw,
                     18.0,
-                    egui::Label::new(RichText::new(format!("{text}{arrow}")).strong().size(12.5))
+                    egui::Label::new(RichText::new(format!("{text}{arrow}")).strong().size(11.5))
                         .sense(Sense::click()),
                 );
                 if r.clicked() {
@@ -353,7 +353,7 @@ impl Details {
                     }
                 }
             }
-            ui.label(RichText::new("Backup").strong().size(12.5));
+            ui.label(RichText::new("Backup").strong().size(11.5));
         });
         ui.separator();
         let row_h = ui.spacing().interact_size.y;
@@ -413,7 +413,7 @@ impl Details {
                                     .truncate(),
                                 );
                             }
-                            ui.label(RichText::new(s.word()).size(12.0).color(s.color()));
+                            ui.label(RichText::new(s.word()).size(11.0).color(s.color()));
                             nr
                         })
                         .inner;
@@ -449,8 +449,8 @@ fn cell(ui: &mut egui::Ui, w: f32, h: f32, widget: impl egui::Widget) -> egui::R
 fn properties(ui: &mut egui::Ui, e: &Entry, s: Status) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new(if e.dir { icon::FOLDER } else { icon::FILE }).size(18.0).color(ACCENT));
-        ui.add(egui::Label::new(RichText::new(&e.name).family(style::semibold()).size(15.0)).truncate());
+        ui.label(RichText::new(if e.dir { icon::FOLDER } else { icon::FILE }).size(16.0).color(ACCENT));
+        ui.add(egui::Label::new(RichText::new(&e.name).family(style::semibold()).size(13.5)).truncate());
     });
     egui::Grid::new("file_props_grid")
         .num_columns(2)

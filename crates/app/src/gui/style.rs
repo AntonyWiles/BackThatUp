@@ -140,17 +140,17 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |s| {
         s.text_styles = [
-            (TextStyle::Small, FontId::proportional(12.0)),
-            (TextStyle::Body, FontId::proportional(14.5)),
-            (TextStyle::Button, FontId::proportional(14.5)),
-            (TextStyle::Heading, FontId::new(21.0, semibold())),
-            (TextStyle::Monospace, FontId::monospace(13.0)),
+            (TextStyle::Small, FontId::proportional(11.0)),
+            (TextStyle::Body, FontId::proportional(13.0)),
+            (TextStyle::Button, FontId::proportional(13.0)),
+            (TextStyle::Heading, FontId::new(17.0, semibold())),
+            (TextStyle::Monospace, FontId::monospace(12.0)),
         ]
         .into();
         let sp = &mut s.spacing;
-        sp.item_spacing = Vec2::new(8.0, 7.0);
-        sp.button_padding = Vec2::new(10.0, 5.0);
-        sp.interact_size = Vec2::new(40.0, 26.0);
+        sp.item_spacing = Vec2::new(6.0, 5.0);
+        sp.button_padding = Vec2::new(8.0, 3.0);
+        sp.interact_size = Vec2::new(36.0, 22.0);
         sp.combo_width = 80.0;
         sp.icon_width = 16.0;
         sp.icon_width_inner = 10.0;
@@ -217,7 +217,7 @@ pub fn primary(ui: &mut egui::Ui, enabled: bool, icon: &str, text: &str) -> Resp
         enabled,
         egui::Button::new(RichText::new(label(icon, text)).color(Color32::WHITE).strong())
             .fill(fill)
-            .min_size(Vec2::new(0.0, 30.0)),
+            .min_size(Vec2::new(0.0, 24.0)),
     )
 }
 
@@ -233,7 +233,7 @@ pub fn danger(ui: &mut egui::Ui, strong: bool, icon: &str, text: &str) -> Respon
 
 /// A borderless icon button, for small actions inside rows.
 pub fn icon_button(ui: &mut egui::Ui, icon: &str, hover: &str) -> Response {
-    ui.add(egui::Button::new(RichText::new(icon).size(13.0)).frame_when_inactive(false))
+    ui.add(egui::Button::new(RichText::new(icon).size(12.0)).frame_when_inactive(false))
         .on_hover_text(hover)
 }
 
@@ -247,14 +247,14 @@ pub fn card_frame() -> egui::Frame {
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(10)
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::same(10))
 }
 
 /// A card's title: an accent icon and a semibold word.
 pub fn title(ui: &mut egui::Ui, icon: &str, text: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(icon).size(17.0).color(ACCENT));
-        ui.label(RichText::new(text).family(semibold()).size(16.0));
+        ui.label(RichText::new(icon).size(15.0).color(ACCENT));
+        ui.label(RichText::new(text).family(semibold()).size(14.5));
     });
     ui.add_space(2.0);
 }
@@ -262,14 +262,14 @@ pub fn title(ui: &mut egui::Ui, icon: &str, text: &str) {
 /// A big page title.
 pub fn heading(ui: &mut egui::Ui, icon: &str, text: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(icon).size(22.0).color(ACCENT));
-        ui.label(RichText::new(text).family(semibold()).size(22.0));
+        ui.label(RichText::new(icon).size(18.0).color(ACCENT));
+        ui.label(RichText::new(text).family(semibold()).size(18.0));
     });
 }
 
 /// Small grey text for a field's name.
 pub fn caption(ui: &mut egui::Ui, text: &str) -> Response {
-    ui.label(RichText::new(text).color(MUTED).size(13.0))
+    ui.label(RichText::new(text).color(MUTED).size(12.0))
 }
 
 /// A small rounded count or note.
@@ -278,7 +278,7 @@ pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) -> Respons
         .fill(bg)
         .corner_radius(9)
         .inner_margin(Margin::symmetric(7, 1))
-        .show(ui, |ui| ui.label(RichText::new(text).size(12.0).color(fg)))
+        .show(ui, |ui| ui.label(RichText::new(text).size(11.0).color(fg)))
         .response
 }
 
@@ -460,7 +460,7 @@ pub fn segmented<T: PartialEq + Copy>(
                     )
                     .fill(if sel { ACCENT } else { Color32::TRANSPARENT })
                     .frame_when_inactive(sel)
-                    .min_size(Vec2::new(0.0, 30.0));
+                    .min_size(Vec2::new(0.0, 24.0));
                     if ui.add(b).clicked() && !sel {
                         *value = v;
                         changed = true;
@@ -506,7 +506,7 @@ pub fn days(ui: &mut egui::Ui, days: &mut Vec<u8>) -> bool {
         ] {
             let sel = days.as_slice() == set;
             if ui
-                .add(egui::Button::new(RichText::new(text).size(13.0)).selected(sel))
+                .add(egui::Button::new(RichText::new(text).size(12.0)).selected(sel))
                 .clicked()
             {
                 *days = set.to_vec();
@@ -531,7 +531,7 @@ pub fn time(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, minut
             ui.horizontal(|ui| {
                 ui.label(RichText::new(icon::CLOCK).color(MUTED));
                 egui::ComboBox::from_id_salt(id.with("h"))
-                    .selected_text(RichText::new(format!("{h:02}")).monospace().size(15.0))
+                    .selected_text(RichText::new(format!("{h:02}")).monospace().size(13.5))
                     .width(52.0)
                     .height(320.0)
                     .show_ui(ui, |ui| {
@@ -543,7 +543,7 @@ pub fn time(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, minut
                     });
                 ui.label(RichText::new(":").strong());
                 egui::ComboBox::from_id_salt(id.with("m"))
-                    .selected_text(RichText::new(format!("{m:02}")).monospace().size(15.0))
+                    .selected_text(RichText::new(format!("{m:02}")).monospace().size(13.5))
                     .width(52.0)
                     .height(320.0)
                     .show_ui(ui, |ui| {

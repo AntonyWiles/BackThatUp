@@ -874,8 +874,7 @@ fn context_menu(ui: &mut egui::Ui, cfg: &Config, cov: &Coverage, paths: &[String
                     push(ui, Act::AddTo(j.name.clone(), paths.to_vec()));
                 }
             }
-        })
-        .response;
+        });
     });
     if !sayers.is_empty() {
         ui.separator();
@@ -1150,7 +1149,7 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                     changed: None,
                 },
             );
-            ui.label(RichText::new(text).size(12.5).color(MUTED));
+            ui.label(RichText::new(text).size(11.5).color(MUTED));
         }
     });
     let n = |f: &dyn Fn(&Row) -> bool| rows.iter().filter(|r| f(r)).count();
@@ -1164,7 +1163,7 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
             rows.len(),
             if attention > 0 { format!(", {attention} need a look") } else { String::new() }
         ))
-        .size(12.5)
+        .size(11.5)
         .color(MUTED),
     );
     ui.add_space(2.0);
@@ -1345,7 +1344,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                         ui,
                         cw,
                         18.0,
-                        egui::Label::new(RichText::new(format!("{text}{arrow}")).strong().size(12.5))
+                        egui::Label::new(RichText::new(format!("{text}{arrow}")).strong().size(11.5))
                             .sense(Sense::click()),
                     );
                     if r.clicked()
@@ -1433,7 +1432,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                     ui,
                                     190.0,
                                     row_h,
-                                    egui::Label::new(RichText::new(&r.look.word).size(12.5).color(r.look.color))
+                                    egui::Label::new(RichText::new(&r.look.word).size(11.5).color(r.look.color))
                                         .truncate(),
                                 );
                                 let names: Vec<&str> =
@@ -1442,10 +1441,10 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                     ui,
                                     120.0,
                                     row_h,
-                                    egui::Label::new(RichText::new(names.join(", ")).size(12.5)).truncate(),
+                                    egui::Label::new(RichText::new(names.join(", ")).size(11.5)).truncate(),
                                 );
                                 let last = r.look.last.map(|t| time::ago(t, now)).unwrap_or_default();
-                                cell(ui, 95.0, row_h, egui::Label::new(RichText::new(last).size(12.5).color(MUTED)));
+                                cell(ui, 95.0, row_h, egui::Label::new(RichText::new(last).size(11.5).color(MUTED)));
                                 let dests: Vec<&str> = r
                                     .look
                                     .jobs
@@ -1456,7 +1455,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                     ui,
                                     170.0,
                                     row_h,
-                                    egui::Label::new(RichText::new(dests.join(", ")).size(12.5).color(MUTED))
+                                    egui::Label::new(RichText::new(dests.join(", ")).size(11.5).color(MUTED))
                                         .truncate(),
                                 );
                                 nr
@@ -1556,14 +1555,14 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
         .map(|r| r.look.clone())
         .unwrap_or_else(|| look(&app.cfg, &app.state, cov, &hits, &e, now));
     ui.horizontal(|ui| {
-        ui.label(RichText::new(if e.dir { icon::FOLDER } else { icon::FILE }).size(20.0).color(AMBER));
-        ui.add(egui::Label::new(RichText::new(&e.name).family(style::semibold()).size(16.0)).truncate());
+        ui.label(RichText::new(if e.dir { icon::FOLDER } else { icon::FILE }).size(17.0).color(AMBER));
+        ui.add(egui::Label::new(RichText::new(&e.name).family(style::semibold()).size(14.5)).truncate());
     });
-    ui.add(egui::Label::new(RichText::new(&e.full).size(12.5).color(MUTED)).wrap());
+    ui.add(egui::Label::new(RichText::new(&e.full).size(11.5).color(MUTED)).wrap());
     if !e.dir {
         ui.label(
             RichText::new(format!("{}, modified {}", human_bytes(e.size), time::format(e.modified)))
-                .size(12.5)
+                .size(11.5)
                 .color(MUTED),
         );
     }
@@ -1582,13 +1581,13 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
             if let Some(t) = l.last {
                 ui.label(
                     RichText::new(format!("Last backed up {} ({})", time::ago(t, now), time::format(t)))
-                        .size(12.5),
+                        .size(11.5),
                 );
             }
             if let Some(f) = &l.changed {
                 let short = f.strip_prefix(e.full.as_str()).unwrap_or(f).trim_start_matches('\\');
                 ui.add(
-                    egui::Label::new(RichText::new(format!("Changed: {short}")).size(12.5))
+                    egui::Label::new(RichText::new(format!("Changed: {short}")).size(11.5))
                         .wrap(),
                 );
             }
@@ -1635,8 +1634,8 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
                     Cover::Part => ACCENT,
                     _ => MUTED,
                 };
-                ui.label(RichText::new(h.cover.word()).size(12.5).color(cc));
-                ui.label(RichText::new(ht).size(12.5).color(hc));
+                ui.label(RichText::new(h.cover.word()).size(11.5).color(cc));
+                ui.label(RichText::new(ht).size(11.5).color(hc));
             });
             ui.horizontal_wrapped(|ui| {
                 if h.cover.backs_up()
@@ -1686,11 +1685,11 @@ fn jobs_summary(app: &App, ui: &mut egui::Ui, now: u64) {
         ui.horizontal(|ui| {
             style::dot(ui, c, 5.0);
             ui.label(RichText::new(&j.name).family(style::semibold()));
-            ui.label(RichText::new(t).size(12.5).color(c));
+            ui.label(RichText::new(t).size(11.5).color(c));
         });
         ui.label(
             RichText::new(format!("{}  \u{2192}  {}", j.sources.join(", "), j.destination))
-                .size(12.0)
+                .size(11.0)
                 .color(MUTED),
         );
         ui.add_space(4.0);

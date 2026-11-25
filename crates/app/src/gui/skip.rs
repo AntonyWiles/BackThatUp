@@ -404,7 +404,7 @@ fn tree_card(
                 (Check::On, "Backed up"),
             ] {
                 files::excl_box(ui, c, false);
-                ui.label(RichText::new(t).color(MUTED).size(13.0));
+                ui.label(RichText::new(t).color(MUTED).size(12.0));
                 ui.add_space(6.0);
             }
         });
@@ -819,7 +819,7 @@ fn group(ui: &mut egui::Ui, ic: &str, text: &str) {
     ui.label(
         RichText::new(style::label(ic, text))
             .color(MUTED)
-            .size(13.5),
+            .size(12.0),
     );
 }
 

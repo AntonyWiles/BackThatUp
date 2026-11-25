@@ -589,7 +589,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon::WARNING).color(style::AMBER).size(18.0));
+                        ui.label(RichText::new(icon::WARNING).color(style::AMBER).size(16.0));
                         ui.label(
                             RichText::new(format!(
                                 "Unsaved changes in '{}'",
@@ -1010,15 +1010,15 @@ fn section_tab(
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(ic).size(16.0).color(if selected {
+                    ui.label(RichText::new(ic).size(14.5).color(if selected {
                         Color32::WHITE
                     } else {
                         ACCENT
                     }));
-                    ui.label(RichText::new(title).family(style::semibold()).size(15.0));
+                    ui.label(RichText::new(title).family(style::semibold()).size(13.5));
                 });
                 ui.add(
-                    egui::Label::new(RichText::new(sub).size(12.5).color(if warn {
+                    egui::Label::new(RichText::new(sub).size(11.5).color(if warn {
                         style::AMBER
                     } else {
                         MUTED
@@ -1054,7 +1054,7 @@ fn job_list(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Jobs").family(style::semibold()).size(18.0));
+                ui.label(RichText::new("Jobs").family(style::semibold()).size(16.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if style::primary(ui, true, icon::ADD, "New job").clicked() {
                         pick = Some(None);
@@ -1132,18 +1132,18 @@ fn job_card(
             ui.horizontal(|ui| {
                 style::dot(ui, dot, 5.0);
                 ui.add(
-                    egui::Label::new(RichText::new(name).family(style::semibold()).size(15.0))
+                    egui::Label::new(RichText::new(name).family(style::semibold()).size(13.5))
                         .truncate(),
                 );
             });
             ui.add(
-                egui::Label::new(RichText::new(style::label(ic, line)).size(12.5).color(MUTED))
+                egui::Label::new(RichText::new(style::label(ic, line)).size(11.5).color(MUTED))
                     .truncate(),
             );
             if let Some(n) = next {
                 ui.label(
                     RichText::new(style::label(icon::CLOCK, n))
-                        .size(12.5)
+                        .size(11.5)
                         .color(MUTED),
                 );
             }
@@ -1193,13 +1193,13 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
                         ui.set_min_height(118.0);
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(ic).size(24.0).color(if sel {
+                                ui.label(RichText::new(ic).size(20.0).color(if sel {
                                     Color32::WHITE
                                 } else {
                                     ACCENT
                                 }));
                             });
-                            ui.label(RichText::new(title).family(style::semibold()).size(16.0));
+                            ui.label(RichText::new(title).family(style::semibold()).size(14.5));
                         });
                     })
                     .response
@@ -1322,7 +1322,7 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
             ui.label(format!("{what} {}", btu_scan::human_bytes(est_bytes)));
             if !est_done {
                 super::busy_marker(ui);
-                ui.label(RichText::new("still counting").size(12.5).color(MUTED));
+                ui.label(RichText::new("still counting").size(11.5).color(MUTED));
             }
             if let Some((free, _)) = free
                 && est_bytes > free
@@ -1611,7 +1611,7 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon::DISC).size(22.0).color(if is_sel {
+                        ui.label(RichText::new(icon::DISC).size(18.0).color(if is_sel {
                             Color32::WHITE
                         } else {
                             ACCENT
@@ -1619,14 +1619,14 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
                         ui.label(
                             RichText::new(&p.root)
                                 .family(style::semibold())
-                                .size(17.0),
+                                .size(15.0),
                         );
                         let name = if p.label.is_empty() {
                             p.kind.as_str()
                         } else {
                             &p.label
                         };
-                        ui.label(RichText::new(name).size(15.0));
+                        ui.label(RichText::new(name).size(13.5));
                         if !p.filesystem.is_empty() {
                             style::badge(ui, &p.filesystem, MUTED, SURFACE2);
                         }
@@ -1677,7 +1677,7 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
                             ),
                             _ => btu_scan::human_bytes(p.size),
                         };
-                        ui.label(RichText::new(space).size(12.5).color(MUTED));
+                        ui.label(RichText::new(space).size(11.5).color(MUTED));
                     });
                 })
                 .response
@@ -1831,7 +1831,7 @@ fn total_label(ui: &mut egui::Ui, s: &sizer::Sizer) {
     let r = ui.label(RichText::new(style::label(icon::DRIVE, &text)).family(style::semibold()));
     if !c.done {
         super::busy_marker(ui);
-        ui.label(RichText::new("counting").size(12.5).color(MUTED));
+        ui.label(RichText::new("counting").size(11.5).color(MUTED));
     }
     let mut tip = format!("Backed up: {} files, {} bytes", details::group(c.files), details::group(c.bytes));
     if c.left_files > 0 {
@@ -1850,7 +1850,7 @@ fn total_label(ui: &mut egui::Ui, s: &sizer::Sizer) {
 /// A tick box drawn as in the tree, with what it means.
 fn legend(ui: &mut egui::Ui, m: files::Mark, text: &str) {
     files::mark(ui, m);
-    ui.label(RichText::new(text).color(MUTED).size(13.0));
+    ui.label(RichText::new(text).color(MUTED).size(12.0));
     ui.add_space(6.0);
 }
 

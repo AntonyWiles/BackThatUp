@@ -130,7 +130,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         {
                             toggles.push((g.id.clone(), on));
                         }
-                        ui.label(RichText::new(&g.name).size(15.0).strong());
+                        ui.label(RichText::new(&g.name).size(13.5).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 RichText::new(human_bytes(g.bytes)).monospace().strong(),

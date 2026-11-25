@@ -41,8 +41,8 @@ use style::{ACCENT, ACCENT_BG, AMBER, GREEN, MUTED, RED, SURFACE, icon};
 
 /// Window size at start and the smallest it can be made. Laid out for
 /// 1920x1080 and larger screens.
-pub const DEFAULT_SIZE: [f32; 2] = [1600.0, 960.0];
-pub const MIN_SIZE: [f32; 2] = [1200.0, 720.0];
+pub const DEFAULT_SIZE: [f32; 2] = [1360.0, 840.0];
+pub const MIN_SIZE: [f32; 2] = [1000.0, 640.0];
 
 /// Open the window. With `api`, also serve the control API (see `api.rs`).
 ///
@@ -521,7 +521,7 @@ impl App {
     /// The menu down the left side, with the scheduler switch at the bottom.
     fn nav(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("nav")
-            .exact_size(200.0)
+            .exact_size(176.0)
             .resizable(false)
             .frame(
                 egui::Frame::new()
@@ -529,15 +529,7 @@ impl App {
                     .inner_margin(Margin::symmetric(10, 12)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(icon::SHIELD).size(22.0).color(ACCENT));
-                    ui.label(
-                        RichText::new("BackThatUp")
-                            .family(style::semibold())
-                            .size(18.0),
-                    );
-                });
-                ui.add_space(16.0);
+                // The window's title bar already shows the icon and name.
                 for (t, ic, label) in [
                     (Tab::Dashboard, icon::HOME, "Home"),
                     (Tab::Commander, icon::SHIELD, "Backup commander"),
@@ -569,7 +561,7 @@ impl App {
                             });
                             ui.label(
                                 RichText::new("Runs on schedule in the background")
-                                    .size(12.5)
+                                    .size(11.5)
                                     .color(MUTED),
                             );
                         });
@@ -592,7 +584,7 @@ impl App {
                                 if style::switch(ui, &mut on).changed() {
                                     self.set_agent(on);
                                 }
-                                ui.label(RichText::new("Run on schedule").size(12.5).color(MUTED));
+                                ui.label(RichText::new("Run on schedule").size(11.5).color(MUTED));
                             });
                         });
                 }
@@ -634,14 +626,14 @@ impl App {
             .fill(color.gamma_multiply(0.16))
             .stroke(Stroke::new(1.0, color.gamma_multiply(0.6)))
             .corner_radius(12)
-            .inner_margin(Margin::same(16))
+            .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(ic).size(34.0).color(color));
+                    ui.label(RichText::new(ic).size(26.0).color(color));
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(headline).size(22.0).family(style::semibold()));
+                        ui.label(RichText::new(headline).size(18.0).family(style::semibold()));
                         // With one job its card below already says this.
                         if self.cfg.jobs.len() > 1 {
                             ui.label(RichText::new(match newest {
@@ -698,7 +690,7 @@ impl App {
                     style::card(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(icon::DRIVE).size(18.0).color(ACCENT));
+                            ui.label(RichText::new(icon::DRIVE).size(16.0).color(ACCENT));
                             ui.label(RichText::new(&d.root).family(style::semibold()));
                             ui.label(
                                 RichText::new(format!(
@@ -721,7 +713,7 @@ impl App {
                                 human_bytes(free),
                                 human_bytes(total)
                             ))
-                            .size(12.5)
+                            .size(11.5)
                             .color(MUTED),
                         );
                     });
@@ -731,7 +723,7 @@ impl App {
                     ui.add_space(10.0);
                     style::title(ui, icon::TIMER, "Scheduler");
                     for l in lines.lock().expect("agent log").iter().rev().take(20) {
-                        ui.label(RichText::new(l).size(12.5).color(MUTED));
+                        ui.label(RichText::new(l).size(11.5).color(MUTED));
                     }
                 }
             });
@@ -747,7 +739,7 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         style::dot(ui, color, 6.0);
-                        ui.label(RichText::new(&job.name).size(17.0).family(style::semibold()));
+                        ui.label(RichText::new(&job.name).size(15.0).family(style::semibold()));
                         let (kic, kword) = editor::kind_word(job.kind);
                         style::badge(ui, &style::label(kic, kword), MUTED, style::SURFACE2);
                         style::badge(
@@ -778,18 +770,19 @@ impl App {
                         } else {
                             icon::FOLDER
                         }).color(AMBER));
-                        ui.label(job.sources.join(", "));
-                        ui.label(RichText::new(icon::FORWARD).color(MUTED));
-                        ui.label(RichText::new(icon::DRIVE).color(ACCENT));
-                        ui.label(&job.destination);
                         let n = job.skip.len() + job.skip_types.len() + job.exclude.len();
                         if n > 0 {
-                            style::badge(
-                                ui,
-                                &style::label(icon::BLOCK, &format!("{n} excluded")),
-                                MUTED,
-                                style::SURFACE2,
-                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                style::badge(
+                                    ui,
+                                    &style::label(icon::BLOCK, &format!("{n} excluded")),
+                                    MUTED,
+                                    style::SURFACE2,
+                                );
+                                path_line(ui, job);
+                            });
+                        } else {
+                            path_line(ui, job);
                         }
                     });
                     ui.horizontal(|ui| {
@@ -809,7 +802,7 @@ impl App {
                         // The summary names the unreadable files itself.
                         let s = tidy_summary(&r.summary, admin_banner);
                         if !s.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(s).size(12.5).color(MUTED)).truncate());
+                            ui.add(egui::Label::new(RichText::new(s).size(11.5).color(MUTED)).truncate());
                         }
                     }
                 });
@@ -960,13 +953,21 @@ pub fn dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
 }
 
 /// One entry in the menu on the left.
+/// "sources → destination" on one line, cut short to fit (full on hover).
+fn path_line(ui: &mut egui::Ui, job: &Job) {
+    let text = format!("{}  {}  {}", job.sources.join(", "), icon::FORWARD, job.destination);
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.add(egui::Label::new(&text).truncate()).on_hover_text(&text);
+    });
+}
+
 fn nav_item(ui: &mut egui::Ui, selected: bool, ic: &str, text: &str) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::click());
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, 8, ACCENT_BG);
         p.rect_filled(
-            egui::Rect::from_min_size(rect.left_top() + egui::vec2(0.0, 9.0), egui::vec2(3.0, 20.0)),
+            egui::Rect::from_min_size(rect.left_top() + egui::vec2(0.0, 7.0), egui::vec2(3.0, 16.0)),
             2,
             ACCENT,
         );
@@ -975,17 +976,17 @@ fn nav_item(ui: &mut egui::Ui, selected: bool, ic: &str, text: &str) -> egui::Re
     }
     let fg = if selected { Color32::WHITE } else { style::TEXT };
     p.text(
-        rect.left_center() + egui::vec2(14.0, 0.0),
+        rect.left_center() + egui::vec2(12.0, 0.0),
         egui::Align2::LEFT_CENTER,
         ic,
-        egui::FontId::proportional(17.0),
+        egui::FontId::proportional(14.0),
         if selected { Color32::WHITE } else { MUTED },
     );
     p.text(
-        rect.left_center() + egui::vec2(42.0, 0.0),
+        rect.left_center() + egui::vec2(36.0, 0.0),
         egui::Align2::LEFT_CENTER,
         text,
-        egui::FontId::new(15.0, if selected { style::semibold() } else { egui::FontFamily::Proportional }),
+        egui::FontId::new(13.0, if selected { style::semibold() } else { egui::FontFamily::Proportional }),
         fg,
     );
     r
@@ -1006,4 +1007,18 @@ fn tidy_summary(summary: &str, admin_banner: bool) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+#[cfg(test)]
+mod tidy_tests {
+    use super::tidy_summary;
+
+    #[test]
+    fn the_banner_says_it_so_the_card_does_not() {
+        let s = r"no shadow copy (could not start a shadow copy: access denied (shadow copies need administrator rights) (0x80070005)), files read live; C:\Docs: snapshot 3, 2 files";
+        assert_eq!(tidy_summary(s, true), r"C:\Docs: snapshot 3, 2 files");
+        assert_eq!(tidy_summary(s, false), s);
+        let fat = r"C:\x: no shadow copy (FAT32 has none), read live";
+        assert_eq!(tidy_summary(fat, true), fat);
+    }
 }

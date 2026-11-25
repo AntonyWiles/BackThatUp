@@ -31,7 +31,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, _ctx: &egui::Context) {
         style::card(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(icon::INFO).size(20.0).color(MUTED));
+                ui.label(RichText::new(icon::INFO).size(17.0).color(MUTED));
                 ui.label("No jobs yet");
                 if style::primary(ui, true, icon::ADD, "New job").clicked() {
                     editor::open(app, None);
@@ -75,7 +75,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, _ctx: &egui::Context) {
                                     egui::Label::new(
                                         RichText::new(&job.name)
                                             .family(style::semibold())
-                                            .size(15.0),
+                                            .size(13.5),
                                     )
                                     .truncate(),
                                 );
@@ -85,7 +85,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, _ctx: &egui::Context) {
                                 }
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(words).size(12.5).color(MUTED),
+                                        RichText::new(words).size(11.5).color(MUTED),
                                     )
                                     .truncate(),
                                 );

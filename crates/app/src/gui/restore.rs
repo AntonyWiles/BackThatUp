@@ -252,7 +252,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 if !pi.style.is_empty() && pi.style != "unknown" {
                     meta.push(pi.style.to_uppercase());
                 }
-                ui.label(RichText::new(meta.join(" · ")).size(12.5).color(MUTED));
+                ui.label(RichText::new(meta.join(" · ")).size(11.5).color(MUTED));
             });
         }
         // Breadcrumb.
