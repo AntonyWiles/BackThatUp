@@ -822,11 +822,6 @@ fn cell(ui: &mut egui::Ui, w: f32, h: f32, widget: impl egui::Widget) -> egui::R
     .inner
 }
 
-fn kind_word(k: Kind) -> String {
-    let (ic, w) = editor::kind_word(k);
-    style::label(ic, w)
-}
-
 /// The right-click menu for `paths` (the selection, or the row clicked).
 fn context_menu(ui: &mut egui::Ui, cfg: &Config, cov: &Coverage, paths: &[String], acts: &mut Vec<Act>) {
     ui.set_min_width(240.0);
@@ -1555,14 +1550,6 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
     };
     let Some(e) = entry else {
         style::title(ui, icon::DRIVE, "This PC");
-        ui.label(
-            RichText::new(
-                "Every drive, folder and file, with what your backup jobs do with it. \
-                 Click a drive to look inside, click an item to see which jobs back it up, \
-                 and right-click it to back it up now, make a new job, or add it to one.",
-            )
-            .color(MUTED),
-        );
         ui.add_space(8.0);
         jobs_summary(app, ui, now);
         return;
@@ -1606,7 +1593,7 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
             if let Some(f) = &l.changed {
                 let short = f.strip_prefix(e.full.as_str()).unwrap_or(f).trim_start_matches('\\');
                 ui.add(
-                    egui::Label::new(RichText::new(format!("For one, {short} was written since")).size(12.5))
+                    egui::Label::new(RichText::new(format!("Changed: {short}")).size(12.5))
                         .wrap(),
                 );
             }
@@ -1624,7 +1611,7 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
     });
     ui.add_space(8.0);
     if hits.is_empty() {
-        ui.label(RichText::new("No backup job includes this.").color(MUTED));
+        ui.label(RichText::new("Not in any job").color(MUTED));
         let addable: Vec<&Job> = app.cfg.jobs.iter().filter(|j| !j.kind.one_source()).collect();
         if !addable.is_empty() {
             ui.horizontal_wrapped(|ui| {
@@ -1638,94 +1625,24 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
         }
         return;
     }
-    style::title(ui, icon::LIBRARY, "Jobs that cover this");
+    style::title(ui, icon::LIBRARY, "Jobs");
     for h in &hits {
         let j = &app.cfg.jobs[h.job];
         style::card(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (hc, _) = job_health(j, &app.state, now);
-                style::dot(ui, hc, 5.0);
-                ui.label(RichText::new(&j.name).family(style::semibold()).size(15.0));
-                style::badge(ui, &kind_word(j.kind), MUTED, style::SURFACE2);
-            });
-            let cc = match h.cover {
-                Cover::Whole => GREEN,
-                Cover::Part => ACCENT,
-                _ => MUTED,
-            };
-            ui.label(RichText::new(h.cover.word()).color(cc));
-            egui::Grid::new(("cmd_job", h.job))
-                .num_columns(2)
-                .spacing([10.0, 2.0])
-                .show(ui, |ui| {
-                    let mut row = |k: &str, val: String, c: Color32| {
-                        ui.label(RichText::new(k).size(12.5).color(MUTED));
-                        ui.add(egui::Label::new(RichText::new(val).size(12.5).color(c)).wrap());
-                        ui.end_row();
-                    };
-                    let (hc, ht) = job_health(j, &app.state, now);
-                    row("Health", ht, hc);
-                    row("Source", h.source.clone(), style::TEXT);
-                    row("Backed up to", j.destination.clone(), style::TEXT);
-                    match app.state.last_ok.get(&j.name) {
-                        Some(r) => row(
-                            "Last good run",
-                            format!("{} ({})", time::ago(r.finished, now), time::format(r.finished)),
-                            style::TEXT,
-                        ),
-                        None => row("Last good run", "never".into(), AMBER),
-                    }
-                    if let Some(r) = app.state.last.get(&j.name) {
-                        row(
-                            "Last run",
-                            format!("{} {}", if r.ok { "OK" } else { "FAILED" }, time::ago(r.finished, now)),
-                            if r.ok { style::TEXT } else { RED },
-                        );
-                        if !r.summary.is_empty() {
-                            row("Result", r.summary.clone(), MUTED);
-                        }
-                    }
-                    if j.kind.uses_repo() {
-                        let checked = app.state.last_full_verify.get(&j.name).copied();
-                        row(
-                            "Last full check",
-                            checked
-                                .map(|t| format!("{} ({})", time::ago(t, now), time::format(t)))
-                                .unwrap_or_else(|| "never".into()),
-                            style::TEXT,
-                        );
-                        row(
-                            "Checked after runs",
-                            if j.verify { "yes (quick check)".into() } else { "no".into() },
-                            style::TEXT,
-                        );
-                    } else {
-                        row(
-                            "Copies re-read",
-                            if j.check_copies { "yes, after copying".into() } else { "no".into() },
-                            style::TEXT,
-                        );
-                    }
-                    row("Schedule", j.schedule.describe(), style::TEXT);
-                    if let Some(t) = btu_jobs::next_run(j, &app.state, now) {
-                        row("Next run", super::schedule::next_words(t, now), style::TEXT);
-                    }
-                    if !j.enabled {
-                        row("Job", "switched off".into(), AMBER);
-                    }
-                });
             let copy = coverage::copy_of(j, &h.source, &e.full);
-            if let Some(c) = &copy {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("Copy: {}", c.display())).size(12.5).color(MUTED),
-                    )
-                    .wrap(),
-                );
-            } else if !j.kind.uses_repo() && h.cover.backs_up() && app.state.last_ok.contains_key(&j.name) {
-                ui.label(RichText::new("No copy found in the destination").size(12.5).color(AMBER));
-            }
+            ui.horizontal_wrapped(|ui| {
+                let (hc, ht) = job_health(j, &app.state, now);
+                style::dot(ui, hc, 5.0);
+                ui.label(RichText::new(&j.name).family(style::semibold()));
+                let cc = match h.cover {
+                    Cover::Whole => GREEN,
+                    Cover::Part => ACCENT,
+                    _ => MUTED,
+                };
+                ui.label(RichText::new(h.cover.word()).size(12.5).color(cc));
+                ui.label(RichText::new(ht).size(12.5).color(hc));
+            });
             ui.horizontal_wrapped(|ui| {
                 if h.cover.backs_up()
                     && ui.add_enabled(!app.busy() && j.enabled, egui::Button::new(style::label(icon::PLAY, "Run"))).clicked()
