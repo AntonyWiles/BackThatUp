@@ -812,18 +812,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(icon::INFO).color(ACCENT));
-                                ui.label(
-                                    RichText::new(match ed.partition_mode {
-                                        PartitionMode::Image => {
-                                            "Raw sector image: clusters belonging to excluded files and folders are zeroed out so they take no space."
-                                        }
-                                        PartitionMode::Files => {
-                                            "Full partition snapshot: excluded files and folders are left out of the backup."
-                                        }
-                                    })
-                                    .size(12.5)
-                                    .color(MUTED),
-                                );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -962,36 +950,6 @@ pub fn kind_word(k: Kind) -> (&'static str, &'static str) {
         Kind::Mirror => (icon::COPY, "Mirror"),
         Kind::Update => (icon::FORWARD, "Copy new and changed"),
         Kind::Sync => (icon::SYNC, "Two-way sync"),
-    }
-}
-
-/// What each type does, in a sentence.
-pub fn kind_about(k: Kind) -> &'static str {
-    match k {
-        Kind::Folders => {
-            "Each backup is a normal dated folder you can open in Explorer. \
-             Files that haven't changed take no extra space."
-        }
-        Kind::Versioned => {
-            "Every version, compressed and deduplicated: the smallest backups, \
-             but you need BackThatUp to open them."
-        }
-        Kind::Partition => {
-            "Back up a whole partition using Volume Shadow Copy (VSS), as a raw \
-             sector image or a full file snapshot."
-        }
-        Kind::Mirror => {
-            "The destination becomes an exact copy of the source. Files \
-             deleted from the source are deleted there too."
-        }
-        Kind::Update => {
-            "New and changed files are copied. Nothing is ever deleted from \
-             the destination."
-        }
-        Kind::Sync => {
-            "Two folders kept the same: changes on either side are copied to \
-             the other."
-        }
     }
 }
 
@@ -1240,12 +1198,8 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
                                 } else {
                                     ACCENT
                                 }));
-                                if matches!(k, Kind::Folders) {
-                                    style::badge(ui, "Recommended", Color32::WHITE, style::SURFACE2);
-                                }
                             });
                             ui.label(RichText::new(title).family(style::semibold()).size(16.0));
-                            ui.label(RichText::new(kind_about(k)).size(12.5).color(MUTED));
                         });
                     })
                     .response
@@ -1278,18 +1232,6 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
                     (PartitionMode::Files, icon::FOLDER, "Full file snapshot"),
                 ],
             );
-            ui.label(
-                RichText::new(match ed.partition_mode {
-                    PartitionMode::Image => {
-                        "Reads partition sectors directly from the VSS volume in deduplicated 1 MiB blocks. Excluded files' clusters are zeroed out."
-                    }
-                    PartitionMode::Files => {
-                        "Backs up every file and folder on the partition plus partition metadata, allowing file-by-file browsing and restore."
-                    }
-                })
-                .size(12.5)
-                .color(MUTED),
-            );
             if ed.partition_mode == PartitionMode::Image {
                 ui.add_space(6.0);
                 let mut smart = !ed.image_all_sectors;
@@ -1303,67 +1245,9 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
                 {
                     ed.image_all_sectors = !smart;
                 }
-                ui.label(
-                    RichText::new(if smart {
-                        "Uses the volume allocation bitmap to skip unused space: much faster and smaller."
-                    } else {
-                        "Reads every sector on the partition from start to finish (all-zero blocks are still elided)."
-                    })
-                    .size(12.5)
-                    .color(MUTED),
-                );
             }
         });
     }
-    ui.add_space(10.0);
-    style::card(ui, |ui| {
-        ui.set_width(ui.available_width());
-        style::title(ui, icon::EYE, "What you will find in the destination");
-        let lines: &[&str] = match ed.kind {
-            Kind::Folders => &[
-                "A folder per backup, named by date and time, for example \"2026-11-24 020000\".",
-                "Inside it, your files as they were, under the drive letter: C\\Users\\you\\Documents\\…",
-                "Open any of them in Explorer, or copy a file back by hand. No app needed.",
-                "Files that didn't change are hard links to the previous backup, so they take no extra space (on NTFS drives; elsewhere they are copied).",
-            ],
-            Kind::Versioned => &[
-                "A BackThatUp repository: your files split into chunks, compressed (zstd), stored once however many backups use them, and checked with BLAKE3 hashes.",
-                "Not readable in Explorer. Use Restore in this app (or \"btu restore\") to get files back.",
-                "Pick this when space matters most, or for many versions of big files that change a little.",
-            ],
-            Kind::Partition => match ed.partition_mode {
-                PartitionMode::Image => &[
-                    "A BackThatUp repository storing a compressed, deduplicated raw sector image of the partition (1 MiB blocks, verified with BLAKE3 hashes).",
-                    "Always captured from a frozen Volume Shadow Copy (VSS) so open, locked and system files are consistent. Needs administrator rights.",
-                    "Unallocated free space can be skipped, and clusters of excluded files/folders (like pagefile.sys and hiberfil.sys) are zeroed out.",
-                    "Restore as a .img file from the Restore tab, or directly to a non-system partition with \"btu restore --to-partition --force\".",
-                ],
-                PartitionMode::Files => &[
-                    "A BackThatUp repository storing every file and folder on the partition plus its volume/partition metadata, compressed and deduplicated.",
-                    "Always captured from a frozen Volume Shadow Copy (VSS) so open and locked files are consistent. Needs administrator rights.",
-                    "Browse and restore individual files, folders or the entire partition from the Restore tab.",
-                ],
-            },
-            Kind::Mirror => &[
-                "An exact, normal copy of the source folder, readable in Explorer.",
-                "Only the latest state: older versions are not kept, apart from the undo folder below.",
-            ],
-            Kind::Update => &[
-                "A normal copy of the source folder, readable in Explorer.",
-                "Files you delete from the source stay in the destination, so it only ever grows.",
-            ],
-            Kind::Sync => &[
-                "Both folders hold the same normal files. Edit either one; the other catches up on the next run.",
-                "A file deleted on one side is deleted on the other.",
-            ],
-        };
-        for l in lines {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("•").color(MUTED));
-                ui.label(*l);
-            });
-        }
-    });
     if ed.kind == Kind::Sync {
         ui.add_space(10.0);
         style::card(ui, |ui| {
@@ -1376,18 +1260,6 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
                     (Conflict::KeepBoth, icon::COPY, "Keep both copies"),
                     (Conflict::Newer, icon::CLOCK, "Newer one wins"),
                 ],
-            );
-            ui.label(
-                RichText::new(match ed.conflict {
-                    Conflict::KeepBoth => {
-                        "The newer one keeps the name; the other is kept beside it as \"name (conflict …)\"."
-                    }
-                    Conflict::Newer => {
-                        "The older one is replaced (and kept in the undo folder when that is on)."
-                    }
-                })
-                .size(12.5)
-                .color(MUTED),
             );
         });
     }
@@ -1458,13 +1330,6 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
                 ui.colored_label(style::AMBER, style::label(icon::WARNING, "more than is free"));
             }
         });
-        if ed.kind.uses_repo() {
-            ui.label(
-                RichText::new("Compression and deduplication usually make it smaller.")
-                    .size(12.5)
-                    .color(MUTED),
-            );
-        }
     });
     ui.add_space(10.0);
     if ed.kind_keeps_versions() {
@@ -1492,11 +1357,6 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
                         ui.label(RichText::new("days").color(MUTED));
                     }
                 });
-                ui.label(
-                    RichText::new("They go into .btu-deleted in the destination, in a folder per run.")
-                        .size(12.5)
-                        .color(MUTED),
-                );
             });
         });
     }
@@ -1507,14 +1367,6 @@ fn versions_to_keep(ed: &mut Editor, ui: &mut egui::Ui) {
     style::card(ui, |ui| {
         ui.set_width(ui.available_width());
         style::title(ui, icon::HISTORY, "Versions to keep");
-        ui.label(
-            RichText::new(
-                "Older backups are thinned out after each run. The newest is always kept. \
-                 Leave all at – to keep every version.",
-            )
-            .size(12.5)
-            .color(MUTED),
-        );
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for (label, v) in [
@@ -1622,11 +1474,6 @@ fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
                 icon::EYE,
                 "Read each copied file back and compare it with the original",
             );
-            ui.label(
-                RichText::new("Slower, but a bad disk or cable is caught at once.")
-                    .size(12.5)
-                    .color(MUTED),
-            );
         });
         return;
     }
@@ -1646,24 +1493,6 @@ fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
         ) {
             ed.compression = Some(comp);
         }
-        ui.label(
-            RichText::new(match comp {
-                Compression::None => {
-                    "No compression: fastest CPU usage, stores raw deduplicated data."
-                }
-                Compression::Fast => {
-                    "zstd level 1: very fast with good space savings for large partitions."
-                }
-                Compression::Balanced => {
-                    "zstd level 3 (default): strong compression at high multi-core speed."
-                }
-                Compression::Max => {
-                    "zstd level 19: smallest backups, much slower CPU compression."
-                }
-            })
-            .size(12.5)
-            .color(MUTED),
-        );
     });
     ui.add_space(10.0);
     style::card(ui, |ui| {
@@ -1680,9 +1509,9 @@ fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
                 ui.add(egui::DragValue::new(&mut ed.test_restore).range(0..=10_000));
                 ui.label(
                     RichText::new(if is_img {
-                        "random image blocks: decompress and verify BLAKE3 hashes"
+                        "blocks"
                     } else {
-                        "random files to a scratch folder and compare them"
+                        "files"
                     })
                     .color(MUTED),
                 );
@@ -1690,7 +1519,6 @@ fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
         });
         ui.horizontal(|ui| {
             style::switch_row(ui, &mut ed.verify, "", "Quick check");
-            ui.label(RichText::new("make sure every piece the backups need is there").color(MUTED));
         });
         ui.horizontal(|ui| {
             let mut on = ed.full_verify_days > 0;
@@ -1726,15 +1554,6 @@ fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
                     );
                 }
             });
-            ui.label(
-                RichText::new(
-                    "Full partition backups always read from a frozen Volume Shadow Copy so open, \
-                     locked and system files are captured from one consistent moment. Runs fail \
-                     instead of falling back if VSS is unavailable.",
-                )
-                .size(12.5)
-                .color(MUTED),
-            );
         } else {
             style::segmented(
                 ui,
@@ -1744,14 +1563,6 @@ fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
                     (Vss::Require, icon::SHIELD, "Always shadow copy"),
                     (Vss::Off, icon::CLOSE, "Never"),
                 ],
-            );
-            ui.label(
-                RichText::new(
-                    "A shadow copy reads files as they were at one moment, even ones open in \
-                     other programs. It needs administrator rights.",
-                )
-                .size(12.5)
-                .color(MUTED),
             );
         }
     });
@@ -1777,14 +1588,6 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
                 }
             });
         });
-        ui.label(
-            RichText::new(
-                "One partition per job. Every file and folder on it is backed up via Volume Shadow Copy (VSS), \
-                 minus anything you exclude in the Exclusions tab.",
-            )
-            .size(12.5)
-            .color(MUTED),
-        );
         ui.add_space(6.0);
 
         let selected_root = ed.sel.sources.first().cloned().unwrap_or_default();

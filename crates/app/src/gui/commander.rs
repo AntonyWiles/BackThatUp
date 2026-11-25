@@ -851,7 +851,6 @@ fn context_menu(ui: &mut egui::Ui, cfg: &Config, cov: &Coverage, paths: &[String
 
     if ui
         .add_enabled(!backing.is_empty(), egui::Button::new(style::label(icon::PLAY, "Back up now")))
-        .on_disabled_hover_text("No job backs this up yet: make a new job, or add it to one")
         .clicked()
     {
         push(ui, Act::BackUp(paths.to_vec()));
@@ -876,8 +875,7 @@ fn context_menu(ui: &mut egui::Ui, cfg: &Config, cov: &Coverage, paths: &[String
                 }
             }
         })
-        .response
-        .on_disabled_hover_text("No job that backs up several folders, or they all have it already");
+        .response;
     });
     if !sayers.is_empty() {
         ui.separator();
@@ -1094,14 +1092,11 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                     })
                 });
             if style::primary(ui, can, icon::PLAY, "Back up now")
-                .on_hover_text("Run every job that backs up the selection (or this folder)")
-                .on_disabled_hover_text("No job backs this up yet; right-click it to make one")
                 .clicked()
             {
                 acts.push(Act::BackUp(targets.clone()));
             }
             if style::button(ui, icon::ADD, "New job")
-                .on_hover_text("A new backup job for the selection (or this folder)")
                 .clicked()
             {
                 acts.push(Act::NewJob(targets));

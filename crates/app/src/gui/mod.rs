@@ -642,14 +642,17 @@ impl App {
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.label(RichText::new(headline).size(22.0).family(style::semibold()));
-                        ui.label(RichText::new(match newest {
-                            Some(t) => format!(
-                                "Last backup {} ({})",
-                                time::ago(t, now),
-                                time::format(t)
-                            ),
-                            None => "No backup has finished yet".into(),
-                        }).color(MUTED));
+                        // With one job its card below already says this.
+                        if self.cfg.jobs.len() > 1 {
+                            ui.label(RichText::new(match newest {
+                                Some(t) => format!(
+                                    "Last backup {} ({})",
+                                    time::ago(t, now),
+                                    time::format(t)
+                                ),
+                                None => "No backup has finished yet".into(),
+                            }).color(MUTED));
+                        }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let enabled: Vec<Job> =
@@ -737,6 +740,7 @@ impl App {
         let mut edit = None;
         let mut toggle = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
+            let admin_banner = !self.prefs.elevated && !self.prefs.banner_closed;
             for (i, job) in self.cfg.jobs.iter().enumerate() {
                 let (color, text) = job_health(job, &self.state, now);
                 style::card(ui, |ui| {
@@ -763,7 +767,7 @@ impl App {
                                 edit = Some(i);
                             }
                             let mut on = job.enabled;
-                            if style::switch(ui, &mut on).on_hover_text(if on { "On" } else { "Off" }).changed() {
+                            if style::switch(ui, &mut on).changed() {
                                 toggle = Some(i);
                             }
                         });
@@ -803,7 +807,10 @@ impl App {
                     });
                     if let Some(r) = self.state.last.get(&job.name) {
                         // The summary names the unreadable files itself.
-                        ui.add(egui::Label::new(RichText::new(&r.summary).size(12.5).color(MUTED)).truncate());
+                        let s = tidy_summary(&r.summary, admin_banner);
+                        if !s.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(s).size(12.5).color(MUTED)).truncate());
+                        }
                     }
                 });
                 ui.add_space(8.0);
@@ -982,4 +989,21 @@ fn nav_item(ui: &mut egui::Ui, selected: bool, ic: &str, text: &str) -> egui::Re
         fg,
     );
     r
+}
+
+/// A run's summary for a job card. While the administrator banner is up it
+/// already says shadow copies need administrator rights, so that part is
+/// left out here.
+fn tidy_summary(summary: &str, admin_banner: bool) -> String {
+    if !admin_banner {
+        return summary.to_string();
+    }
+    summary
+        .split("; ")
+        .filter(|p| {
+            let p = p.to_ascii_lowercase();
+            !(p.contains("no shadow copy") && (p.contains("administrator") || p.contains("access denied")))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }

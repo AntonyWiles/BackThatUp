@@ -410,13 +410,6 @@ fn tree_card(
         });
         ui.add_space(4.0);
         if sel.sources.is_empty() {
-            ui.add_space(20.0);
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new("This job backs up nothing yet. Choose folders in Files first.")
-                        .color(MUTED),
-                );
-            });
             return;
         }
         for a in tree.show(ui, sel, true) {
@@ -688,7 +681,6 @@ fn ready_made(
                     ui.horizontal(|ui| {
                         let mut a = all;
                         if style::switch(ui, &mut a)
-                            .on_hover_text(if all { "Back them all up" } else { "Exclude them all" })
                             .clicked()
                         {
                             for x in *exts {

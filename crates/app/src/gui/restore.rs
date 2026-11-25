@@ -102,7 +102,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             for v in versions.iter().rev().take(8) {
                 if ui
                     .small_button(&v.name)
-                    .on_hover_text("Open this version in Explorer; copy back what you need")
                     .clicked()
                 {
                     let _ = std::process::Command::new("explorer").arg(&v.path).spawn();
@@ -112,7 +111,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
     let Some(repo_path) = app.restore.loaded_repo.clone() else {
         ui.add_space(20.0);
-        ui.weak("Open a backup destination to see its snapshots.");
         return;
     };
     ui.horizontal(|ui| {
@@ -130,7 +128,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         }
         if ui
             .add_enabled(!busy, egui::Button::new("Full check"))
-            .on_hover_text("Re-read and re-hash every chunk")
             .clicked()
         {
             verify_repo(app, ctx, repo_path.clone(), true);
@@ -233,14 +230,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 human_bytes(img.zero_bytes)
             ));
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "Restore below writes a verified raw .img file. To write directly to a non-system \
-                     partition, run \"btu restore <repo> <snapshot> <drive> --to-partition --force\".",
-                )
-                .size(12.5)
-                .color(MUTED),
-            );
         });
         ui.add_space(8.0);
     } else {
@@ -392,11 +381,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 !busy,
                 egui::Button::new(if is_image { "Verify sample blocks" } else { "Test restore" }),
             )
-            .on_hover_text(if is_image {
-                "Read and BLAKE3-verify 50 random blocks of this partition image"
-            } else {
-                "Restore 50 random files in memory and compare them with the originals"
-            })
             .clicked()
         {
             do_test = true;

@@ -275,7 +275,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 
     let Some(root) = app.map.root.as_ref() else {
         ui.add_space(20.0);
-        ui.weak("Pick a drive or folder and press Scan.");
         return;
     };
 

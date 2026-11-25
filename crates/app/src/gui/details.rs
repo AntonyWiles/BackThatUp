@@ -229,7 +229,6 @@ impl Details {
         ui.add_space(4.0);
         let Some(folder) = self.folder.clone() else {
             ui.add_space(20.0);
-            ui.label(RichText::new("Click a folder in the tree to see its files here.").color(MUTED));
             return (actions, None);
         };
         // Path and going up.
@@ -374,7 +373,6 @@ impl Details {
                             };
                             let tickable = *s != Status::Outside;
                             if files::tick_box(ui, m, tickable)
-                                .on_hover_text(if *s == Status::In { "Click to exclude" } else { "Click to back up" })
                                 .clicked()
                                 && tickable
                             {

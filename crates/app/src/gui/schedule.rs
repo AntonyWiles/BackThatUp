@@ -204,12 +204,6 @@ pub fn show(ui: &mut egui::Ui, e: &mut Edit, x: Extras, now: u64) {
         style::title(ui, icon::SLIDERS, "Also");
         if x.allow_watch {
             style::switch_row(ui, x.watch, icon::EYE, "Run when files change");
-        } else {
-            ui.label(
-                RichText::new("Full partition backups run on a schedule or manually (not on every file change).")
-                    .size(12.5)
-                    .color(MUTED),
-            );
         }
         if matches!(e.mode, Mode::Weekly | Mode::Monthly) {
             style::switch_row(ui, x.catch_up, icon::HISTORY, "Catch up if the PC was off");

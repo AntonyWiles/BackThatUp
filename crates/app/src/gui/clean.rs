@@ -89,7 +89,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         {
             app.toast(e, false);
         }
-        ui.weak("Temp files, crash dumps, caches, update downloads, old logs, recycle bin. Nothing is deleted until you confirm.");
     });
     if let Some(r) = &app.clean.report {
         ui.add_space(6.0);
@@ -108,10 +107,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     ui.separator();
 
     let Some(p) = &app.clean.preview else {
-        if app.clean.report.is_none() {
-            ui.add_space(20.0);
-            ui.weak("Press 'Look for junk' to see what can be cleaned and how much space it frees.");
-        }
         return;
     };
     if p.cancelled {
@@ -218,9 +213,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         human_bytes(bytes)
                     ))
                     .strong(),
-                )
-                .on_hover_text(
-                    "Files that are in use, or have changed since the list was made, are left alone.",
                 );
             } else if ui
                 .add_enabled(

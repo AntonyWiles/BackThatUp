@@ -129,10 +129,6 @@ pub fn banner(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(icon::SHIELD).color(AMBER).size(18.0));
                 ui.label(RichText::new("Not running as administrator.").strong());
-                ui.label(
-                    RichText::new("Files open in other programs can't be read from a shadow copy.")
-                        .color(MUTED),
-                );
                 if style::primary(ui, true, icon::SHIELD, "Restart as administrator").clicked() {
                     restart = true;
                 }
@@ -178,49 +174,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 if elevated {
                     style::dot(ui, GREEN, 5.0);
-                    ui.label("This window is running as administrator.");
+                    ui.label("Administrator");
                 } else {
                     style::dot(ui, AMBER, 5.0);
-                    ui.label("This window is running without administrator rights.");
+                    ui.label("Not administrator");
                     if style::primary(ui, true, icon::SHIELD, "Restart as administrator").clicked() {
                         restart = true;
                     }
                 }
             });
-            ui.label(
-                RichText::new(
-                    "Administrator rights let backups use shadow copies, so files that are open \
-                     in other programs (Outlook, databases, browsers) are backed up too.",
-                )
-                .size(12.5)
-                .color(MUTED),
-            );
             ui.add_space(4.0);
             if style::switch_row(ui, &mut always, icon::SHIELD, "Always start BackThatUp as administrator")
                 .changed()
             {
                 always_changed = true;
             }
-            ui.label(
-                RichText::new("Windows asks for permission each time the window opens.")
-                    .size(12.5)
-                    .color(MUTED),
-            );
         });
         ui.add_space(10.0);
 
         style::card(ui, |ui| {
             ui.set_width(ui.available_width());
             style::title(ui, icon::POWER, "Background service");
-            ui.label(
-                RichText::new(
-                    "The service runs scheduled backups with administrator rights, even when \
-                     this window is closed or nobody is signed in. While it runs, the window's \
-                     own scheduler is not needed.",
-                )
-                .size(12.5)
-                .color(MUTED),
-            );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let (color, text) = match &svc {
@@ -258,11 +232,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 }
             });
             if !elevated {
-                ui.label(
-                    RichText::new("Windows will ask for administrator permission.")
-                        .size(12.5)
-                        .color(MUTED),
-                );
             }
         });
         ui.add_space(10.0);
