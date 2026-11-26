@@ -132,6 +132,18 @@ pub struct ForgetReport {
 
 /// Forget the snapshots `policy` doesn't keep. With `dry_run`, only report.
 pub fn forget(repo: &mut Repo, policy: &Policy, dry_run: bool) -> Result<ForgetReport> {
+    forget_where(repo, policy, dry_run, &|_| true)
+}
+
+/// [`forget`], looking only at the snapshots `only` picks; the others are
+/// neither reported nor forgotten. For a job sharing a repository: only its
+/// own snapshots follow its rules.
+pub fn forget_where(
+    repo: &mut Repo,
+    policy: &Policy,
+    dry_run: bool,
+    only: &dyn Fn(&Snapshot) -> bool,
+) -> Result<ForgetReport> {
     if policy.is_empty() {
         return Err(Error::Invalid(
             "no keep rule given; that would forget every snapshot".into(),
@@ -142,7 +154,8 @@ pub fn forget(repo: &mut Repo, policy: &Policy, dry_run: bool) -> Result<ForgetR
     } else {
         Some(repo.lock("forget")?)
     };
-    let snaps = repo.snapshots()?;
+    let mut snaps = repo.snapshots()?;
+    snaps.retain(|(_, s)| only(s));
     let decisions = plan(&snaps, policy);
     let mut report = ForgetReport {
         decisions,

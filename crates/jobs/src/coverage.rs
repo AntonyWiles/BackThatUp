@@ -233,8 +233,12 @@ pub fn copy_of(job: &Job, source: &str, path: &str) -> Option<PathBuf> {
     let base = match job.kind {
         Kind::Mirror | Kind::Update | Kind::Sync => dest.to_path_buf(),
         Kind::Folders => {
-            let v = folders::list(dest).pop()?;
-            v.path.join(folders::layout(Path::new(source)).ok()?)
+            let lay = folders::layout(Path::new(source)).ok()?;
+            folders::restorable(dest, &job.name, std::slice::from_ref(&source.to_string()))
+                .into_iter()
+                .rev()
+                .map(|v| v.path.join(&lay))
+                .find(|p| p.is_dir())?
         }
         Kind::Versioned | Kind::Partition => return None,
     };

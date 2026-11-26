@@ -385,9 +385,11 @@ impl Job {
         if self.name.trim().is_empty() {
             return Err("a job needs a name".into());
         }
+        // Plain-folder versions carry the job's name in their folder name.
         if self
             .name
             .contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+            || self.name.chars().any(char::is_control)
         {
             return Err("job names can't contain \\ / : * ? \" < > |".into());
         }
@@ -467,6 +469,62 @@ pub struct Config {
     /// What every job leaves out (unless it turns `shared_skip` off).
     #[serde(default, skip_serializing_if = "SkipList::is_empty")]
     pub skip: SkipList,
+}
+
+impl Config {
+    /// Refuse `job` (replacing the job named `replacing`, if any) when its
+    /// destination would mix with another job's: the same folder, or one
+    /// inside the other. Allowed: plain-folder jobs, whose versions carry
+    /// the job's name, in the same folder or inside one another; and
+    /// repository jobs sharing a repository, whose snapshots record their
+    /// source, unless both back up the same folder.
+    pub fn check_destination(&self, job: &Job, replacing: Option<&str>) -> Result<(), String> {
+        let d = Path::new(&job.destination);
+        for o in &self.jobs {
+            if Some(o.name.as_str()) == replacing || o.name == job.name {
+                continue;
+            }
+            let od = Path::new(&o.destination);
+            if crate::fsutil::same(d, od) {
+                if job.kind == Kind::Folders && o.kind == Kind::Folders {
+                    continue;
+                }
+                if job.kind.uses_repo() && o.kind.uses_repo() {
+                    // Snapshots are grouped by source for retention.
+                    let key = |j: &Job, s: &str| match j.kind {
+                        Kind::Partition => btu_scan::partitions::normalize_root(s)
+                            .unwrap_or_else(|| s.to_string()),
+                        _ => s.to_string(),
+                    };
+                    if let Some(s) = job.sources.iter().find(|s| {
+                        o.sources.iter().any(|x| {
+                            crate::fsutil::same(Path::new(&key(job, s)), Path::new(&key(o, x)))
+                        })
+                    }) {
+                        return Err(format!(
+                            "job '{}' already backs up {s} into {}",
+                            o.name, o.destination
+                        ));
+                    }
+                    continue;
+                }
+                return Err(format!("{} is job '{}'s destination", job.destination, o.name));
+            }
+            if crate::fsutil::inside(d, od) && o.kind != Kind::Folders {
+                return Err(format!(
+                    "{} is inside job '{}'s destination {}",
+                    job.destination, o.name, o.destination
+                ));
+            }
+            if crate::fsutil::inside(od, d) && job.kind != Kind::Folders {
+                return Err(format!(
+                    "job '{}'s destination {} is inside {}",
+                    o.name, o.destination, job.destination
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The shared skip list: file types, rules, paths and a size limit that

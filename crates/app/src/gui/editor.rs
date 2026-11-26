@@ -1881,13 +1881,34 @@ pub fn save_editor(app: &mut App) -> Result<String, String> {
     if clash {
         return Err(format!("there is already a job called '{}'", job.name));
     }
+    app.cfg.check_destination(&job, original.as_deref())?;
+    // A renamed plain-folder job keeps its versions: they carry its name.
+    let retag = ed.saved.as_ref().filter(|old| {
+        old.name != job.name
+            && old.kind == Kind::Folders
+            && job.kind == Kind::Folders
+            && btu_jobs::fsutil::same(
+                std::path::Path::new(&old.destination),
+                std::path::Path::new(&job.destination),
+            )
+    });
+    let retag = retag.map(|old| old.name.clone());
     match original.and_then(|o| app.cfg.jobs.iter().position(|j| j.name == o)) {
         Some(i) => app.cfg.jobs[i] = job.clone(),
         None => app.cfg.jobs.push(job.clone()),
     }
     app.store.save(&app.cfg)?;
-    let msg = format!("Saved job '{}'", job.name);
-    app.toast(msg.clone(), true);
+    let mut msg = format!("Saved job '{}'", job.name);
+    let mut ok = true;
+    if let Some(old) = retag {
+        let (_, errors) =
+            btu_jobs::folders::retag(std::path::Path::new(&job.destination), &old, &job.name);
+        if let Some(e) = errors.first() {
+            msg.push_str(&format!("; {} versions keep the name '{old}': {e}", errors.len()));
+            ok = false;
+        }
+    }
+    app.toast(msg.clone(), ok);
     if let Some(ed) = app.editor.as_mut() {
         ed.saved = Some(job);
         ed.error = None;

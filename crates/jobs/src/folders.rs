@@ -1,20 +1,31 @@
 //! Versions as plain folders: each run makes `<destination>\<YYYY-MM-DD
-//! HHMMSS>\` holding an ordinary copy of the sources, readable in Explorer
-//! without this app.
+//! HHMMSS> [<job>]\` holding an ordinary copy of the sources, readable in
+//! Explorer without this app.
 //!
 //! - Each source is laid out by its full path: `C:\Users\x\Documents` goes to
 //!   `<version>\C\Users\x\Documents`, `\\server\share\p` to
 //!   `<version>\UNC\server\share\p`.
+//! - The folder name ends with the job's name, so several jobs can share one
+//!   destination: a job only links against, prunes and cleans up after its
+//!   own versions. A second version in the same second gets ` (n)` before
+//!   the job name.
 //! - Files unchanged since the previous version (same size and modified time,
 //!   and, for files modified around the time of that version, the same
 //!   bytes) are hard links to the previous version's file, so they take no
 //!   extra space. Where hard links can't be made (FAT/exFAT, some network
 //!   shares, the link limit) they are copied.
-//! - A version is written as `<stamp>.partial` and renamed when complete,
+//! - A version is written as `<name>.partial` and renamed when complete,
 //!   so a half-written one is never taken for a good one; left-over
-//!   `.partial` folders are removed by the next run.
+//!   `.partial` folders of the job are removed by its next run.
 //! - After each run the retention rules (as for versioned jobs, see
-//!   [`btu_core::forget`]) delete old versions; the newest is never deleted.
+//!   [`btu_core::forget`]) delete the job's old versions; its newest is never
+//!   deleted.
+//! - Versions made before names carried the job ("untagged") are never
+//!   deleted, except by [`Opts::adopt`]: when no other plain-folder job uses
+//!   the destination, an untagged version holding nothing but this job's
+//!   sources is renamed to the job's and from then on is one of its
+//!   versions. Untagged versions holding a source are still used to link
+//!   against and shown for restoring.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -29,11 +40,14 @@ use crate::fsutil::{self, Meta};
 /// One finished version folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Version {
-    /// The folder name, such as `2026-11-24 020000`.
+    /// The folder name, such as `2026-11-24 020000 [Documents]`.
     pub name: String,
     /// When the run that made it started (Unix seconds).
     pub time: u64,
     pub path: PathBuf,
+    /// The job that made it; `None` for versions from before folder names
+    /// carried the job.
+    pub job: Option<String>,
 }
 
 /// How [`run`] works.
@@ -43,6 +57,10 @@ pub struct Opts {
     pub retention: Policy,
     /// Re-read each copied file and compare it with the source.
     pub check_copies: bool,
+    /// Take over untagged versions that hold only this job's sources, and
+    /// remove untagged `.partial` folders. Only when no other plain-folder
+    /// job uses the destination.
+    pub adopt: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -64,6 +82,8 @@ pub struct Stats {
     pub checked: u64,
     /// Old versions deleted by the retention rules.
     pub removed: u64,
+    /// Untagged versions renamed to this job's (see [`Opts::adopt`]).
+    pub adopted: u64,
     pub errors: Vec<String>,
 }
 
@@ -86,6 +106,9 @@ impl Stats {
         if self.checked > 0 {
             s.push_str(&format!(", {} copies checked", self.checked));
         }
+        if self.adopted > 0 {
+            s.push_str(&format!(", {} untagged versions adopted", self.adopted));
+        }
         if self.removed > 0 {
             s.push_str(&format!(", {} old versions removed", self.removed));
         }
@@ -98,10 +121,11 @@ const README: &str = "README.txt";
 const README_TEXT: &str = "\
 This folder holds backups made by BackThatUp.
 
-Each folder named like 2026-11-24 020000 is one backup, named after the
-date and time (year-month-day hourminutesecond) it was made. Inside it are
-ordinary copies of the backed-up folders, under the drive letter they came
-from: C:\\Users\\you\\Documents is in <date folder>\\C\\Users\\you\\Documents.
+Each folder named like 2026-11-24 020000 [Documents] is one backup, named
+after the date and time (year-month-day hourminutesecond) it was made and,
+in brackets, the job that made it. Inside it are ordinary copies of the
+backed-up folders, under the drive letter they came from:
+C:\\Users\\you\\Documents is in <date folder>\\C\\Users\\you\\Documents.
 Folders on network shares (\\\\server\\share) are under UNC\\server\\share.
 
 To get a file back, open the date folder you want and copy the file out.
@@ -160,20 +184,51 @@ fn stamp(t: u64) -> String {
     btu_core::time::format(t).replace(':', "")
 }
 
-/// Parse a version folder name: `YYYY-MM-DD HHMMSS`, optionally followed by
-/// ` (n)` when several runs started in the same second. Returns the local
-/// time and `n` (1 without a suffix).
-fn parse_name(name: &str) -> Option<(Local, u32)> {
-    let (base, n) = match name.get(17..) {
-        Some("") => (name, 1),
-        Some(rest) => {
-            let n = rest.strip_prefix(" (")?.strip_suffix(')')?;
-            if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
+/// A version folder name: the stamp, ` (n)` for the n-th version of the job
+/// in that second (n > 1), and ` [job]`.
+fn version_name(stamp: &str, n: u32, job: &str) -> String {
+    if n > 1 {
+        format!("{stamp} ({n}) [{job}]")
+    } else {
+        format!("{stamp} [{job}]")
+    }
+}
+
+/// A parsed version folder name.
+struct Name {
+    local: Local,
+    /// The stamp, `YYYY-MM-DD HHMMSS`.
+    stamp: String,
+    /// 1 without a ` (n)` suffix.
+    n: u32,
+    job: Option<String>,
+}
+
+/// Parse a version folder name: `YYYY-MM-DD HHMMSS`, then ` (n)` when
+/// several runs started in the same second, then ` [job]` (missing in
+/// untagged versions).
+fn parse_name(name: &str) -> Option<Name> {
+    let base = name.get(..17)?;
+    let mut rest = &name[17..];
+    let mut n = 1;
+    if let Some(r) = rest.strip_prefix(" (") {
+        let end = r.find(')')?;
+        let digits = &r[..end];
+        if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        n = digits.parse().ok()?;
+        rest = &r[end + 1..];
+    }
+    let job = match rest {
+        "" => None,
+        _ => {
+            let j = rest.strip_prefix(" [")?.strip_suffix(']')?;
+            if j.is_empty() {
                 return None;
             }
-            (&name[..17], n.parse().ok()?)
+            Some(j.to_string())
         }
-        None => return None,
     };
     let b = base.as_bytes();
     if b[4] != b'-' || b[7] != b'-' || b[10] != b' ' {
@@ -193,11 +248,17 @@ fn parse_name(name: &str) -> Option<(Local, u32)> {
         num(13..15)?,
         num(15..17)?,
     )?;
-    Some((l, n))
+    Some(Name {
+        local: l,
+        stamp: base.to_string(),
+        n,
+        job,
+    })
 }
 
-/// The finished versions in `dest`, oldest first (newest last).
-pub fn list(dest: &Path) -> Vec<Version> {
+/// Every finished version in `dest`, whichever job made it, oldest first
+/// (newest last).
+pub fn list_all(dest: &Path) -> Vec<Version> {
     let mut v: Vec<(u64, u32, Version)> = Vec::new();
     let Ok(rd) = fs::read_dir(dest) else {
         return Vec::new();
@@ -209,37 +270,147 @@ pub fn list(dest: &Path) -> Vec<Version> {
         let Some(name) = e.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        let Some((l, n)) = parse_name(&name) else {
+        let Some(p) = parse_name(&name) else {
             continue;
         };
-        let Some(time) = fsutil::local_to_unix(&l) else {
+        let Some(time) = fsutil::local_to_unix(&p.local) else {
             continue;
         };
         v.push((
             time,
-            n,
+            p.n,
             Version {
                 name,
                 time,
                 path: e.path(),
+                job: p.job,
             },
         ));
     }
-    v.sort_by_key(|a| (a.0, a.1));
+    v.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| a.2.name.cmp(&b.2.name)));
     v.into_iter().map(|x| x.2).collect()
 }
 
-/// Remove `.partial` folders left by runs that didn't finish.
-fn clean_partial(dest: &Path, errors: &mut Vec<String>) {
+/// The versions `job` made in `dest`, oldest first.
+pub fn list(dest: &Path, job: &str) -> Vec<Version> {
+    let mut v = list_all(dest);
+    v.retain(|v| v.job.as_deref() == Some(job));
+    v
+}
+
+/// What `job` can restore from: its own versions, and untagged ones holding
+/// any of `sources`. Oldest first.
+pub fn restorable(dest: &Path, job: &str, sources: &[String]) -> Vec<Version> {
+    let lays: Vec<PathBuf> = sources
+        .iter()
+        .filter_map(|s| layout(Path::new(s)).ok())
+        .collect();
+    let mut v = list_all(dest);
+    v.retain(|v| match &v.job {
+        Some(j) => j == job,
+        None => lays.iter().any(|l| v.path.join(l).is_dir()),
+    });
+    v
+}
+
+/// Does the version folder `dir` hold some of the sources laid out at
+/// `lays`, and nothing else?
+fn holds_only(dir: &Path, lays: &[PathBuf]) -> bool {
+    fn parts(p: &Path) -> Vec<String> {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    }
+    fn check(dir: &Path, rest: &[&[String]]) -> bool {
+        if rest.iter().any(|r| r.is_empty()) {
+            return true; // a source's own folder: anything goes inside
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return false;
+        };
+        let mut any = false;
+        for e in rd {
+            let Ok(e) = e else { return false };
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            let next: Vec<&[String]> = rest
+                .iter()
+                .filter(|r| r[0] == name)
+                .map(|r| &r[1..])
+                .collect();
+            if next.is_empty() || !e.file_type().is_ok_and(|t| t.is_dir()) || !check(&e.path(), &next)
+            {
+                return false;
+            }
+            any = true;
+        }
+        any
+    }
+    let lays: Vec<Vec<String>> = lays.iter().map(|l| parts(l)).collect();
+    let rest: Vec<&[String]> = lays.iter().map(Vec::as_slice).collect();
+    !rest.is_empty() && check(dir, &rest)
+}
+
+/// Rename the untagged versions in `dest` that hold only `job`'s sources
+/// to `job`'s. Returns how many. A version that can't be renamed (in use)
+/// stays untagged until the next try.
+fn adopt(dest: &Path, job: &str, lays: &[PathBuf]) -> u64 {
+    let mut n = 0;
+    for v in list_all(dest) {
+        if v.job.is_some() || !holds_only(&v.path, lays) {
+            continue;
+        }
+        let Some(p) = parse_name(&v.name) else { continue };
+        if rename_version(dest, &v.path, &p.stamp, p.n, job).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Rename the version folder `from` to `job`'s name for `stamp`, taking
+/// the next free ` (n)` from `n` on.
+fn rename_version(dest: &Path, from: &Path, stamp: &str, mut n: u32, job: &str) -> Result<(), String> {
+    let mut to = dest.join(version_name(stamp, n, job));
+    while to.exists() {
+        n += 1;
+        to = dest.join(version_name(stamp, n, job));
+    }
+    fs::rename(from, &to).map_err(|e| format!("{}: {e}", from.display()))
+}
+
+/// After a job is renamed: rename its versions in `dest` from `old` to
+/// `new`. Returns how many, and the errors.
+pub fn retag(dest: &Path, old: &str, new: &str) -> (u64, Vec<String>) {
+    let (mut n, mut errors) = (0, Vec::new());
+    if old == new {
+        return (n, errors);
+    }
+    for v in list(dest, old) {
+        let Some(p) = parse_name(&v.name) else { continue };
+        match rename_version(dest, &v.path, &p.stamp, p.n, new) {
+            Ok(()) => n += 1,
+            Err(e) => errors.push(e),
+        }
+    }
+    (n, errors)
+}
+
+/// Remove `job`'s `.partial` folders left by runs that didn't finish, and
+/// with `untagged` those from before folder names carried the job.
+fn clean_partial(dest: &Path, job: &str, untagged: bool, errors: &mut Vec<String>) {
     let Ok(rd) = fs::read_dir(dest) else { return };
     for e in rd.flatten() {
         let Some(name) = e.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        let is_partial = name
+        let ours = name
             .strip_suffix(PARTIAL)
-            .is_some_and(|base| parse_name(base).is_some());
-        if is_partial
+            .and_then(parse_name)
+            .is_some_and(|p| match p.job {
+                Some(j) => j == job,
+                None => untagged,
+            });
+        if ours
             && e.file_type().is_ok_and(|t| t.is_dir())
             && let Err(err) = fsutil::remove_tree(&e.path())
         {
@@ -249,13 +420,18 @@ fn clean_partial(dest: &Path, errors: &mut Vec<String>) {
 }
 
 /// Make one new version of `sources` (each with its own ignore rules) in
-/// `dest`, then apply the retention rules.
+/// `dest` for the job named `job`, then apply the retention rules to the
+/// job's versions.
 pub fn run(
+    job: &str,
     sources: &[(PathBuf, Ignore)],
     dest: &Path,
     opts: &Opts,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Stats, String> {
+    if job.is_empty() || job.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+        return Err(format!("'{job}' can't be used in a folder name"));
+    }
     for (src, _) in sources {
         if fsutil::inside(dest, src) {
             return Err(format!(
@@ -268,7 +444,7 @@ pub fn run(
     let started = now();
     fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     let mut st = Stats::default();
-    clean_partial(dest, &mut st.errors);
+    clean_partial(dest, job, opts.adopt, &mut st.errors);
 
     // Walk every source first: a missing one fails the run rather than
     // making a version that silently lacks it.
@@ -278,21 +454,24 @@ pub fn run(
         trees.push((src, layout(src)?, tree));
     }
 
-    let prev = list(dest).pop();
-    // Files modified from here on may have been rewritten at the same size
-    // within a clock tick of being copied: compare their bytes.
-    let racy_from = prev.as_ref().map_or(i64::MIN, |p| {
-        (p.time as i64)
-            .saturating_mul(1_000_000_000)
-            .saturating_sub(fsutil::RACY_WINDOW_NS)
-    });
+    if opts.adopt {
+        let lays: Vec<PathBuf> = trees.iter().map(|t| t.1.clone()).collect();
+        st.adopted = adopt(dest, job, &lays);
+    }
+
+    // What to link against, per source: the newest of the job's versions
+    // (or of the untagged ones) that has it.
+    let earlier: Vec<Version> = list_all(dest)
+        .into_iter()
+        .filter(|v| v.job.as_deref().is_none_or(|j| j == job))
+        .collect();
 
     let base = stamp(started);
-    let mut name = base.clone();
     let mut n = 1;
+    let mut name = version_name(&base, n, job);
     while dest.join(&name).exists() || dest.join(format!("{name}{PARTIAL}")).exists() {
         n += 1;
-        name = format!("{base} ({n})");
+        name = version_name(&base, n, job);
     }
     let partial = dest.join(format!("{name}{PARTIAL}"));
     fs::create_dir(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
@@ -305,7 +484,15 @@ pub fn run(
             st.errors.push(format!("{}: {e}", root.display()));
             continue;
         }
-        let old_root = prev.as_ref().map(|p| p.path.join(lay));
+        let prev = earlier.iter().rev().find(|v| v.path.join(lay).is_dir());
+        let old_root = prev.map(|p| p.path.join(lay));
+        // Files modified from here on may have been rewritten at the same
+        // size within a clock tick of being copied: compare their bytes.
+        let racy_from = prev.map_or(i64::MIN, |p| {
+            (p.time as i64)
+                .saturating_mul(1_000_000_000)
+                .saturating_sub(fsutil::RACY_WINDOW_NS)
+        });
         // Folders first (sorted: parents before children), then files.
         for (rel, meta) in tree.entries.values() {
             if meta.dir {
@@ -354,6 +541,7 @@ pub fn run(
         name,
         time: started,
         path: done,
+        job: Some(job.to_string()),
     });
 
     let readme = dest.join(README);
@@ -365,7 +553,7 @@ pub fn run(
 
     if !opts.retention.is_empty() {
         progress("removing old versions");
-        let (removed, errors) = prune(dest, &opts.retention);
+        let (removed, errors) = prune(dest, job, &opts.retention);
         st.removed = removed;
         st.errors.extend(errors);
     }
@@ -382,10 +570,11 @@ fn unchanged(from: &Path, old: &Path, meta: &Meta, racy_from: i64) -> bool {
     !o.dir && o.same(meta) && (meta.settled(racy_from) || fsutil::same_content(from, old))
 }
 
-/// Delete the versions in `dest` that `policy` doesn't keep (never the
-/// newest). Returns how many were deleted, and the errors.
-pub fn prune(dest: &Path, policy: &Policy) -> (u64, Vec<String>) {
-    let versions = list(dest);
+/// Delete `job`'s versions in `dest` that `policy` doesn't keep (never its
+/// newest). Other jobs' versions and untagged ones are left alone. Returns
+/// how many were deleted, and the errors.
+pub fn prune(dest: &Path, job: &str, policy: &Policy) -> (u64, Vec<String>) {
+    let versions = list(dest, job);
     let mut errors = Vec::new();
     if policy.is_empty() || versions.len() < 2 {
         return (0, errors);
@@ -436,24 +625,40 @@ mod tests {
 
     #[test]
     fn names_and_layout() {
-        let (l, n) = parse_name("2026-11-24 020304").unwrap();
+        let p = parse_name("2026-11-24 020304").unwrap();
+        let l = &p.local;
         assert_eq!(
-            (l.year, l.month, l.day, l.hour, l.minute, l.second, n),
-            (2026, 11, 24, 2, 3, 4, 1)
+            (l.year, l.month, l.day, l.hour, l.minute, l.second, p.n, p.job),
+            (2026, 11, 24, 2, 3, 4, 1, None)
         );
-        assert_eq!(parse_name("2026-11-24 020304 (12)").unwrap().1, 12);
+        assert_eq!(parse_name("2026-11-24 020304 (12)").unwrap().n, 12);
+        let p = parse_name("2026-11-24 020304 [Docs]").unwrap();
+        assert_eq!((p.n, p.job.as_deref(), p.stamp.as_str()), (1, Some("Docs"), "2026-11-24 020304"));
+        let p = parse_name("2026-11-24 020304 (3) [a (2) [b]]").unwrap();
+        assert_eq!((p.n, p.job.as_deref()), (3, Some("a (2) [b]")));
+        let p = parse_name("2026-11-24 020304 [(2)]").unwrap();
+        assert_eq!((p.n, p.job.as_deref()), (1, Some("(2)")));
+        for (stamp, n, job) in [("2026-11-24 020304", 1, "x"), ("2026-11-24 020304", 7, "a (2) [b]")] {
+            let p = parse_name(&version_name(stamp, n, job)).unwrap();
+            assert_eq!((p.stamp.as_str(), p.n, p.job.as_deref()), (stamp, n, Some(job)));
+        }
         for bad in [
             "2026-11-24 020304.partial",
+            "2026-11-24 020304 [x].partial",
             "2026-13-24 020304",
             "2026-11-24 0203",
             "x",
             "2026-11-24 020304 ()",
+            "2026-11-24 020304 []",
+            "2026-11-24 020304 [x",
+            "2026-11-24 020304x",
+            "2026-11-24 020304 (2)x",
         ] {
             assert!(parse_name(bad).is_none(), "{bad}");
         }
         let t = 1_790_000_000;
-        let (l, _) = parse_name(&stamp(t)).unwrap();
-        assert_eq!(fsutil::local_to_unix(&l), Some(t));
+        let p = parse_name(&stamp(t)).unwrap();
+        assert_eq!(fsutil::local_to_unix(&p.local), Some(t));
         assert_eq!(
             layout(Path::new(r"c:\Users\x\Docs")).unwrap(),
             Path::new(r"C\Users\x\Docs")

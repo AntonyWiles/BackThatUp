@@ -25,6 +25,7 @@ no installer, no background bloat.
 | **Sync** | Two-way: changes on either side are carried to the other |
 | **Mirror** | One-way: destination becomes an exact copy of source (deletions included) |
 | **Versioned** | Every change kept as a version, deduplicated, restorable to any point |
+| **Plain folders** | A dated, ordinary copy per run, unchanged files hard-linked; readable without the app |
 | **Full OS image** | Whole system volume via Volume Shadow Copy (VSS), restorable to bare metal |
 
 - **File watcher**: picks up changes as they happen (NTFS change journal +
@@ -230,6 +231,7 @@ btu job add docs --kind versioned --source C:\Users\me\Documents --dest E:\Backu
     --verify --full-verify-days 30
 btu job add photos --kind mirror --source D:\Photos --dest F:\PhotosCopy --watch
 btu job add work --kind sync --source C:\Work --dest \\nas\share\Work --schedule "every 30m"
+btu job add notes --kind folders --source C:\Notes --dest E:\Backups --keep-last 30
 btu job add pc --kind versioned --source C:\Users --dest E:\Backups\repo ^
     --skip C:\Users\me\AppData\Local\Temp --skip-type iso --skip-type tmp
 btu job add laptop --kind versioned --source C:\Users\me --dest E:\Backups\repo ^
@@ -284,6 +286,33 @@ Sync remembers the state of both sides after each run: a change on one side
 is carried over, an edit beats a delete, and when both sides changed the
 newer file wins and the other is kept as `name (conflict <time> A|B).ext`.
 A sync side that is suddenly empty is refused rather than wiping the other.
+
+Plain-folder jobs (`--kind folders`) make one ordinary copy per run,
+`E:\Backups\2026-11-24 020000 [notes]\C\Notes\...`, named after when the run
+started and the job; unchanged files are hard links to the job's previous
+version, so each version only takes the space of what changed. A
+half-written version is `<name>.partial` until it is complete. The job's
+name keeps jobs that share a destination apart: each one links against,
+keeps (`--keep-*`) and deletes only its own versions, and leaves other
+jobs' versions and `.partial` folders alone. Renaming a job in the window
+renames its versions with it.
+
+Versions from before folder names carried the job (`2026-11-24 020000`,
+untagged) are never deleted while another plain-folder job uses the same
+destination. Where a job has the destination to itself, it takes over
+(renames to its own) each untagged version that holds nothing but its own
+folders, and from then on keeps or deletes it like any other of its
+versions; untagged versions holding anything else are never touched. Either
+way an untagged version holding one of a job's folders is listed for it on
+the Restore page and is what its first run links against. Delete untagged
+versions in Explorer once they are no longer needed.
+
+Two jobs can't use the same destination, or one inside the other, unless
+both keep plain-folder versions, or both store into one repository and back
+up different folders. Anything may sit inside a plain-folder destination.
+A repository job's retention only applies to its own sources' snapshots
+from this PC; other jobs' snapshots in a shared repository keep their own
+rules.
 
 Only one process changes a repository at a time (backup, forget, prune,
 repair). The lock is an open file handle, so a crash never leaves it stuck.

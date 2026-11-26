@@ -800,7 +800,7 @@ fn folders_keep_plain_readable_versions() {
         "{}",
         rec.summary
     );
-    let v = folders::list(&dest);
+    let v = folders::list(&dest, "f");
     assert_eq!(v.len(), 1);
     // Laid out by full path, under the drive letter.
     let (ld, lp) = (folders::layout(&docs).unwrap(), folders::layout(&pics).unwrap());
@@ -813,15 +813,17 @@ fn folders_keep_plain_readable_versions() {
     assert_eq!(read(&v[0].path.join(&lp).join("p.txt")), "p1");
     assert!(read(&dest.join("README.txt")).contains("hard links"));
     assert_eq!(names(&dest), [v[0].name.clone(), "README.txt".into()], "no .partial left");
-    assert_eq!(v[0].name.len(), 17, "{}", v[0].name);
-    assert!(!v[0].name.contains(':'));
+    // "YYYY-MM-DD HHMMSS [job]"
+    assert_eq!(v[0].name.len(), 21, "{}", v[0].name);
+    assert!(v[0].name.ends_with(" [f]") && !v[0].name.contains(':'));
+    assert_eq!(v[0].job.as_deref(), Some("f"));
 
     // Second run: unchanged files are hard links, changed ones new copies.
     write_later(&docs.join("a.txt"), "a2", 5);
     let rec = runner::run_job(&store, &job, &mut |_| {});
     assert!(rec.ok, "{}", rec.summary);
     assert!(rec.summary.contains("1 copied, 2 unchanged (hard-linked)"), "{}", rec.summary);
-    let v = folders::list(&dest);
+    let v = folders::list(&dest, "f");
     assert_eq!(v.len(), 2);
     assert!(v[0].time <= v[1].time);
     let v2 = v[1].path.join(&ld);
@@ -838,18 +840,27 @@ fn folders_keep_plain_readable_versions() {
     rewrite_same_tick(&docs.join("sub/b.txt"), "B1");
     let rec = runner::run_job(&store, &job, &mut |_| {});
     assert!(rec.summary.contains("1 copied, 2 unchanged"), "{}", rec.summary);
-    let v = folders::list(&dest);
+    let v = folders::list(&dest, "f");
     assert_eq!(read(&v[2].path.join(&ld).join("sub/b.txt")), "B1");
     assert_eq!(read(&v1.join("sub/b.txt")), "b1", "older versions untouched");
 
-    // A stale .partial is cleaned; an old version sorts first.
-    write(&dest.join("2020-01-01 000000.partial/x.txt"), "half");
+    // Left over: the job's own .partial, one from before folder names
+    // carried the job, another job's, an untagged version holding only this
+    // job's sources (taken over: no other job uses the destination), and
+    // untagged ones holding something else (never touched).
+    write(&dest.join("2020-01-01 000000 [f].partial/x.txt"), "half");
+    write(&dest.join("2020-01-01 000001.partial/x.txt"), "half");
+    write(&dest.join("2020-01-02 000000 [g].partial/x.txt"), "another job's");
     write(&dest.join("2020-01-01 000000").join(&ld).join("a.txt"), "ancient");
+    write(&dest.join("2020-01-03 000000/C/elsewhere/x.txt"), "not ours");
+    write(&dest.join("2020-01-04 000000").join(&ld).join("a.txt"), "mixed");
+    write(&dest.join("2020-01-04 000000/C/elsewhere/x.txt"), "mixed");
     write(&dest.join("not a version/x.txt"), "left alone");
-    let v = folders::list(&dest);
-    assert_eq!(v.len(), 4);
-    assert_eq!(v[0].name, "2020-01-01 000000");
-    let newest_before = v[3].name.clone();
+    let all = folders::list_all(&dest);
+    assert_eq!(all.len(), 6);
+    assert_eq!((all[0].name.as_str(), all[0].job.as_deref()), ("2020-01-01 000000", None));
+    assert_eq!(folders::list(&dest, "f").len(), 3);
+    let newest_before = folders::list(&dest, "f")[2].name.clone();
 
     // Retention: keep the last 2. The oldest go; the new one stays.
     job.retention = Retention {
@@ -858,11 +869,20 @@ fn folders_keep_plain_readable_versions() {
     };
     let rec = runner::run_job(&store, &job, &mut |_| {});
     assert!(rec.ok, "{}", rec.summary);
-    assert!(rec.summary.contains("3 old versions removed"), "{}", rec.summary);
-    let v = folders::list(&dest);
+    assert!(
+        rec.summary.contains("1 untagged versions adopted, 3 old versions removed"),
+        "{}",
+        rec.summary
+    );
+    let v = folders::list(&dest, "f");
     assert_eq!(v.len(), 2);
     assert_eq!(v[0].name, newest_before);
-    assert!(!dest.join("2020-01-01 000000.partial").exists());
+    assert!(!dest.join("2020-01-01 000000 [f].partial").exists());
+    assert!(!dest.join("2020-01-01 000001.partial").exists());
+    assert!(!dest.join("2020-01-01 000000").exists(), "adopted, then pruned");
+    assert!(dest.join("2020-01-02 000000 [g].partial/x.txt").exists());
+    assert!(dest.join("2020-01-03 000000/C/elsewhere/x.txt").exists());
+    assert!(dest.join("2020-01-04 000000/C/elsewhere/x.txt").exists());
     assert!(dest.join("not a version/x.txt").exists());
     // The surviving versions still have their (linked) files.
     assert_eq!(read(&v[0].path.join(&ld).join("a.txt")), "a2");
@@ -873,17 +893,222 @@ fn folders_keep_plain_readable_versions() {
     bad.sources.push(s(&t.0.join("missing")));
     let rec = runner::run_job(&store, &bad, &mut |_| {});
     assert!(!rec.ok);
-    assert_eq!(folders::list(&dest).len(), 2);
+    assert_eq!(folders::list(&dest, "f").len(), 2);
 
     // Retention never removes the newest.
     let policy = btu_core::forget::Policy {
         daily: 1,
         ..Default::default()
     };
-    let (n, errs) = folders::prune(&dest, &policy);
+    let (n, errs) = folders::prune(&dest, "f", &policy);
     assert!(errs.is_empty(), "{errs:?}");
     assert!(n <= 1);
-    assert_eq!(folders::list(&dest).last().unwrap().name, v[1].name);
+    assert_eq!(folders::list(&dest, "f").last().unwrap().name, v[1].name);
+}
+
+#[test]
+fn folder_jobs_sharing_a_destination_keep_apart() {
+    let t = TempDir::new("folders-shared");
+    let store = Store::new(Some(t.0.join("cfg/config.json")));
+    let (src, other, dest) = (t.0.join("src"), t.0.join("other"), t.0.join("dest"));
+    write(&src.join("a.txt"), "a1");
+    write(&src.join("b.txt"), "b1");
+    write(&other.join("o.txt"), "o1");
+    let lay = folders::layout(&src).unwrap();
+    let lay_o = folders::layout(&other).unwrap();
+
+    // Versions from before folder names carried the job: one of `src`,
+    // copied with the files' times so it can be linked against, one of
+    // `other`, and a half-written one.
+    let legacy = dest.join("2020-01-01 000000");
+    fs::create_dir_all(legacy.join(&lay)).unwrap();
+    for f in ["a.txt", "b.txt"] {
+        fs::copy(src.join(f), legacy.join(&lay).join(f)).unwrap();
+    }
+    write(&dest.join("2020-01-02 000000").join(&lay_o).join("o.txt"), "o0");
+    write(&dest.join("2020-01-03 000000.partial/x.txt"), "half");
+
+    // Two jobs of the same folder (often and kept briefly, rarely and kept
+    // long) and one of another folder, all into one destination.
+    let mut hourly = plain_job("hourly", Kind::Folders, &[&src], &dest);
+    hourly.retention = Retention {
+        last: 1,
+        ..Default::default()
+    };
+    let mut daily = plain_job("daily", Kind::Folders, &[&src], &dest);
+    daily.retention = Retention {
+        last: 5,
+        ..Default::default()
+    };
+    let mut misc = plain_job("misc", Kind::Folders, &[&other], &dest);
+    misc.retention = Retention {
+        last: 1,
+        ..Default::default()
+    };
+    let mut cfg = store.load().unwrap();
+    for j in [&hourly, &daily, &misc] {
+        cfg.check_destination(j, None).unwrap();
+        cfg.jobs.push(j.clone());
+    }
+    store.save(&cfg).unwrap();
+    let run = |j: &Job| {
+        let rec = runner::run_job(&store, j, &mut |_| {});
+        assert!(rec.ok, "{}: {}", j.name, rec.summary);
+        rec.summary
+    };
+
+    // First runs link against the untagged version holding their folder.
+    let sum = run(&hourly);
+    assert!(sum.contains("0 copied, 2 unchanged (hard-linked)"), "{sum}");
+    let h1 = folders::list(&dest, "hourly");
+    assert_eq!(h1.len(), 1);
+    assert_eq!(
+        file_id(&h1[0].path.join(&lay).join("b.txt")),
+        file_id(&legacy.join(&lay).join("b.txt"))
+    );
+    let sum = run(&misc);
+    assert!(sum.contains("1 copied, 0 unchanged"), "{sum}");
+
+    // `daily` runs after a change; `hourly` must then compare with its own
+    // previous version, not `daily`'s newer one.
+    write_later(&src.join("a.txt"), "a2", 5);
+    let sum = run(&daily);
+    assert!(sum.contains("1 copied, 1 unchanged"), "{sum}");
+    let d1 = folders::list(&dest, "daily");
+    let sum = run(&hourly);
+    assert!(sum.contains("1 copied, 1 unchanged"), "linked to its own version: {sum}");
+    let h2 = folders::list(&dest, "hourly");
+    assert_eq!(h2.len(), 1, "hourly keeps 1");
+    assert_ne!(
+        file_id(&h2[0].path.join(&lay).join("a.txt")),
+        file_id(&d1[0].path.join(&lay).join("a.txt"))
+    );
+    // Nothing changed: the next run links everything to its own last one.
+    let sum = run(&hourly);
+    assert!(sum.contains("0 copied, 2 unchanged"), "{sum}");
+    let h3 = folders::list(&dest, "hourly");
+    assert_eq!(h3.len(), 1);
+    assert_eq!(
+        file_id(&h3[0].path.join(&lay).join("a.txt")),
+        file_id(&h2[0].path.join(&lay).join("a.txt"))
+    );
+
+    // `hourly`'s retention left `daily`'s and `misc`'s only versions, and
+    // every untagged one, in place.
+    assert_eq!(folders::list(&dest, "daily"), d1);
+    assert_eq!(folders::list(&dest, "misc").len(), 1);
+    assert!(legacy.join(&lay).join("a.txt").exists());
+    assert!(dest.join("2020-01-02 000000").join(&lay_o).join("o.txt").exists());
+    assert!(dest.join("2020-01-03 000000.partial/x.txt").exists());
+    let untagged = folders::list_all(&dest).iter().filter(|v| v.job.is_none()).count();
+    assert_eq!(untagged, 2, "nothing adopted in a shared destination");
+
+    // `daily` keeps 5 of its own; others' versions don't count against it.
+    for _ in 0..2 {
+        run(&daily);
+        run(&misc);
+    }
+    assert_eq!(folders::list(&dest, "daily").len(), 3);
+    assert_eq!(folders::list(&dest, "hourly"), h3);
+    assert_eq!(folders::list(&dest, "misc").len(), 1);
+
+    // Restoring: a job's own versions and the untagged ones of its folder.
+    let r = folders::restorable(&dest, "hourly", &hourly.sources);
+    let names: Vec<&str> = r.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, ["2020-01-01 000000", h3[0].name.as_str()]);
+    let r = folders::restorable(&dest, "misc", &misc.sources);
+    assert_eq!(r.len(), 2);
+    assert!(r[0].job.is_none() && r[1].job.as_deref() == Some("misc"));
+
+    // Renamed: its versions follow it.
+    let (n, errs) = folders::retag(&dest, "hourly", "often");
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_eq!(n, 1);
+    assert!(folders::list(&dest, "hourly").is_empty());
+    let o = folders::list(&dest, "often");
+    assert_eq!((o.len(), o[0].time), (1, h3[0].time));
+    assert!(o[0].name.ends_with(" [often]"));
+}
+
+#[test]
+fn shared_destinations_that_would_mix_are_refused() {
+    let t = TempDir::new("dest-clash");
+    let (x, y, d) = (t.0.join("x"), t.0.join("y"), t.0.join("d"));
+    let cfg = |jobs: Vec<Job>| btu_jobs::Config {
+        jobs,
+        ..Default::default()
+    };
+    let c = cfg(vec![plain_job("fx", Kind::Folders, &[&x], &d)]);
+    // Plain-folder jobs share, or nest inside one another.
+    for j in [
+        plain_job("fy", Kind::Folders, &[&y], &d),
+        plain_job("fy", Kind::Folders, &[&x], &d),
+        plain_job("fy", Kind::Folders, &[&y], &d.join("in")),
+        // Anything inside a plain-folder destination is left alone by it.
+        plain_job("m", Kind::Mirror, &[&y], &d.join("m")),
+    ] {
+        c.check_destination(&j, None).unwrap();
+    }
+    // A mirror, update or sync owns its whole folder.
+    let err = c
+        .check_destination(&plain_job("m", Kind::Mirror, &[&y], &d), None)
+        .unwrap_err();
+    assert!(err.contains("'fx'"), "{err}");
+    let mirror = plain_job("m", Kind::Mirror, &[&y], &t.0.join("m"));
+    let c = cfg(vec![mirror.clone()]);
+    let err = c
+        .check_destination(&plain_job("f", Kind::Folders, &[&x], &t.0.join("m/sub")), None)
+        .unwrap_err();
+    assert!(err.contains("inside"), "{err}");
+    let err = c
+        .check_destination(&plain_job("u", Kind::Update, &[&x], &t.0), None)
+        .unwrap_err();
+    assert!(err.contains("inside"), "{err}");
+    // Editing a job doesn't clash with itself.
+    c.check_destination(&mirror, Some("m")).unwrap();
+    // Repository jobs share a repository unless they back up the same folder.
+    let repo = t.0.join("repo");
+    let c = cfg(vec![plain_job("vx", Kind::Versioned, &[&x], &repo)]);
+    c.check_destination(&plain_job("vy", Kind::Versioned, &[&y], &repo), None)
+        .unwrap();
+    let err = c
+        .check_destination(&plain_job("vx2", Kind::Versioned, &[&y, &x], &repo), None)
+        .unwrap_err();
+    assert!(err.contains("already backs up"), "{err}");
+    assert!(
+        c.check_destination(&plain_job("f", Kind::Folders, &[&y], &repo), None)
+            .is_err()
+    );
+}
+
+#[test]
+fn versioned_jobs_sharing_a_repository_keep_their_own_snapshots() {
+    let t = TempDir::new("repo-shared");
+    let store = Store::new(Some(t.0.join("cfg/config.json")));
+    let (x, y, repo) = (t.0.join("x"), t.0.join("y"), t.0.join("repo"));
+    let mut brief = plain_job("brief", Kind::Versioned, &[&x], &repo);
+    brief.retention = Retention {
+        last: 1,
+        ..Default::default()
+    };
+    let long = plain_job("long", Kind::Versioned, &[&y], &repo);
+    for i in 0..3 {
+        write(&x.join("a.txt"), &format!("x{i}"));
+        write(&y.join("b.txt"), &format!("y{i}"));
+        for j in [&long, &brief] {
+            let rec = runner::run_job(&store, j, &mut |_| {});
+            assert!(rec.ok, "{}: {}", j.name, rec.summary);
+        }
+    }
+    let snaps = btu_core::Repo::open(&repo).unwrap().snapshots().unwrap();
+    let of = |p: &Path| {
+        let p = s(&std::path::absolute(p).unwrap());
+        snaps
+            .iter()
+            .filter(|(_, s)| s.source.eq_ignore_ascii_case(&p))
+            .count()
+    };
+    assert_eq!((of(&x), of(&y)), (1, 3), "brief's retention left long's snapshots");
 }
 
 #[test]

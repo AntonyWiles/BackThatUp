@@ -1606,6 +1606,7 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
             {
                 return Err(format!("there is already a job called '{}'", job.name));
             }
+            cfg.check_destination(&job, None)?;
             println!(
                 "Added {} job '{}' ({}){}",
                 job.kind.as_str(),

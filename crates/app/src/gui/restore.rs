@@ -60,12 +60,17 @@ impl View {
         }
     }
 
-    /// Show a plain-folder job's versions.
-    fn show_folders(&mut self, job: &str, dest: &str) {
-        let mut v = btu_jobs::folders::list(std::path::Path::new(dest));
+    /// Show a plain-folder job's versions: its own, and untagged ones
+    /// holding one of its sources.
+    fn show_folders(&mut self, job: &btu_jobs::Job) {
+        let mut v = btu_jobs::folders::restorable(
+            std::path::Path::new(&job.destination),
+            &job.name,
+            &job.sources,
+        );
         v.reverse();
         self.versions = v;
-        self.folder_job = Some(job.to_string());
+        self.folder_job = Some(job.name.clone());
     }
 }
 
@@ -90,8 +95,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             && let Some(j) = app.cfg.jobs.iter().find(|j| j.kind.uses_repo() || j.kind == Kind::Folders)
         {
             if j.kind == Kind::Folders {
-                let (n, d) = (j.name.clone(), j.destination.clone());
-                app.restore.show_folders(&n, &d);
+                let j = j.clone();
+                app.restore.show_folders(&j);
             } else if std::path::Path::new(&j.destination).join("config").is_file() {
                 app.restore.repo = j.destination.clone();
                 load(app, ctx);
@@ -101,7 +106,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 
     // Left: every job's backup, then any other destination.
     let mut load_repo: Option<String> = None;
-    let mut folders: Option<(String, String)> = None;
+    let mut folders: Option<btu_jobs::Job> = None;
     egui::Panel::left("restore_jobs")
         .default_size(300.0)
         .min_size(240.0)
@@ -176,7 +181,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         .on_hover_text(format!("{}\n{health}", j.destination));
                         if r.clicked() {
                             if j.kind == Kind::Folders {
-                                folders = Some((j.name.clone(), j.destination.clone()));
+                                folders = Some(j.clone());
                             } else if j.kind.uses_repo() {
                                 load_repo = Some(j.destination.clone());
                             } else {
@@ -192,8 +197,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         app.restore.repo = r;
         load(app, ctx);
     }
-    if let Some((job, dest)) = folders {
-        app.restore.show_folders(&job, &dest);
+    if let Some(j) = folders {
+        app.restore.show_folders(&j);
     }
 
     if let Some(job) = app.restore.folder_job.clone() {
@@ -408,13 +413,8 @@ fn same_path(a: &std::path::Path, b: &str) -> bool {
 /// from.
 fn folder_versions(app: &mut App, ui: &mut egui::Ui, job: &str) {
     let now = now_secs();
-    let dest = app
-        .cfg
-        .jobs
-        .iter()
-        .find(|j| j.name == job)
-        .map(|j| j.destination.clone())
-        .unwrap_or_default();
+    let found = app.cfg.jobs.iter().find(|j| j.name == job).cloned();
+    let dest = found.as_ref().map(|j| j.destination.clone()).unwrap_or_default();
     ui.horizontal(|ui| {
         style::title(ui, icon::FOLDER, job);
         style::badge(
@@ -427,8 +427,10 @@ fn folder_versions(app: &mut App, ui: &mut egui::Ui, job: &str) {
             if style::button(ui, icon::OPEN_FOLDER, "Open destination").clicked() {
                 explore(&dest);
             }
-            if style::icon_button(ui, icon::REFRESH, "Refresh").clicked() {
-                app.restore.show_folders(job, &dest);
+            if style::icon_button(ui, icon::REFRESH, "Refresh").clicked()
+                && let Some(j) = &found
+            {
+                app.restore.show_folders(j);
             }
         });
     });

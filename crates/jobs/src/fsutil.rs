@@ -298,6 +298,11 @@ fn normal(p: &Path) -> String {
     s.trim_end_matches('\\').to_string()
 }
 
+/// Are `a` and `b` the same folder (ignoring case and a trailing `\`)?
+pub fn same(a: &Path, b: &Path) -> bool {
+    normal(a) == normal(b)
+}
+
 /// Is `a` the same as, or inside, `b`?
 pub fn inside(a: &Path, b: &Path) -> bool {
     let (a, b) = (normal(a), normal(b));

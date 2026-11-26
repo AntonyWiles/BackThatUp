@@ -10,7 +10,7 @@ use btu_core::{Compression, PartitionInfo, Repo, backup, forget, partition, test
 
 use crate::config::{Job, Kind, PartitionMode, RunRecord, State, Store, Vss};
 use crate::watch::Watch;
-use crate::{folders, mirror, sync};
+use crate::{folders, fsutil, mirror, sync};
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -89,7 +89,8 @@ impl Outcome {
 
 fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, String> {
     job.validate()?;
-    let shared = store.load()?.skip;
+    let cfg = store.load()?;
+    let shared = cfg.skip.clone();
     // Each source has its own skipped paths; mirror and sync have one source.
     let ignore = job
         .ignore_with(&job.sources[0], &shared)
@@ -195,7 +196,8 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
             drop(shadows);
             if !job.retention.is_empty() {
                 progress("removing old snapshots");
-                let f = forget::forget(&mut repo, &job.retention.policy(), false)
+                let own = own_snapshots(&job.sources);
+                let f = forget::forget_where(&mut repo, &job.retention.policy(), false, &own)
                     .map_err(|e| e.to_string())?;
                 if f.forgotten > 0 {
                     let p = forget::prune(&mut repo, false, &mut |_, _| {})
@@ -226,13 +228,20 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                 let ig = job.ignore_with(s, &shared).map_err(|e| e.to_string())?;
                 sources.push((PathBuf::from(s), ig));
             }
+            let dest = Path::new(&job.destination);
+            // Untagged versions are only taken over where no other job
+            // keeps plain-folder versions; see `folders`.
+            let shared_dest = cfg.jobs.iter().any(|o| {
+                o.name != job.name
+                    && o.kind == Kind::Folders
+                    && fsutil::same(Path::new(&o.destination), dest)
+            });
             let opts = folders::Opts {
                 retention: job.retention.policy(),
                 check_copies: job.check_copies,
+                adopt: !shared_dest,
             };
-            let s = folders::run(&sources, Path::new(&job.destination), &opts, &mut |cur| {
-                progress(cur)
-            })?;
+            let s = folders::run(&job.name, &sources, dest, &opts, &mut |cur| progress(cur))?;
             Ok(Outcome::new(s.summary(), 0, &s.errors, "copied"))
         }
         Kind::Mirror | Kind::Update => {
@@ -270,6 +279,19 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
             Ok(Outcome::new(summary, 0, &s.errors, "copied"))
         }
         Kind::Partition => run_partition(store, job, &shared, progress),
+    }
+}
+
+/// A repository job's own snapshots: made on this computer from one of
+/// `sources`. Its retention rules leave the rest of a shared repository
+/// alone.
+fn own_snapshots(sources: &[String]) -> impl Fn(&btu_core::Snapshot) -> bool + '_ {
+    let host = std::env::var("COMPUTERNAME").unwrap_or_default();
+    move |s| {
+        s.host.eq_ignore_ascii_case(&host)
+            && sources
+                .iter()
+                .any(|src| fsutil::same(Path::new(src), Path::new(&s.source)))
     }
 }
 
@@ -465,7 +487,8 @@ fn run_partition(
 
     if !job.retention.is_empty() {
         progress("removing old snapshots");
-        let f = forget::forget(&mut repo, &job.retention.policy(), false)
+        let own = own_snapshots(std::slice::from_ref(&root));
+        let f = forget::forget_where(&mut repo, &job.retention.policy(), false, &own)
             .map_err(|e| e.to_string())?;
         if f.forgotten > 0 {
             let p = forget::prune(&mut repo, false, &mut |_, _| {})
