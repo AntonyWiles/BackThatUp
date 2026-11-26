@@ -181,7 +181,18 @@ pub struct View {
     tree_view: (f32, f32),
     /// Start the list at the top next frame (a different folder is open).
     list_top: bool,
+    /// List column widths, by `COL_*`; a Name width of 0 fills the space left.
+    col_w: [f32; 7],
 }
+
+const COL_NAME: usize = 0;
+const COL_SIZE: usize = 1;
+const COL_MODIFIED: usize = 2;
+const COL_STATUS: usize = 3;
+const COL_JOBS: usize = 4;
+const COL_LAST: usize = 5;
+const COL_DEST: usize = 6;
+const COL_W: [f32; 7] = [0.0, 75.0, 120.0, 190.0, 120.0, 95.0, 170.0];
 
 impl Default for View {
     fn default() -> Self {
@@ -212,6 +223,7 @@ impl Default for View {
             scroll_tree: false,
             tree_view: (0.0, 0.0),
             list_top: false,
+            col_w: COL_W,
         }
     }
 }
@@ -1320,21 +1332,24 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
 
 fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act>, now: u64) {
     let w = ui.available_width();
-    let mut cols: Vec<(Option<Sort>, &str, f32)> = vec![
-        (Some(Sort::Name), "Name", 0.0),
-        (Some(Sort::Size), "Size", 75.0),
+    let mut cols: Vec<(Option<Sort>, &str, usize)> = vec![
+        (Some(Sort::Name), "Name", COL_NAME),
+        (Some(Sort::Size), "Size", COL_SIZE),
     ];
     if v.show_dates {
-        cols.push((Some(Sort::Modified), "Modified", 120.0));
+        cols.push((Some(Sort::Modified), "Modified", COL_MODIFIED));
     }
     cols.extend([
-        (Some(Sort::Status), "Backup status", 190.0),
-        (None, "Jobs", 120.0),
-        (Some(Sort::Last), "Last backup", 95.0),
-        (None, "Backed up to", 170.0),
+        (Some(Sort::Status), "Backup status", COL_STATUS),
+        (None, "Jobs", COL_JOBS),
+        (Some(Sort::Last), "Last backup", COL_LAST),
+        (None, "Backed up to", COL_DEST),
     ]);
-    let fixed: f32 = cols.iter().map(|c| c.2).sum::<f32>() + 60.0 + cols.len() as f32 * 6.0;
-    let name_w = (w - fixed).max(140.0);
+    let cw = v.col_w;
+    let fixed: f32 =
+        cols.iter().filter(|c| c.2 != COL_NAME).map(|c| cw[c.2]).sum::<f32>() + 60.0 + cols.len() as f32 * 6.0;
+    let name_w = if cw[COL_NAME] > 0.0 { cw[COL_NAME] } else { (w - fixed).max(140.0) };
+    let gap = ui.spacing().item_spacing.x;
     let row_h = ui.spacing().interact_size.y;
     egui::ScrollArea::horizontal()
         .id_salt("cmd_list_h")
@@ -1342,8 +1357,8 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(50.0);
-                for (s, text, cw) in &cols {
-                    let cw = if *cw == 0.0 { name_w } else { *cw };
+                for (s, text, c) in &cols {
+                    let width = if *c == COL_NAME { name_w } else { cw[*c] };
                     let arrow = match s {
                         Some(s) if v.sort == *s => {
                             if v.descending { " \u{25BC}" } else { " \u{25B2}" }
@@ -1352,7 +1367,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                     };
                     let r = cell(
                         ui,
-                        cw,
+                        width,
                         18.0,
                         egui::Label::new(RichText::new(format!("{text}{arrow}")).strong().size(11.5))
                             .sense(Sense::click()),
@@ -1366,6 +1381,25 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                             v.sort = *s;
                             v.descending = matches!(s, Sort::Size | Sort::Modified | Sort::Last);
                         }
+                    }
+                    // Drag the gap after a column to resize it; double-click resets it.
+                    let x = r.rect.right() + gap / 2.0;
+                    let grip = egui::Rect::from_x_y_ranges(x - 4.0..=x + 4.0, r.rect.y_range());
+                    let h = ui.interact(grip, egui::Id::unique(("cmd_col_grip", *c)), Sense::click_and_drag());
+                    let lit = h.hovered() || h.dragged();
+                    if lit {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    ui.painter().vline(
+                        x,
+                        r.rect.y_range(),
+                        egui::Stroke::new(1.0, if lit { ACCENT } else { MUTED.gamma_multiply(0.35) }),
+                    );
+                    if h.double_clicked() {
+                        v.col_w[*c] = COL_W[*c];
+                    } else if h.dragged() {
+                        let min = if *c == COL_NAME { 80.0 } else { 30.0 };
+                        v.col_w[*c] = (width + h.drag_delta().x).max(min);
                     }
                 }
             });
@@ -1438,14 +1472,14 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                     egui::Label::new(name).truncate().sense(Sense::click()),
                                 );
                                 let size = if r.e.dir && !drive { String::new() } else { human_bytes(r.e.size) };
-                                cell(ui, 75.0, row_h, egui::Label::new(RichText::new(size).color(MUTED)));
+                                cell(ui, cw[COL_SIZE], row_h, egui::Label::new(RichText::new(size).color(MUTED)));
                                 if v.show_dates {
                                     let m = if r.e.modified == 0 { String::new() } else { time::format(r.e.modified) };
-                                    cell(ui, 120.0, row_h, egui::Label::new(RichText::new(m).color(MUTED)).truncate());
+                                    cell(ui, cw[COL_MODIFIED], row_h, egui::Label::new(RichText::new(m).color(MUTED)).truncate());
                                 }
                                 cell(
                                     ui,
-                                    190.0,
+                                    cw[COL_STATUS],
                                     row_h,
                                     egui::Label::new(RichText::new(&r.look.word).size(11.5).color(r.look.color))
                                         .truncate(),
@@ -1454,12 +1488,12 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                     r.look.jobs.iter().map(|&i| app.cfg.jobs[i].name.as_str()).collect();
                                 cell(
                                     ui,
-                                    120.0,
+                                    cw[COL_JOBS],
                                     row_h,
                                     egui::Label::new(RichText::new(names.join(", ")).size(11.5)).truncate(),
                                 );
                                 let last = r.look.last.map(|t| time::ago(t, now)).unwrap_or_default();
-                                cell(ui, 95.0, row_h, egui::Label::new(RichText::new(last).size(11.5).color(MUTED)));
+                                cell(ui, cw[COL_LAST], row_h, egui::Label::new(RichText::new(last).size(11.5).color(MUTED)));
                                 let dests: Vec<&str> = r
                                     .look
                                     .jobs
@@ -1468,7 +1502,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                     .collect();
                                 cell(
                                     ui,
-                                    170.0,
+                                    cw[COL_DEST],
                                     row_h,
                                     egui::Label::new(RichText::new(dests.join(", ")).size(11.5).color(MUTED))
                                         .truncate(),
