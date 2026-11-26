@@ -222,7 +222,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "commander_key key=up|down|pageup|pagedown|home|end|enter|backspace|back|all|escape|f5 [shift=]",
             "commander_act action=backup|new_job|add_to|exclude|include|run|edit|restore [job=] [paths=[...]]",
             "cancel", "wait [timeout_ms=]", "screenshot path=", "quit",
-            "pointer_click x= y= [button=left|right] [double=]",
+            "pointer_click x= y= [button=left|right] [double=]", "pointer_drag x= y= x2= y2= [steps=]",
             "picker_open [path=]", "picker_close", "bench_frames [n=60]",
         ])),
         "picker_open" => {
@@ -615,6 +615,28 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             }
             ctx.request_repaint();
             Ok(json!("clicked"))
+        }
+        "pointer_drag" => {
+            // Press at x,y, move to x2,y2 in `steps` frames, release.
+            let num = |k: &str| body.get(k).and_then(Value::as_f64).ok_or_else(|| format!("'{k}' must be a number"));
+            let from = egui::pos2(num("x")? as f32, num("y")? as f32);
+            let to = egui::pos2(num("x2")? as f32, num("y2")? as f32);
+            let steps = body.get("steps").and_then(Value::as_u64).unwrap_or(10).clamp(1, 200);
+            let press = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            app.injected.push_back(vec![egui::Event::PointerMoved(from)]);
+            app.injected.push_back(vec![press(from, true)]);
+            for i in 1..=steps {
+                let p = from + (to - from) * (i as f32 / steps as f32);
+                app.injected.push_back(vec![egui::Event::PointerMoved(p)]);
+            }
+            app.injected.push_back(vec![press(to, false)]);
+            ctx.request_repaint();
+            Ok(json!("dragged"))
         }
         "quit" => {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

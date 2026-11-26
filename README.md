@@ -380,6 +380,7 @@ btu ctl commander_rows                  its rows: status, jobs, last backup (JSO
 btu ctl commander_act action=backup paths=C:\Users\me\Documents
 btu ctl commander_key key=down shift=true   a key press in its list
 btu ctl pointer_click x=580 y=276 button=right   a real mouse click (in points), e.g. to open a menu
+btu ctl pointer_drag x=600 y=217 x2=700 y2=217   a real mouse drag (in points)
 btu ctl screenshot path=D:\shot.png
 ```
 

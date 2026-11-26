@@ -37,7 +37,7 @@ const HIDDEN: u32 = 0x2;
 const SYSTEM: u32 = 0x4;
 
 /// Which rows the list shows.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Show {
     All,
     /// Not backed up, excluded, or only by jobs that are off.
@@ -48,7 +48,7 @@ pub enum Show {
     Attention,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Sort {
     Name,
     Size,
@@ -183,6 +183,90 @@ pub struct View {
     list_top: bool,
     /// List column widths, by `COL_*`; a Name width of 0 fills the space left.
     col_w: [f32; 7],
+    /// The column being resized and its width when the drag began.
+    col_drag: Option<(usize, f32)>,
+    /// The layout as last loaded or saved; `None` until loaded.
+    saved: Option<Layout>,
+    /// Space before the header's Name, matched to where the rows' names start.
+    head_pad: f32,
+}
+
+/// How the commander is laid out, saved per user between runs.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Layout {
+    col_w: [f32; 7],
+    sort: Sort,
+    descending: bool,
+    show: Show,
+    show_hidden: bool,
+    show_dates: bool,
+    info_pane: bool,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        let v = View::default();
+        v.layout()
+    }
+}
+
+fn layout_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(Path::new(&base).join("BackThatUp").join("commander.json"))
+}
+
+impl View {
+    fn layout(&self) -> Layout {
+        Layout {
+            col_w: self.col_w,
+            sort: self.sort,
+            descending: self.descending,
+            show: self.show,
+            show_hidden: self.show_hidden,
+            show_dates: self.show_dates,
+            info_pane: self.info_pane,
+        }
+    }
+
+    /// Load the saved layout on first use; save it when it has changed
+    /// (not mid-drag).
+    fn sync_layout(&mut self, ctx: &egui::Context) {
+        let Some(saved) = &self.saved else {
+            let l: Layout = layout_path()
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_else(|| self.layout());
+            self.col_w = l.col_w;
+            for (w, d) in self.col_w.iter_mut().zip(COL_W).skip(1) {
+                if !w.is_finite() || *w < 30.0 {
+                    *w = d;
+                }
+            }
+            self.sort = l.sort;
+            self.descending = l.descending;
+            self.show = l.show;
+            self.show_hidden = l.show_hidden;
+            self.show_dates = l.show_dates;
+            self.info_pane = l.info_pane;
+            self.saved = Some(self.layout());
+            return;
+        };
+        let now = self.layout();
+        if now == *saved || ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        if let Some(p) = layout_path() {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let tmp = p.with_extension("tmp");
+            if std::fs::write(&tmp, serde_json::to_vec_pretty(&now).expect("serializes")).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
+        }
+        self.saved = Some(now);
+    }
 }
 
 const COL_NAME: usize = 0;
@@ -224,6 +308,9 @@ impl Default for View {
             tree_view: (0.0, 0.0),
             list_top: false,
             col_w: COL_W,
+            col_drag: None,
+            saved: None,
+            head_pad: 50.0,
         }
     }
 }
@@ -828,17 +915,17 @@ fn mark(ui: &mut egui::Ui, l: &Look) -> egui::Response {
     resp
 }
 
+/// `widget` in a cell exactly `w` wide: anything wider is clipped, so the
+/// columns after it stay lined up.
 fn cell(ui: &mut egui::Ui, w: f32, h: f32, widget: impl egui::Widget) -> egui::Response {
-    ui.allocate_ui_with_layout(
-        egui::vec2(w, h),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.set_min_width(w);
-            ui.set_max_width(w);
-            ui.add(widget)
-        },
-    )
-    .inner
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child.add(widget)
 }
 
 /// The right-click menu for `paths` (the selection, or the row clicked).
@@ -989,8 +1076,10 @@ fn context_menu(ui: &mut egui::Ui, cfg: &Config, cov: &Coverage, paths: &[String
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut v = std::mem::take(&mut app.commander);
+    v.sync_layout(ctx);
     let mut acts = Vec::new();
     draw(&mut v, app, ui, &mut acts);
+    v.sync_layout(ctx);
     app.commander = v;
     for a in acts {
         match apply(app, ctx, a) {
@@ -1355,8 +1444,10 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
         .id_salt("cmd_list_h")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let mut head_name_x = None;
+            let mut row_name_x = None;
             ui.horizontal(|ui| {
-                ui.add_space(50.0);
+                ui.add_space(v.head_pad);
                 for (s, text, c) in &cols {
                     let width = if *c == COL_NAME { name_w } else { cw[*c] };
                     let arrow = match s {
@@ -1370,8 +1461,12 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                         width,
                         18.0,
                         egui::Label::new(RichText::new(format!("{text}{arrow}")).strong().size(11.5))
+                            .truncate()
                             .sense(Sense::click()),
                     );
+                    if *c == COL_NAME {
+                        head_name_x = Some(r.rect.left());
+                    }
                     if r.clicked()
                         && let Some(s) = s
                     {
@@ -1397,9 +1492,24 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                     );
                     if h.double_clicked() {
                         v.col_w[*c] = COL_W[*c];
-                    } else if h.dragged() {
+                        v.col_drag = None;
+                    } else if h.drag_started() {
+                        // Columns keep their widths from here on, so only the
+                        // dragged edge moves (Name stops filling the space).
+                        if v.col_w[COL_NAME] == 0.0 {
+                            v.col_w[COL_NAME] = name_w;
+                        }
+                        v.col_drag = Some((*c, width));
+                    } else if h.dragged()
+                        && let Some((dc, start)) = v.col_drag
+                        && dc == *c
+                        && let (Some(from), Some(at)) =
+                            ui.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()))
+                    {
                         let min = if *c == COL_NAME { 80.0 } else { 30.0 };
-                        v.col_w[*c] = (width + h.drag_delta().x).max(min);
+                        v.col_w[*c] = (start + at.x - from.x).max(min).round();
+                    } else if h.drag_stopped() {
+                        v.col_drag = None;
                     }
                 }
             });
@@ -1471,8 +1581,9 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                     row_h,
                                     egui::Label::new(name).truncate().sense(Sense::click()),
                                 );
+                                row_name_x.get_or_insert(nr.rect.left());
                                 let size = if r.e.dir && !drive { String::new() } else { human_bytes(r.e.size) };
-                                cell(ui, cw[COL_SIZE], row_h, egui::Label::new(RichText::new(size).color(MUTED)));
+                                cell(ui, cw[COL_SIZE], row_h, egui::Label::new(RichText::new(size).color(MUTED)).truncate());
                                 if v.show_dates {
                                     let m = if r.e.modified == 0 { String::new() } else { time::format(r.e.modified) };
                                     cell(ui, cw[COL_MODIFIED], row_h, egui::Label::new(RichText::new(m).color(MUTED)).truncate());
@@ -1493,7 +1604,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                     egui::Label::new(RichText::new(names.join(", ")).size(11.5)).truncate(),
                                 );
                                 let last = r.look.last.map(|t| time::ago(t, now)).unwrap_or_default();
-                                cell(ui, cw[COL_LAST], row_h, egui::Label::new(RichText::new(last).size(11.5).color(MUTED)));
+                                cell(ui, cw[COL_LAST], row_h, egui::Label::new(RichText::new(last).size(11.5).color(MUTED)).truncate());
                                 let dests: Vec<&str> = r
                                     .look
                                     .jobs
@@ -1535,6 +1646,12 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                 });
             v.list_off = out.state.clamped_offset().y;
             v.page = ((out.inner_rect.height() / step).floor() as usize).max(1);
+            if let (Some(h), Some(r)) = (head_name_x, row_name_x)
+                && (r - h).abs() > 0.5
+            {
+                v.head_pad = (v.head_pad + r - h).max(0.0);
+                ui.ctx().request_repaint();
+            }
             if let Some((p, m)) = clicked {
                 v.click(rows, &p, m);
             }
