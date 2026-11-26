@@ -79,6 +79,7 @@ pub struct Editor {
     image_all_sectors: bool,
     vss: Vss,
     partitions: Vec<Partition>,
+    disks: Vec<partitions::Disk>,
     enabled: bool,
     error: Option<String>,
     confirm_delete: bool,
@@ -131,6 +132,7 @@ impl Editor {
                 } else {
                     Vec::new()
                 },
+                disks: Vec::new(),
                 enabled: j.enabled,
                 error: None,
                 confirm_delete: false,
@@ -176,6 +178,7 @@ impl Editor {
                 image_all_sectors: false,
                 vss: Vss::Auto,
                 partitions: Vec::new(),
+                disks: Vec::new(),
                 enabled: true,
                 error: None,
                 confirm_delete: false,
@@ -1572,10 +1575,26 @@ fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
     });
 }
 
-/// Partition picker for full partition jobs.
+/// Partition picker for full partition jobs: one panel per physical disk,
+/// with a to-scale map of its partitions above their rows.
 fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
     if ed.partitions.is_empty() {
         ed.partitions = partitions::list();
+        ed.disks.clear();
+    }
+    if ed.disks.is_empty() && !ed.partitions.is_empty() {
+        let mut nums: Vec<u32> = ed.partitions.iter().filter_map(|p| p.disk_number).collect();
+        nums.sort_unstable();
+        nums.dedup();
+        ed.disks = nums
+            .into_iter()
+            .map(|n| {
+                partitions::disk(n).unwrap_or(partitions::Disk {
+                    number: n,
+                    ..Default::default()
+                })
+            })
+            .collect();
     }
     style::card(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1584,6 +1603,7 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if style::button(ui, icon::REFRESH, "Refresh").clicked() {
                     ed.partitions = partitions::list();
+                    ed.disks.clear();
                 }
                 if !ed.sel.sources.is_empty()
                     && style::button(ui, icon::BLOCK, "Edit exclusions").clicked()
@@ -1595,120 +1615,60 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
         ui.add_space(6.0);
 
         let selected_root = ed.sel.sources.first().cloned().unwrap_or_default();
+        let sel_norm = partitions::normalize_root(&selected_root);
+        let is_sel = |p: &Partition| {
+            sel_norm
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case(&p.root))
+        };
         let mut pick: Option<String> = None;
+
+        // Disks in order, then volumes on no physical disk.
+        let mut groups: Vec<(Option<u32>, Vec<&Partition>)> = Vec::new();
         for p in &ed.partitions {
-            let is_sel = partitions::normalize_root(&selected_root)
-                .is_some_and(|r| r.eq_ignore_ascii_case(&p.root));
-            let used = p.used().unwrap_or(0);
-            let frac = if p.size > 0 {
-                used as f32 / p.size as f32
-            } else {
-                0.0
-            };
-            let resp = egui::Frame::new()
-                .fill(if is_sel { ACCENT_BG } else { style::FIELD })
-                .stroke(Stroke::new(
-                    if is_sel { 2.0 } else { 1.0 },
-                    if is_sel { ACCENT } else { style::BORDER },
-                ))
-                .corner_radius(10)
+            match groups.iter_mut().find(|(d, _)| *d == p.disk_number) {
+                Some((_, v)) => v.push(p),
+                None => groups.push((p.disk_number, vec![p])),
+            }
+        }
+        groups.sort_by_key(|(d, _)| d.unwrap_or(u32::MAX));
+
+        for (num, parts) in &groups {
+            let disk = num.and_then(|n| ed.disks.iter().find(|d| d.number == n));
+            egui::Frame::new()
+                .fill(style::BG)
+                .stroke(Stroke::new(1.0, style::BORDER))
+                .corner_radius(12)
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon::DISC).size(18.0).color(if is_sel {
-                            Color32::WHITE
-                        } else {
-                            ACCENT
-                        }));
-                        ui.label(
-                            RichText::new(p.name())
-                                .family(style::semibold())
-                                .size(15.0),
-                        );
-                        let name = if !p.label.is_empty() {
-                            p.label.as_str()
-                        } else if p.lettered() {
-                            p.kind.as_str()
-                        } else {
-                            ""
-                        };
-                        if !name.is_empty() {
-                            ui.label(RichText::new(name).size(13.5));
+                    disk_header(ui, *num, disk, parts);
+                    if let Some(n) = num {
+                        ui.add_space(8.0);
+                        let total = disk
+                            .map(|d| d.size)
+                            .filter(|&s| s > 0)
+                            .unwrap_or_else(|| {
+                                parts.iter().map(|p| p.offset + p.size).max().unwrap_or(0)
+                            });
+                        if let Some(r) = disk_map(ui, *n, total, parts, &is_sel) {
+                            pick = Some(r);
                         }
-                        if p.lettered() && p.role != partitions::Role::Data {
-                            style::badge(ui, p.role.label(), MUTED, SURFACE2);
+                    }
+                    ui.add_space(8.0);
+                    for p in parts {
+                        if partition_row(ui, p, is_sel(p)).clicked() {
+                            pick = Some(p.root.clone());
                         }
-                        if !p.filesystem.is_empty() {
-                            style::badge(ui, &p.filesystem, MUTED, SURFACE2);
-                        }
-                        let loc = p.location();
-                        if !loc.is_empty() {
-                            style::badge(ui, &loc, MUTED, SURFACE2);
-                        }
-                        if p.is_system {
-                            style::badge(
-                                ui,
-                                "System",
-                                Color32::WHITE,
-                                Color32::from_rgb(56, 80, 128),
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if p.vss_supported {
-                                style::badge(
-                                    ui,
-                                    &style::label(icon::SHIELD, "VSS ready"),
-                                    Color32::WHITE,
-                                    Color32::from_rgb(28, 92, 54),
-                                );
-                            } else {
-                                style::badge(
-                                    ui,
-                                    &style::label(icon::WARNING, "No VSS"),
-                                    Color32::WHITE,
-                                    Color32::from_rgb(130, 88, 22),
-                                );
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        style::bar(
-                            ui,
-                            240.0,
-                            frac,
-                            if frac > 0.9 { RED } else { ACCENT },
-                        );
-                        let space = match (p.free, p.total) {
-                            (Some(f), Some(t)) => format!(
-                                "{} used · {} free of {}",
-                                btu_scan::human_bytes(t.saturating_sub(f)),
-                                btu_scan::human_bytes(f),
-                                btu_scan::human_bytes(t)
-                            ),
-                            _ => btu_scan::human_bytes(p.size),
-                        };
-                        ui.label(RichText::new(space).size(11.5).color(MUTED));
-                    });
-                })
-                .response
-                .interact(Sense::click());
-            if resp.hovered() && !is_sel {
-                ui.painter().rect_stroke(
-                    resp.rect,
-                    10,
-                    Stroke::new(1.0, MUTED),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            if resp.clicked() {
-                pick = Some(p.root.clone());
-            }
-            ui.add_space(6.0);
+                        ui.add_space(6.0);
+                    }
+                });
+            ui.add_space(10.0);
         }
+
         if let Some(root) = pick {
-            let keep_skips = if partitions::normalize_root(&selected_root)
+            let keep_skips = if sel_norm
+                .as_deref()
                 .is_some_and(|r| r.eq_ignore_ascii_case(&root))
             {
                 ed.sel.skip.clone()
@@ -1720,6 +1680,269 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
             ed.tree.selected = Some(root);
         }
     });
+}
+
+/// `Disk 0  Samsung SSD 980  [953.9 GiB] [NVMe] [GPT]`.
+fn disk_header(
+    ui: &mut egui::Ui,
+    num: Option<u32>,
+    disk: Option<&partitions::Disk>,
+    parts: &[&Partition],
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon::DRIVE).size(20.0).color(ACCENT));
+        let name = match num {
+            Some(n) => format!("Disk {n}"),
+            None => "Other volumes".to_string(),
+        };
+        ui.label(RichText::new(name).family(style::semibold()).size(16.5));
+        if let Some(d) = disk {
+            if !d.model.is_empty() {
+                ui.label(RichText::new(&d.model).size(14.0).color(MUTED));
+            }
+            if d.size > 0 {
+                style::badge(ui, &btu_scan::human_bytes(d.size), Color32::WHITE, SURFACE2);
+            }
+            if !d.bus.is_empty() {
+                style::badge(ui, &d.bus, MUTED, SURFACE2);
+            }
+        }
+        if num.is_some() {
+            if let Some(s) = parts
+                .iter()
+                .map(|p| p.style)
+                .find(|s| *s != partitions::Style::Unknown)
+            {
+                style::badge(ui, s.label(), MUTED, SURFACE2);
+            }
+        }
+        if disk.is_some_and(|d| d.removable) {
+            style::badge(ui, "Removable", MUTED, SURFACE2);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let n = parts.len();
+            let noun = if num.is_some() { "partition" } else { "volume" };
+            ui.label(
+                RichText::new(format!("{n} {noun}{}", if n == 1 { "" } else { "s" }))
+                    .size(12.0)
+                    .color(MUTED),
+            );
+        });
+    });
+}
+
+/// To-scale strip of a disk's partitions; hatched gaps are unallocated.
+/// Returns the root of a clicked partition.
+fn disk_map(
+    ui: &mut egui::Ui,
+    disk: u32,
+    total: u64,
+    parts: &[&Partition],
+    is_sel: &dyn Fn(&Partition) -> bool,
+) -> Option<String> {
+    if total == 0 {
+        return None;
+    }
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6, style::FIELD);
+    let mut x = rect.left();
+    while x < rect.right() + rect.height() {
+        painter.line_segment(
+            [egui::pos2(x, rect.bottom()), egui::pos2(x - rect.height(), rect.top())],
+            Stroke::new(1.0, SURFACE),
+        );
+        x += 7.0;
+    }
+    // Partitions in disk order with unallocated gaps (over 1% of the disk)
+    // between them. Small partitions get a floor width so they stay visible
+    // and labelled; the rest of the strip is shared out by size.
+    const MIN_PART: f32 = 90.0;
+    const MIN_GAP: f32 = 24.0;
+    let mut items: Vec<(Option<&Partition>, u64)> = Vec::new();
+    let mut cursor = 0u64;
+    for p in parts {
+        if p.offset > cursor && (p.offset - cursor) * 100 > total {
+            items.push((None, p.offset - cursor));
+        }
+        items.push((Some(*p), p.size));
+        cursor = cursor.max(p.offset + p.size);
+    }
+    if total > cursor && (total - cursor) * 100 > total {
+        items.push((None, total - cursor));
+    }
+    let floor = |it: &(Option<&Partition>, u64)| if it.0.is_some() { MIN_PART } else { MIN_GAP };
+    // Items whose share falls under the floor take the floor; the rest split
+    // what is left by size.
+    let mut fixed = vec![false; items.len()];
+    loop {
+        let fixed_w: f32 = items.iter().zip(&fixed).filter(|(_, f)| **f).map(|(it, _)| floor(it)).sum();
+        let free_weight: u64 = items.iter().zip(&fixed).filter(|(_, f)| !**f).map(|(it, _)| it.1).sum::<u64>().max(1);
+        let room = (width - fixed_w).max(0.0);
+        let mut changed = false;
+        for (i, it) in items.iter().enumerate() {
+            if !fixed[i] && room * (it.1 as f32 / free_weight as f32) < floor(it) {
+                fixed[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let fixed_w: f32 = items.iter().zip(&fixed).filter(|(_, f)| **f).map(|(it, _)| floor(it)).sum();
+    let free_weight: u64 = items.iter().zip(&fixed).filter(|(_, f)| !**f).map(|(it, _)| it.1).sum::<u64>().max(1);
+    let room = (width - fixed_w).max(0.0);
+    let mut x = rect.left();
+    let mut clicked = None;
+    for (i, it) in items.iter().enumerate() {
+        let w = if fixed[i] {
+            floor(it)
+        } else {
+            room * (it.1 as f32 / free_weight as f32)
+        };
+        let x0 = x;
+        x += w;
+        let Some(p) = it.0 else { continue };
+        let seg = egui::Rect::from_min_size(egui::pos2(x0, rect.top()), egui::vec2(w, rect.height()))
+            .intersect(rect)
+            .shrink2(egui::vec2(1.0, 0.0));
+        let id = ui.scope_id().with(("disk-map", disk, &p.root));
+        let resp = ui.interact(seg, id, Sense::click());
+        let sel = is_sel(p);
+        let fill = if sel {
+            ACCENT_BG
+        } else if resp.hovered() {
+            style::HOVER
+        } else {
+            SURFACE2
+        };
+        painter.rect_filled(seg, 5, fill);
+        if let (Some(u), true) = (p.used(), p.size > 0) {
+            let frac = (u as f32 / p.size as f32).clamp(0.0, 1.0);
+            let mut bar = seg.shrink(3.0);
+            bar.set_top(bar.bottom() - 3.0);
+            bar.set_width(bar.width() * frac);
+            painter.rect_filled(bar, 1, if frac > 0.9 { RED } else { ACCENT });
+        }
+        painter.rect_stroke(
+            seg,
+            5,
+            Stroke::new(
+                if sel { 2.0 } else { 1.0 },
+                if sel { ACCENT } else { style::BORDER },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let label = p.name();
+        let galley = painter.layout_no_wrap(
+            label.clone(),
+            egui::FontId::proportional(11.5),
+            if sel { Color32::WHITE } else { style::TEXT },
+        );
+        if galley.size().x + 12.0 < seg.width() {
+            painter.galley(
+                egui::pos2(seg.left() + 6.0, seg.center().y - galley.size().y / 2.0 - 1.0),
+                galley,
+                Color32::WHITE,
+            );
+        }
+        let resp = resp.on_hover_text(format!("{label} · {}", btu_scan::human_bytes(p.size)));
+        if resp.clicked() {
+            clicked = Some(p.root.clone());
+        }
+    }
+    clicked
+}
+
+/// One partition: name, badges, VSS state and a used-space bar.
+fn partition_row(ui: &mut egui::Ui, p: &Partition, is_sel: bool) -> egui::Response {
+    let used = p.used().unwrap_or(0);
+    let frac = if p.size > 0 {
+        used as f32 / p.size as f32
+    } else {
+        0.0
+    };
+    let resp = egui::Frame::new()
+        .fill(if is_sel { ACCENT_BG } else { SURFACE })
+        .stroke(Stroke::new(
+            if is_sel { 2.0 } else { 1.0 },
+            if is_sel { ACCENT } else { style::BORDER },
+        ))
+        .corner_radius(10)
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::DISC).size(18.0).color(if is_sel {
+                    Color32::WHITE
+                } else {
+                    ACCENT
+                }));
+                ui.label(RichText::new(p.name()).family(style::semibold()).size(15.0));
+                let name = if !p.label.is_empty() {
+                    p.label.as_str()
+                } else if p.lettered() {
+                    p.kind.as_str()
+                } else {
+                    ""
+                };
+                if !name.is_empty() {
+                    ui.label(RichText::new(name).size(13.5));
+                }
+                if p.lettered() && p.role != partitions::Role::Data {
+                    style::badge(ui, p.role.label(), MUTED, SURFACE2);
+                }
+                if !p.filesystem.is_empty() {
+                    style::badge(ui, &p.filesystem, MUTED, SURFACE2);
+                }
+                if let Some(n) = p.partition_number {
+                    style::badge(ui, &format!("Part {n}"), MUTED, SURFACE2);
+                }
+                if p.is_system {
+                    style::badge(ui, "System", Color32::WHITE, Color32::from_rgb(56, 80, 128));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if p.vss_supported {
+                        style::badge(
+                            ui,
+                            &style::label(icon::SHIELD, "VSS ready"),
+                            Color32::WHITE,
+                            Color32::from_rgb(28, 92, 54),
+                        );
+                    } else {
+                        style::badge(
+                            ui,
+                            &style::label(icon::WARNING, "No VSS"),
+                            Color32::WHITE,
+                            Color32::from_rgb(130, 88, 22),
+                        );
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                style::bar(ui, 240.0, frac, if frac > 0.9 { RED } else { ACCENT });
+                let space = match (p.free, p.total) {
+                    (Some(f), Some(t)) => format!(
+                        "{} used · {} free of {}",
+                        btu_scan::human_bytes(t.saturating_sub(f)),
+                        btu_scan::human_bytes(f),
+                        btu_scan::human_bytes(t)
+                    ),
+                    _ => btu_scan::human_bytes(p.size),
+                };
+                ui.label(RichText::new(space).size(11.5).color(MUTED));
+            });
+        })
+        .response
+        .interact(Sense::click());
+    if resp.hovered() && !is_sel {
+        ui.painter()
+            .rect_stroke(resp.rect, 10, Stroke::new(1.0, MUTED), egui::StrokeKind::Inside);
+    }
+    resp
 }
 
 /// The tree, with what is in and what is left out underneath.

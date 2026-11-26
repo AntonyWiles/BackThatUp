@@ -16,9 +16,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
-    GET_LENGTH_INFORMATION, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_DISK_GET_PARTITION_INFO_EX,
-    IOCTL_STORAGE_GET_DEVICE_NUMBER, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT,
-    PARTITION_STYLE_MBR, PARTITION_STYLE_RAW, STORAGE_DEVICE_NUMBER,
+    DISK_GEOMETRY_EX, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+    IOCTL_DISK_GET_LENGTH_INFO, IOCTL_DISK_GET_PARTITION_INFO_EX, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+    IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT,
+    PARTITION_STYLE_MBR, PARTITION_STYLE_RAW, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
+    STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
 };
 use windows_sys::core::GUID;
 
@@ -469,6 +471,129 @@ fn query_device_ioctls(dev: &str, out: &mut Partition, lettered: bool) {
 
     unsafe {
         CloseHandle(h);
+    }
+}
+
+/// A physical disk that holds partitions.
+#[derive(Debug, Clone, Default)]
+pub struct Disk {
+    pub number: u32,
+    /// Vendor and product, e.g. `Samsung SSD 980 PRO 1TB`.
+    pub model: String,
+    /// Bus, e.g. `NVMe`, `SATA`, `USB`.
+    pub bus: String,
+    pub size: u64,
+    pub removable: bool,
+}
+
+/// Model, bus and size of a physical disk. Works without administrator
+/// rights: both IOCTLs accept a handle opened with no access.
+pub fn disk(number: u32) -> Option<Disk> {
+    let w = wide(&format!(r"\\.\PhysicalDrive{number}"));
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut out = Disk {
+        number,
+        ..Disk::default()
+    };
+
+    let mut geo = DISK_GEOMETRY_EX::default();
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+            null(),
+            0,
+            (&mut geo as *mut DISK_GEOMETRY_EX).cast::<c_void>(),
+            std::mem::size_of::<DISK_GEOMETRY_EX>() as u32,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    if ok != 0 && geo.DiskSize > 0 {
+        out.size = geo.DiskSize as u64;
+    }
+
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut buf = vec![0u8; 1024];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const STORAGE_PROPERTY_QUERY).cast::<c_void>(),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            buf.as_mut_ptr().cast::<c_void>(),
+            buf.len() as u32,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    if ok != 0 && returned as usize >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+        let d = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()) };
+        let text = |off: u32| -> String {
+            let off = off as usize;
+            if off == 0 || off >= buf.len() {
+                return String::new();
+            }
+            let end = buf[off..].iter().position(|&b| b == 0).map_or(buf.len(), |e| off + e);
+            String::from_utf8_lossy(&buf[off..end]).trim().to_string()
+        };
+        let vendor = text(d.VendorIdOffset);
+        let product = text(d.ProductIdOffset);
+        out.model = if vendor.is_empty() || product.starts_with(&vendor) {
+            product
+        } else {
+            format!("{vendor} {product}")
+        };
+        out.removable = d.RemovableMedia;
+        out.bus = bus_label(d.BusType).to_string();
+    }
+
+    unsafe {
+        CloseHandle(h);
+    }
+    Some(out)
+}
+
+fn bus_label(bus: i32) -> &'static str {
+    match bus {
+        1 => "SCSI",
+        2 => "ATAPI",
+        3 => "ATA",
+        4 => "1394",
+        5 => "SSA",
+        6 => "Fibre",
+        7 => "USB",
+        8 => "RAID",
+        9 => "iSCSI",
+        10 => "SAS",
+        11 => "SATA",
+        12 => "SD",
+        13 => "MMC",
+        14 | 15 => "Virtual",
+        16 => "Storage Spaces",
+        17 => "NVMe",
+        18 => "SCM",
+        19 => "UFS",
+        _ => "",
     }
 }
 
