@@ -333,7 +333,7 @@ impl Details {
             for (s, text, cw) in cols {
                 let cw = if *cw == 0.0 { name_w } else { *cw };
                 let arrow = if self.sort == *s {
-                    if self.descending { " â–¼" } else { " â–²" }
+                    if self.descending { " \u{25BC}" } else { " \u{25B2}" }
                 } else {
                     ""
                 };

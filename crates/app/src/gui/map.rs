@@ -8,9 +8,9 @@ use std::sync::atomic::Ordering;
 
 use btu_scan::human_bytes;
 use btu_scan::map::{self, Category, Node, ScanProgress};
-use egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
+use egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, pos2, vec2};
 
-use super::style::{AMBER, MUTED, icon};
+use super::style::{self, AMBER, MUTED, icon};
 use super::{App, Done, PickTarget, picker};
 
 /// How many files the Largest files tab lists.
@@ -106,6 +106,15 @@ fn full_path(root: &Node, path: &[usize]) -> PathBuf {
         }
     }
     p
+}
+
+fn cat_name(c: Category) -> &'static str {
+    match c {
+        Category::Irreplaceable => "Irreplaceable",
+        Category::Rebuildable => "Rebuildable",
+        Category::Junk => "Junk",
+        Category::Other => "Other",
+    }
 }
 
 fn color(c: Category) -> Color32 {
@@ -241,23 +250,41 @@ fn header(ui: &mut egui::Ui, labels: &[(&str, bool)], cols: impl Fn(Rect) -> Vec
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let busy = app.busy();
+    let has_map = app.map.root.is_some();
+    style::page_header(ui, icon::LAYERS, "PC map", |ui| {
+        if has_map {
+            style::segmented(
+                ui,
+                &mut app.map.tab,
+                &[
+                    (MapTab::Largest, icon::LIST, "Largest files"),
+                    (MapTab::All, icon::LAYERS, "All files"),
+                ],
+            );
+        }
+    });
+    let mut scan = false;
     ui.horizontal(|ui| {
-        ui.label("Map of:");
         for d in &app.drives {
-            if d.total.is_some() && ui.small_button(&d.root).clicked() {
+            if d.total.is_some()
+                && ui
+                    .add(egui::Button::new(style::label(icon::DRIVE, &d.root)).selected(
+                        app.map.root_path.trim_end_matches('\\').eq_ignore_ascii_case(d.root.trim_end_matches('\\')),
+                    ))
+                    .clicked()
+            {
                 app.map.root_path = d.root.clone();
             }
         }
-        ui.add(egui::TextEdit::singleline(&mut app.map.root_path).desired_width(300.0));
+        ui.add_space(6.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut app.map.root_path)
+                .hint_text("Folder")
+                .desired_width(420.0),
+        );
         picker::button(&mut app.picker, ui, PickTarget::MapRoot, &app.map.root_path);
-        if ui
-            .add_enabled(
-                !busy && !app.map.root_path.trim().is_empty(),
-                egui::Button::new("Scan"),
-            )
-            .clicked()
-        {
-            let _ = start_scan(app, ctx);
+        if style::primary(ui, !busy && !app.map.root_path.trim().is_empty(), icon::SEARCH, "Scan").clicked() {
+            scan = true;
         }
     });
     if let Some(p) = picker::inline(&mut app.picker, ui, PickTarget::MapRoot) {
@@ -272,24 +299,84 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             human_bytes(sp.bytes.load(Ordering::Relaxed))
         );
     }
+    ui.add_space(6.0);
 
     let Some(root) = app.map.root.as_ref() else {
-        ui.add_space(20.0);
+        // Nothing mapped yet: the drives, to pick one.
+        let scanning = app.task.as_ref().is_some_and(|t| t.scan.is_some());
+        if let Some(t) = app.task.as_ref().filter(|_| scanning) {
+            ui.add_space(20.0);
+            ui.horizontal(|ui| {
+                super::busy_marker(ui);
+                ui.label(RichText::new(&t.title).size(15.0));
+                ui.label(RichText::new(t.status.lock().expect("status lock").clone()).color(MUTED));
+            });
+        } else {
+            let drives: Vec<_> = app
+                .drives
+                .iter()
+                .filter_map(|d| Some((d, d.total?, d.free?)))
+                .filter(|(_, t, _)| *t > 0)
+                .collect();
+            let cols = ((ui.available_width() + 10.0) / 420.0).floor().clamp(1.0, 4.0) as usize;
+            let w = (ui.available_width() - 10.0 * (cols as f32 - 1.0)) / cols as f32;
+            for row in drives.chunks(cols) {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    for (d, total, free) in row {
+                        let used = 1.0 - *free as f32 / *total as f32;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                            style::card(ui, |ui| {
+                                ui.set_width(w - 22.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(icon::DRIVE).size(18.0).color(style::ACCENT));
+                                    ui.label(RichText::new(&d.root).family(style::semibold()).size(15.0));
+                                    ui.label(RichText::new(super::drive_words(d)).color(MUTED));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if style::primary(ui, !busy, icon::SEARCH, "Scan").clicked() {
+                                            app.map.root_path = d.root.clone();
+                                            scan = true;
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                style::bar(ui, ui.available_width(), used, if used > 0.9 { style::RED } else { style::ACCENT });
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} used · {} free of {}",
+                                        human_bytes(total - free),
+                                        human_bytes(*free),
+                                        human_bytes(*total)
+                                    ))
+                                    .size(11.5)
+                                    .color(MUTED),
+                                );
+                            });
+                        });
+                    }
+                });
+                ui.add_space(10.0);
+            }
+        }
+        if scan && let Err(e) = start_scan(app, ctx) {
+            app.toast(e, false);
+        }
         return;
     };
 
     let t = root.by_category;
     ui.horizontal(|ui| {
         for c in Category::ALL {
-            super::dot(ui, color(c), 6.0);
-            ui.label(format!("{} {}", c.as_str(), human_bytes(t[c.index()])));
-            ui.add_space(8.0);
+            super::dot(ui, color(c), 5.0);
+            ui.label(cat_name(c));
+            ui.label(RichText::new(human_bytes(t[c.index()])).color(MUTED));
+            ui.add_space(14.0);
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.selectable_value(&mut app.map.tab, MapTab::Largest, "Largest files");
-            ui.selectable_value(&mut app.map.tab, MapTab::All, "All files");
-        });
     });
+    ui.add_space(4.0);
 
     // "C:\ - 89 GiB free of 299 GiB" for a whole drive.
     let free = app
@@ -300,6 +387,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     match app.map.tab {
         MapTab::All => all_files(&mut app.map, ui, free),
         MapTab::Largest => largest(&app.map, ui),
+    }
+    if scan && let Err(e) = start_scan(app, ctx) {
+        app.toast(e, false);
     }
 }
 
@@ -455,7 +545,7 @@ fn all_files(view: &mut View, ui: &mut egui::Ui, free: Option<(u64, u64)>) {
                 "{}\n{}  |  mostly {}",
                 node.name,
                 human_bytes(node.bytes),
-                node.dominant().as_str()
+                cat_name(node.dominant())
             ));
             if !node.lumped {
                 let full = full_path(root, &row.path);
@@ -533,7 +623,7 @@ fn largest(view: &View, ui: &mut egui::Ui) {
                 text(p, c[1], true, &human_bytes(f.bytes), fg);
                 let k = c[2].shrink2(vec2(6.0, 0.0));
                 p.circle_filled(pos2(k.left() + 5.0, r.center().y), 5.0, color(f.category));
-                text(p, k.translate(vec2(10.0, 0.0)), false, f.category.as_str(), fg);
+                text(p, k.translate(vec2(10.0, 0.0)), false, cat_name(f.category), fg);
                 text(p, c[3], false, &when(f.modified), fg);
                 let resp = resp.on_hover_text(&f.path);
                 super::menu::path_menu(&resp, &f.path, false);

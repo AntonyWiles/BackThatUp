@@ -238,16 +238,12 @@ impl Tree {
                                     (Some(f), Some(t)) => {
                                         format!("{} free of {}", human_bytes(f), human_bytes(t))
                                     }
-                                    _ => "not ready".into(),
+                                    _ => "Not ready".into(),
                                 };
                                 let label = format!(
-                                    "{}  {}  {}",
+                                    "{}  {}  ·  {}",
                                     root,
-                                    if d.label.is_empty() {
-                                        d.kind.as_str()
-                                    } else {
-                                        &d.label
-                                    },
+                                    super::drive_words(d),
                                     free
                                 );
                                 (0, root.as_str(), RichText::new(label).strong(), true)

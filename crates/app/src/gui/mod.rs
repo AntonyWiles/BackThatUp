@@ -39,21 +39,34 @@ use egui::{self, Color32, Margin, RichText, Sense, Stroke};
 pub use picker::Target as PickTarget;
 use style::{ACCENT, ACCENT_BG, AMBER, GREEN, MUTED, RED, SURFACE, icon};
 
-/// Window size at start and the smallest it can be made. Laid out for
-/// 1920x1080 and larger screens.
-pub const DEFAULT_SIZE: [f32; 2] = [1360.0, 840.0];
-pub const MIN_SIZE: [f32; 2] = [1000.0, 640.0];
+/// Window size when the screen can't be measured, and the smallest it can
+/// be made. Laid out for 1920x1080 and larger screens; the first run fills
+/// most of the screen (`soft::first_place`), later runs open where it was.
+pub const DEFAULT_SIZE: [f32; 2] = [1600.0, 960.0];
+pub const MIN_SIZE: [f32; 2] = [1100.0, 680.0];
 
 /// Open the window. With `api`, also serve the control API (see `api.rs`).
 ///
 /// egui is drawn on the CPU by our own renderer (`soft.rs`, `raster.rs`);
 /// no GPU is used.
 pub fn run(store: Store, api: bool) -> Result<(), String> {
-    soft::run(Box::new(move |ctx| {
-        let mut app = App::new(store, ctx, api);
-        app.perf.renderer = "software, drawn by btu".into();
-        app
-    }))
+    let place = crate::settings::Settings::load(&store).window;
+    let keep = store.clone();
+    soft::run(
+        Box::new(move |ctx| {
+            let mut app = App::new(store, ctx, api);
+            app.perf.renderer = "software".into();
+            app
+        }),
+        place,
+        Box::new(move |p| {
+            let mut s = crate::settings::Settings::load(&keep);
+            if s.window != Some(p) {
+                s.window = Some(p);
+                let _ = s.save(&keep);
+            }
+        }),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,6 +129,8 @@ pub struct App {
     clean: clean::View,
     log_repo: String,
     log_text: String,
+    /// The Log tab has been shown (its first job's log read).
+    log_opened: bool,
     drives: Vec<drives::Drive>,
     /// Background agent run by this window: stop flag and recent lines.
     agent: Option<Agent>,
@@ -186,6 +201,7 @@ impl App {
             clean: clean::View::default(),
             log_repo: String::new(),
             log_text: String::new(),
+            log_opened: false,
             drives: drives::list(),
             agent: None,
             api: None,
@@ -692,14 +708,14 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(icon::DRIVE).size(16.0).color(ACCENT));
                             ui.label(RichText::new(&d.root).family(style::semibold()));
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} {}",
-                                    if d.label.is_empty() { d.kind.as_str() } else { &d.label },
-                                    d.filesystem
-                                ))
-                                .color(MUTED),
-                            );
+                            ui.label(RichText::new(drive_words(d)).color(MUTED));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{:.0}%", used * 100.0))
+                                        .size(11.5)
+                                        .color(if used > 0.9 { RED } else { MUTED }),
+                                );
+                            });
                         });
                         style::bar(
                             ui,
@@ -857,56 +873,99 @@ impl App {
     }
 
     fn log_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        style::page_header(ui, icon::LIST, "Log", |_| {});
+        let repos: Vec<(String, String)> = self
+            .cfg
+            .jobs
+            .iter()
+            .filter(|j| j.kind.uses_repo())
+            .map(|j| (j.name.clone(), j.destination.clone()))
+            .collect();
+        // First visit: the first job's log (a few small files, read here).
+        if !self.log_opened {
+            self.log_opened = true;
+            if self.log_text.is_empty()
+                && !self.log_repo.trim().is_empty()
+                && let Ok(t) = read_log(std::path::Path::new(self.log_repo.trim()))
+            {
+                self.log_text = t;
+            }
+        }
+        let mut show = false;
         ui.horizontal(|ui| {
-            ui.label("Backup destination:");
-            ui.add(egui::TextEdit::singleline(&mut self.log_repo).desired_width(400.0));
+            for (name, dest) in &repos {
+                let on = self.log_repo.trim().eq_ignore_ascii_case(dest.trim());
+                if ui
+                    .add(egui::Button::new(style::label(icon::LIBRARY, name)).selected(on))
+                    .on_hover_text(dest)
+                    .clicked()
+                {
+                    self.log_repo = dest.clone();
+                    show = true;
+                }
+            }
+            if !repos.is_empty() {
+                ui.add_space(10.0);
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.log_repo)
+                    .hint_text("Backup destination")
+                    .desired_width(420.0),
+            );
             picker::button(&mut self.picker, ui, PickTarget::LogRepo, &self.log_repo);
             if ui
-                .add_enabled(!self.busy(), egui::Button::new("Show"))
+                .add_enabled(
+                    !self.busy() && !self.log_repo.trim().is_empty(),
+                    egui::Button::new(style::label(icon::REFRESH, "Show")),
+                )
                 .clicked()
             {
-                let repo = PathBuf::from(&self.log_repo);
-                self.spawn(ctx, "Reading log", None, move |_, _| {
-                    Done::Log(read_log(&repo))
-                });
+                show = true;
             }
         });
         if let Some(p) = picker::inline(&mut self.picker, ui, PickTarget::LogRepo) {
             self.log_repo = p;
         }
-        let repos: Vec<String> = self
-            .cfg
-            .jobs
-            .iter()
-            .filter(|j| j.kind.uses_repo())
-            .map(|j| j.destination.clone())
-            .collect();
-        if !repos.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.weak("From jobs:");
-                for r in repos {
-                    if ui.small_button(&r).clicked() {
-                        self.log_repo = r;
-                    }
-                }
-            });
+        if show && !self.busy() {
+            let repo = PathBuf::from(self.log_repo.trim());
+            self.spawn(ctx, "Reading log", None, move |_, _| Done::Log(read_log(&repo)));
         }
-        ui.separator();
+        ui.add_space(6.0);
         if let Some((_, lines)) = &self.agent {
-            ui.collapsing("Agent activity (this window)", |ui| {
+            egui::CollapsingHeader::new(
+                RichText::new(style::label(icon::TIMER, "Scheduler activity")).family(style::semibold()),
+            )
+            .default_open(false)
+            .show(ui, |ui| {
                 for l in lines.lock().expect("agent log").iter().rev().take(50) {
-                    ui.monospace(l);
+                    ui.label(RichText::new(l).monospace().color(MUTED));
                 }
             });
+            ui.add_space(4.0);
         }
-        egui::ScrollArea::both()
-            .stick_to_bottom(true)
+        egui::Frame::new()
+            .fill(style::FIELD)
+            .stroke(Stroke::new(1.0, style::BORDER))
+            .corner_radius(8)
+            .inner_margin(Margin::same(10))
             .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.log_text.as_str())
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(f32::INFINITY),
-                );
+                ui.set_min_size(ui.available_size());
+                if self.log_text.is_empty() {
+                    ui.label(RichText::new("No log").color(MUTED));
+                    return;
+                }
+                egui::ScrollArea::both()
+                    .id_salt("log_text")
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.log_text.as_str())
+                                .font(egui::TextStyle::Monospace)
+                                .frame(egui::Frame::NONE)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
             });
     }
 }
@@ -945,6 +1004,28 @@ pub fn busy_marker(ui: &mut egui::Ui) {
             .circle_filled(p, size * 0.09, color.gamma_multiply(1.0 - lit as f32 / 9.0));
     }
     ui.ctx().request_repaint_after(STEP);
+}
+
+/// "Local disk · NTFS", or the drive's own name and its file system.
+pub fn drive_words(d: &drives::Drive) -> String {
+    use drives::DriveKind as K;
+    let name = if !d.label.is_empty() {
+        d.label.as_str()
+    } else {
+        match d.kind {
+            K::Fixed => "Local disk",
+            K::Removable => "Removable disk",
+            K::Network => "Network drive",
+            K::Optical => "Optical drive",
+            K::RamDisk => "RAM disk",
+            K::Unknown => "Drive",
+        }
+    };
+    if d.filesystem.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} · {}", d.filesystem)
+    }
 }
 
 /// A filled circle, for status colours.

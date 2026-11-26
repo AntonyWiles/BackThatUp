@@ -79,6 +79,8 @@ pub mod icon {
     pub const RULER: &str = "\u{ED5E}";
     pub const KEY: &str = "\u{E8D7}";
     pub const INFO: &str = "\u{E946}";
+    pub const CHEVRON_RIGHT: &str = "\u{E76C}";
+    pub const CHEVRON_DOWN: &str = "\u{E70D}";
 }
 
 /// Text in the semibold face, for titles.
@@ -265,6 +267,62 @@ pub fn heading(ui: &mut egui::Ui, icon: &str, text: &str) {
         ui.label(RichText::new(icon).size(18.0).color(ACCENT));
         ui.label(RichText::new(text).family(semibold()).size(18.0));
     });
+}
+
+/// A page's title row: icon and name on the left, `right` laid out from the
+/// right edge (its first widget is the rightmost).
+pub fn page_header(ui: &mut egui::Ui, icon: &str, text: &str, right: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.set_min_height(28.0);
+        heading(ui, icon, text);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+    });
+    ui.add_space(8.0);
+}
+
+/// A clickable card in a list, highlighted when `selected`.
+pub fn select_card(
+    ui: &mut egui::Ui,
+    selected: bool,
+    add: impl FnOnce(&mut egui::Ui),
+) -> Response {
+    let r = egui::Frame::new()
+        .fill(if selected { ACCENT_BG } else { SURFACE })
+        .stroke(Stroke::new(1.0, if selected { ACCENT } else { BORDER }))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            add(ui);
+        })
+        .response
+        .interact(Sense::click());
+    if r.hovered() && !selected {
+        ui.painter()
+            .rect_stroke(r.rect, 8, Stroke::new(1.0, MUTED), egui::StrokeKind::Inside);
+    }
+    ui.add_space(4.0);
+    r
+}
+
+/// Column header text for a hand-drawn table.
+pub fn column_head(ui: &mut egui::Ui, width: f32, text: &str, right: bool) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover());
+    let r = r.shrink2(Vec2::new(6.0, 0.0));
+    let (at, align) = if right {
+        (r.right_center(), egui::Align2::RIGHT_CENTER)
+    } else {
+        (r.left_center(), egui::Align2::LEFT_CENTER)
+    };
+    ui.painter().with_clip_rect(r).text(
+        at,
+        align,
+        text,
+        FontId::new(11.5, semibold()),
+        MUTED,
+    );
 }
 
 /// Small grey text for a field's name.

@@ -444,12 +444,12 @@ fn skipped(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     style::title(ui, icon::BLOCK, "Excluded");
-                    style::badge(
-                        ui,
-                        &(e.count() + paths.len()).to_string(),
-                        Color32::WHITE,
-                        style::RED_BG,
-                    );
+                    let n = e.count() + paths.len();
+                    if n > 0 {
+                        style::badge(ui, &n.to_string(), Color32::WHITE, style::RED_BG);
+                    } else {
+                        style::badge(ui, "0", MUTED, style::SURFACE2);
+                    }
                 });
 
                 if let Some((on, n)) = shared {
@@ -680,9 +680,15 @@ fn ready_made(
                     let all = exts.iter().all(|x| e.has_type(x));
                     ui.horizontal(|ui| {
                         let mut a = all;
-                        if style::switch(ui, &mut a)
-                            .clicked()
-                        {
+                        // In a box as tall as the label beside it, so they line up.
+                        let flipped = ui
+                            .allocate_ui_with_layout(
+                                Vec2::new(40.0, 26.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| style::switch(ui, &mut a).clicked(),
+                            )
+                            .inner;
+                        if flipped {
                             for x in *exts {
                                 e.set_type(x, a);
                             }

@@ -2,30 +2,15 @@
 //! per job and a jump to each job's schedule.
 
 use btu_core::time::Local;
-use egui::{self, Color32, RichText, Sense, Vec2};
+use egui::{self, RichText, Sense, Vec2};
 
 use super::editor::{self, Section};
-use super::style::{self, ACCENT, GREEN, MUTED, icon};
+use super::style::{self, ACCENT, MUTED, icon};
 use super::{App, now_secs, schedule};
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, _ctx: &egui::Context) {
     let now = now_secs();
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        style::heading(ui, icon::CALENDAR, "Schedule");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mut on = app.agent.is_some();
-            ui.horizontal(|ui| {
-                style::dot(ui, if on { GREEN } else { Color32::GRAY }, 5.0);
-                if style::switch_row(ui, &mut on, icon::TIMER, "Run on schedule while this window is open")
-                    .changed()
-                {
-                    app.set_agent(on);
-                }
-            });
-        });
-    });
-    ui.add_space(10.0);
+    style::page_header(ui, icon::CALENDAR, "Schedule", |_| {});
 
     if app.cfg.jobs.is_empty() {
         style::card(ui, |ui| {
@@ -133,7 +118,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, _ctx: &egui::Context) {
             let name = match k {
                 0 => "Today".to_string(),
                 1 => "Tomorrow".to_string(),
-                _ => schedule::day_name(midnight + k * 86_400 + 43_200),
+                _ => {
+                    let n = schedule::day_name(midnight + k * 86_400 + 43_200);
+                    // "Sat 28" when "Sat 28 Nov" would crowd its neighbours.
+                    match n.rsplit_once(' ') {
+                        Some((short, _)) if w / 7.0 < 90.0 => short.to_string(),
+                        _ => n,
+                    }
+                }
             };
             ui.painter().text(
                 egui::pos2(x, header.center().y),

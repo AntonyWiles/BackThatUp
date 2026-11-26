@@ -163,10 +163,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut restart = false;
     let mut always_changed = false;
 
+    style::page_header(ui, icon::SETTINGS, "Settings", |_| {});
     egui::ScrollArea::vertical().id_salt("settings_scroll").show(ui, |ui| {
-        ui.add_space(6.0);
-        ui.label(RichText::new("Settings").family(style::semibold()).size(18.0));
-        ui.add_space(8.0);
+        ui.set_max_width(1100.0);
 
         style::card(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -231,8 +230,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     Err(_) => {}
                 }
             });
-            if !elevated {
-            }
         });
         ui.add_space(10.0);
 
@@ -240,17 +237,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.set_width(ui.available_width());
             style::title(ui, icon::FOLDER, "Where BackThatUp keeps its files");
             let dir = app.store.dir();
-            for (what, path) in [
-                ("Jobs", app.store.config_path.clone()),
-                ("Settings", crate::settings::path(&app.store)),
-                ("Log", dir.join("logs")),
-            ] {
-                ui.horizontal(|ui| {
+            egui::Grid::new("settings_paths").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                for (what, path) in [
+                    ("Jobs", app.store.config_path.clone()),
+                    ("Settings", crate::settings::path(&app.store)),
+                    ("Log", dir.join("logs")),
+                ] {
                     ui.label(RichText::new(what).color(MUTED));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(path.to_string_lossy()).monospace());
-                });
-            }
+                    ui.label(path.to_string_lossy());
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
             if style::button(ui, icon::OPEN_FOLDER, "Open the folder").clicked() {
                 let _ = std::process::Command::new("explorer").arg(&dir).spawn();
             }
@@ -260,7 +258,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.set_width(ui.available_width());
             style::title(ui, icon::LIBRARY, "About");
             ui.label(format!("BackThatUp {}", env!("CARGO_PKG_VERSION")));
-            ui.label(RichText::new(app.perf.renderer.clone()).size(11.5).color(MUTED));
         });
     });
 

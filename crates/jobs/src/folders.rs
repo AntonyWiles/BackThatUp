@@ -70,11 +70,11 @@ pub struct Stats {
 impl Stats {
     pub fn summary(&self) -> String {
         let mut s = format!(
-            "version {}: {} copied, {} unchanged (hard-linked), {} bytes copied, {} errors",
+            "version {}: {} copied, {} unchanged (hard-linked), {} written, {} errors",
             self.version.as_ref().map_or("?", |v| v.name.as_str()),
             self.copied,
             self.linked,
-            self.bytes_copied,
+            btu_scan::human_bytes(self.bytes_copied),
             self.errors.len()
         );
         if self.link_failed > 0 {

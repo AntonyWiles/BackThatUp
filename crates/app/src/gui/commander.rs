@@ -276,7 +276,7 @@ const COL_STATUS: usize = 3;
 const COL_JOBS: usize = 4;
 const COL_LAST: usize = 5;
 const COL_DEST: usize = 6;
-const COL_W: [f32; 7] = [0.0, 75.0, 120.0, 190.0, 120.0, 95.0, 170.0];
+const COL_W: [f32; 7] = [0.0, 80.0, 130.0, 290.0, 140.0, 110.0, 280.0];
 
 impl Default for View {
     fn default() -> Self {

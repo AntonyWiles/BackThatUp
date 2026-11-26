@@ -161,19 +161,9 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
                             (Some(f), Some(t)) => {
                                 format!("{} free of {}", human_bytes(f), human_bytes(t))
                             }
-                            _ => "not ready".into(),
+                            _ => "Not ready".into(),
                         };
-                        let text = format!(
-                            "{}   {}  {}  {}",
-                            d.root,
-                            if d.label.is_empty() {
-                                d.kind.as_str()
-                            } else {
-                                &d.label
-                            },
-                            d.filesystem,
-                            free
-                        );
+                        let text = format!("{}   {}  ·  {}", d.root, super::drive_words(d), free);
                         if ui
                             .selectable_label(false, style::label(icon::DRIVE, &text))
                             .clicked()

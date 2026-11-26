@@ -5,8 +5,9 @@ use std::collections::HashSet;
 
 use btu_clean::{Preview, Report, display, known_rules};
 use btu_scan::human_bytes;
-use egui::{self, Color32, RichText};
+use egui::{self, Align2, Color32, FontId, Margin, RichText, Sense, Stroke};
 
+use super::style::{self, AMBER, GREEN, MUTED, RED, icon};
 use super::{App, Done};
 
 #[derive(Default)]
@@ -17,6 +18,10 @@ pub struct View {
     /// The "are you sure" window is open.
     pub confirm: bool,
     pub report: Option<Report>,
+    /// Groups whose largest files are shown.
+    pub open: HashSet<String>,
+    /// The kinds of junk there are, by name, before the first look.
+    pub rules: Vec<String>,
 }
 
 impl View {
@@ -81,102 +86,262 @@ pub fn start_delete(app: &mut App, ctx: &egui::Context) -> Result<String, String
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let busy = app.busy();
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!busy, egui::Button::new("Look for junk"))
+    let has = app.clean.preview.is_some();
+    let mut scan = false;
+    style::page_header(ui, icon::BROOM, "Cleanup", |ui| {
+        if style::primary(ui, !busy, icon::SEARCH, if has { "Look again" } else { "Look for junk" })
             .clicked()
-            && let Err(e) = start_scan(app, ctx)
         {
-            app.toast(e, false);
+            scan = true;
         }
     });
-    if let Some(r) = &app.clean.report {
-        ui.add_space(6.0);
-        ui.colored_label(
-            if r.failed.is_empty() {
-                Color32::from_rgb(70, 170, 90)
-            } else {
-                Color32::from_rgb(230, 170, 40)
-            },
-            r.summary(),
-        );
-        for f in r.failed.iter().take(10) {
-            ui.weak(f);
-        }
+    if scan && let Err(e) = start_scan(app, ctx) {
+        app.toast(e, false);
     }
+
+    if let Some(r) = &app.clean.report {
+        let ok = r.failed.is_empty();
+        let c = if ok { GREEN } else { AMBER };
+        egui::Frame::new()
+            .fill(c.gamma_multiply(0.14))
+            .stroke(Stroke::new(1.0, c.gamma_multiply(0.5)))
+            .corner_radius(8)
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(style::label(if ok { icon::DONE } else { icon::WARNING }, &r.summary()))
+                        .color(c),
+                );
+                for f in r.failed.iter().take(10) {
+                    ui.label(RichText::new(f).size(11.5).color(MUTED));
+                }
+            });
+        ui.add_space(8.0);
+    }
+
+    // The footer: totals and the delete button (asks in place).
+    let mut go = false;
+    if let Some(p) = &app.clean.preview {
+        let (n, bytes) = app.clean.chosen();
+        egui::Panel::bottom("clean_footer")
+            .frame(egui::Frame::new().inner_margin(Margin::symmetric(4, 8)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} files", p.files())).family(style::semibold()));
+                    ui.label(RichText::new(human_bytes(p.bytes())).color(MUTED));
+                    if p.cancelled {
+                        style::badge(ui, "Cancelled: incomplete", AMBER, style::SURFACE2);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if app.clean.confirm {
+                            if ui.button("Cancel").clicked() {
+                                app.clean.confirm = false;
+                            }
+                            if style::danger(ui, true, icon::DELETE, "Delete").clicked() {
+                                go = true;
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "Delete {n} files ({})? This can't be undone.",
+                                    human_bytes(bytes)
+                                ))
+                                .strong(),
+                            );
+                        } else {
+                            let b = egui::Button::new(
+                                RichText::new(style::label(
+                                    icon::DELETE,
+                                    &format!("Delete ticked: {n} files, {}", human_bytes(bytes)),
+                                ))
+                                .color(Color32::WHITE),
+                            )
+                            .fill(if n > 0 && !busy { RED } else { style::SURFACE2 });
+                            if ui.add_enabled(!busy && n > 0, b).clicked() {
+                                app.clean.confirm = true;
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    // The table: every kind of junk, found or not yet looked for.
+    let w = ui.available_width().min(1280.0);
+    let (files_w, size_w, bar_w) = (110.0, 110.0, 200.0);
+    let name_w = (w - files_w - size_w - bar_w - 40.0).max(220.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(30.0);
+        style::column_head(ui, name_w, "Kind", false);
+        style::column_head(ui, bar_w, "", false);
+        style::column_head(ui, files_w, "Files", true);
+        style::column_head(ui, size_w, "Size", true);
+    });
     ui.separator();
 
     let Some(p) = &app.clean.preview else {
+        if app.clean.rules.is_empty() {
+            app.clean.rules = known_rules().into_iter().map(|r| r.name).collect();
+        }
+        for (i, name) in app.clean.rules.iter().enumerate() {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(w, 26.0), Sense::hover());
+            if i % 2 == 1 {
+                ui.painter().rect_filled(r, 0, style::SURFACE);
+            }
+            let y = r.center().y;
+            ui.painter().text(
+                egui::pos2(r.left() + 36.0, y),
+                Align2::LEFT_CENTER,
+                name,
+                FontId::proportional(13.0),
+                MUTED,
+            );
+            for x in [name_w + bar_w + files_w, name_w + bar_w + files_w + size_w] {
+                ui.painter().text(
+                    egui::pos2(r.left() + 30.0 + x - 6.0, y),
+                    Align2::RIGHT_CENTER,
+                    "–",
+                    FontId::proportional(13.0),
+                    MUTED,
+                );
+            }
+        }
         return;
     };
-    if p.cancelled {
-        ui.colored_label(
-            Color32::from_rgb(230, 170, 40),
-            "The search was cancelled; this list is incomplete.",
-        );
-    }
+
+    let biggest = p.groups.iter().map(|g| g.bytes).max().unwrap_or(0).max(1);
     let mut toggles = Vec::new();
+    let mut expand = None;
     egui::ScrollArea::vertical()
-        .max_height(ui.available_height() - 40.0)
+        .id_salt("clean_groups")
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            for g in &p.groups {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let mut on = app.clean.selected.contains(&g.id);
-                        if ui
-                            .add_enabled(!g.files.is_empty(), egui::Checkbox::without_text(&mut on))
-                            .changed()
-                        {
-                            toggles.push((g.id.clone(), on));
-                        }
-                        ui.label(RichText::new(&g.name).size(13.5).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(human_bytes(g.bytes)).monospace().strong(),
+            for (i, g) in p.groups.iter().enumerate() {
+                let open = app.clean.open.contains(&g.id);
+                let row = ui.horizontal(|ui| {
+                    ui.set_min_height(28.0);
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let rect = ui.max_rect();
+                    if i % 2 == 1 {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(rect.min, egui::vec2(w, 28.0)),
+                            0,
+                            style::SURFACE,
+                        );
+                    }
+                    ui.add_space(6.0);
+                    let mut on = app.clean.selected.contains(&g.id);
+                    if ui
+                        .add_enabled(!g.files.is_empty(), egui::Checkbox::without_text(&mut on))
+                        .changed()
+                    {
+                        toggles.push((g.id.clone(), on));
+                    }
+                    ui.add_space(8.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(name_w - 14.0, 28.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(name_w - 14.0);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let arrow = if g.files.is_empty() {
+                                ""
+                            } else if open {
+                                icon::CHEVRON_DOWN
+                            } else {
+                                icon::CHEVRON_RIGHT
+                            };
+                            ui.add_sized(
+                                [12.0, 18.0],
+                                egui::Label::new(RichText::new(arrow).size(10.0).color(MUTED)),
                             );
-                            ui.weak(format!("{} files", g.files.len()));
-                        });
-                    });
-                    ui.weak(&g.about);
-                    let mut notes = Vec::new();
-                    if g.recent > 0 {
-                        notes.push(format!(
-                            "{} files ({}) newer than {} hours left alone",
-                            g.recent,
-                            human_bytes(g.recent_bytes),
-                            g.min_age_hours
-                        ));
+                            let name = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&g.name)
+                                        .family(style::semibold())
+                                        .color(if g.files.is_empty() { MUTED } else { style::TEXT }),
+                                )
+                                .sense(Sense::click()),
+                            );
+                            let roots: Vec<String> =
+                                g.roots.iter().map(|r| display(r)).collect();
+                            if !roots.is_empty() {
+                                name.clone().on_hover_text(roots.join("\n"));
+                            }
+                            if name.clicked() && !g.files.is_empty() {
+                                expand = Some(g.id.clone());
+                            }
+                            if g.recent > 0 {
+                                style::badge(
+                                    ui,
+                                    &format!("{} newer than {} h kept", g.recent, g.min_age_hours),
+                                    MUTED,
+                                    style::SURFACE2,
+                                );
+                            }
+                            if g.unreadable > 0 {
+                                style::badge(ui, &format!("{} unreadable", g.unreadable), AMBER, style::SURFACE2);
+                            }
+                            if !g.refused.is_empty() {
+                                style::badge(ui, &format!("{} refused", g.refused.len()), AMBER, style::SURFACE2)
+                                    .on_hover_text(g.refused.join("\n"));
+                            }
+                        },
+                    );
+                    let (br, _) = ui.allocate_exact_size(egui::vec2(bar_w, 28.0), Sense::hover());
+                    let br = br.shrink2(egui::vec2(8.0, 10.0));
+                    ui.painter().rect_filled(br, 4, style::SURFACE2);
+                    if g.bytes > 0 {
+                        let mut f = br;
+                        f.set_width((br.width() * g.bytes as f32 / biggest as f32).max(3.0));
+                        ui.painter().rect_filled(f, 4, style::ACCENT);
                     }
-                    if g.unreadable > 0 {
-                        notes.push(format!("{} places couldn't be read", g.unreadable));
-                    }
-                    if !g.refused.is_empty() {
-                        notes.push(format!("{} locations refused", g.refused.len()));
-                    }
-                    if !notes.is_empty() {
-                        ui.weak(notes.join("; "));
-                    }
-                    if !g.files.is_empty() {
-                        egui::CollapsingHeader::new("Largest files")
-                            .id_salt(&g.id)
-                            .show(ui, |ui| {
-                                for i in g.largest(15) {
-                                    ui.horizontal(|ui| {
-                                        ui.monospace(format!("{:>10}", human_bytes(i.size)));
-                                        ui.label(display(&i.path));
-                                    });
-                                }
-                                if g.files.len() > 15 {
-                                    ui.weak(format!("... and {} more", g.files.len() - 15));
-                                }
-                                for e in &g.refused {
-                                    ui.weak(format!("refused: {e}"));
-                                }
-                            });
-                    }
+                    let (fr, _) = ui.allocate_exact_size(egui::vec2(files_w, 28.0), Sense::hover());
+                    ui.painter().text(
+                        fr.right_center() - egui::vec2(6.0, 0.0),
+                        Align2::RIGHT_CENTER,
+                        g.files.len().to_string(),
+                        FontId::proportional(13.0),
+                        MUTED,
+                    );
+                    let (sr, _) = ui.allocate_exact_size(egui::vec2(size_w, 28.0), Sense::hover());
+                    ui.painter().text(
+                        sr.right_center() - egui::vec2(6.0, 0.0),
+                        Align2::RIGHT_CENTER,
+                        human_bytes(g.bytes),
+                        FontId::new(13.0, style::semibold()),
+                        if g.bytes > 0 { style::TEXT } else { MUTED },
+                    );
                 });
-                ui.add_space(3.0);
+                let _ = row;
+                if open {
+                    egui::Frame::new()
+                        .inner_margin(Margin { left: 58, right: 8, top: 2, bottom: 8 })
+                        .show(ui, |ui| {
+                            for it in g.largest(15) {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [90.0, 18.0],
+                                        egui::Label::new(
+                                            RichText::new(human_bytes(it.size)).size(12.0).color(MUTED),
+                                        ),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(RichText::new(display(&it.path)).size(12.0))
+                                            .truncate(),
+                                    );
+                                });
+                            }
+                            if g.files.len() > 15 {
+                                ui.label(
+                                    RichText::new(format!("+ {} more", g.files.len() - 15))
+                                        .size(12.0)
+                                        .color(MUTED),
+                                );
+                            }
+                        });
+                }
             }
         });
     for (id, on) in toggles {
@@ -186,45 +351,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             app.clean.selected.remove(&id);
         }
     }
-    let (n, bytes) = app.clean.chosen();
-    ui.separator();
-    let mut go = false;
-    ui.horizontal(|ui| {
-        ui.label(format!(
-            "Found {} files, {} in total.",
-            p.files(),
-            human_bytes(p.bytes())
-        ));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if app.clean.confirm {
-                // Asked in place, where the button was.
-                if ui.button("Cancel").clicked() {
-                    app.clean.confirm = false;
-                }
-                if ui
-                    .button(RichText::new("Delete").color(Color32::from_rgb(220, 70, 60)).strong())
-                    .clicked()
-                {
-                    go = true;
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "Delete {n} files ({})? This can't be undone.",
-                        human_bytes(bytes)
-                    ))
-                    .strong(),
-                );
-            } else if ui
-                .add_enabled(
-                    !busy && n > 0,
-                    egui::Button::new(format!("Delete ticked: {n} files, {}", human_bytes(bytes))),
-                )
-                .clicked()
-            {
-                app.clean.confirm = true;
-            }
-        });
-    });
+    if let Some(id) = expand
+        && !app.clean.open.remove(&id)
+    {
+        app.clean.open.insert(id);
+    }
     if go && let Err(e) = start_delete(app, ctx) {
         app.toast(e, false);
     }

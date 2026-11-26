@@ -13,18 +13,22 @@ use std::time::{Duration, Instant};
 
 use egui::{self, ViewportCommand, ViewportId, ViewportInfo};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
 use super::raster::{self, Canvas, Textures};
 use super::App;
+use crate::settings::WindowPlace;
 
 type MakeApp = Box<dyn FnOnce(&egui::Context) -> App>;
+type SavePlace = Box<dyn FnOnce(WindowPlace)>;
 
-/// Run the window with the software renderer until it is closed.
-pub fn run(make_app: MakeApp) -> Result<(), String> {
+/// Run the window with the software renderer until it is closed. It opens
+/// where `place` says (when that is still on a screen) and hands its place
+/// to `save` when it closes.
+pub fn run(make_app: MakeApp, place: Option<WindowPlace>, save: SavePlace) -> Result<(), String> {
     let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .map_err(|e| e.to_string())?;
@@ -41,6 +45,9 @@ pub fn run(make_app: MakeApp) -> Result<(), String> {
         frame_ms: 0.0,
         threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
         error: None,
+        place,
+        normal: None,
+        save: Some(save),
     };
     event_loop.run_app(&mut soft).map_err(|e| e.to_string())?;
     soft.error.map_or(Ok(()), Err)
@@ -73,14 +80,68 @@ struct Soft {
     frame_ms: f32,
     threads: usize,
     error: Option<String>,
+    /// Where to open, from the last time.
+    place: Option<WindowPlace>,
+    /// The window's last normal (not maximized or minimized) position and
+    /// size, to remember when it closes.
+    normal: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
+    save: Option<SavePlace>,
+}
+
+/// Does the middle of `p` lie on one of the screens there are now?
+fn on_screen(el: &ActiveEventLoop, p: &WindowPlace) -> bool {
+    let (cx, cy) = (p.x + p.width as i32 / 2, p.y + p.height as i32 / 2);
+    p.width >= 200
+        && p.height >= 150
+        && el.available_monitors().any(|m| {
+            let (o, s) = (m.position(), m.size());
+            cx >= o.x && cy >= o.y && cx < o.x + s.width as i32 && cy < o.y + s.height as i32
+        })
+}
+
+/// First run: maximized on a 1920x1080 screen or smaller (the smallest the
+/// window is laid out for); on a bigger one, most of it, centred.
+fn first_place(el: &ActiveEventLoop) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>, bool)> {
+    let m = el.primary_monitor().or_else(|| el.available_monitors().next())?;
+    let scale = m.scale_factor();
+    let (o, s) = (m.position(), m.size());
+    let (lw, lh) = (s.width as f64 / scale, s.height as f64 / scale);
+    let w = (lw * 0.82).clamp(super::MIN_SIZE[0] as f64, 2000.0).min(lw - 40.0);
+    let h = (lh * 0.84).clamp(super::MIN_SIZE[1] as f64, 1200.0).min(lh - 120.0);
+    let size = PhysicalSize::new((w * scale) as u32, (h * scale) as u32);
+    // The title bar and taskbar take some height: centre a little high.
+    let pos = PhysicalPosition::new(
+        o.x + (s.width as i32 - size.width as i32) / 2,
+        o.y + ((s.height as i32 - size.height as i32) / 2 - (24.0 * scale) as i32).max(0),
+    );
+    Some((pos, size, lw <= 1920.0 && lh <= 1080.0))
 }
 
 impl Soft {
     fn open(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title("BackThatUp")
-            .with_inner_size(LogicalSize::new(super::DEFAULT_SIZE[0], super::DEFAULT_SIZE[1]))
             .with_min_inner_size(LogicalSize::new(super::MIN_SIZE[0], super::MIN_SIZE[1]));
+        let place = match self.place.filter(|p| on_screen(el, p)) {
+            Some(p) => Some((
+                PhysicalPosition::new(p.x, p.y),
+                PhysicalSize::new(p.width, p.height),
+                p.maximized,
+            )),
+            None => first_place(el),
+        };
+        match place {
+            Some((pos, size, max)) => {
+                attrs = attrs.with_position(pos).with_inner_size(size).with_maximized(max);
+                self.normal = Some((pos, size));
+            }
+            None => {
+                attrs = attrs.with_inner_size(LogicalSize::new(
+                    super::DEFAULT_SIZE[0],
+                    super::DEFAULT_SIZE[1],
+                ));
+            }
+        }
         // The icon build.rs put into the exe (resource 1), when it is there.
         let attrs = {
             use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
@@ -122,7 +183,34 @@ impl Soft {
         if let Some(app) = self.app.as_mut() {
             app.on_exit();
         }
+        if let (Some(win), Some((pos, size)), Some(save)) =
+            (self.win.as_ref(), self.normal, self.save.take())
+        {
+            save(WindowPlace {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                maximized: win.window.is_maximized(),
+            });
+        }
         el.exit();
+    }
+
+    /// Remember the normal place: not while maximized or minimized.
+    fn track(&mut self, pos: Option<PhysicalPosition<i32>>, size: Option<PhysicalSize<u32>>) {
+        let Some(win) = self.win.as_ref() else { return };
+        let w = &win.window;
+        if w.is_maximized() || w.is_minimized() == Some(true) {
+            return;
+        }
+        let Ok(p) = w.outer_position() else { return };
+        let pos = pos.unwrap_or(p);
+        let size = size.unwrap_or_else(|| w.inner_size());
+        if pos.x <= -30_000 || size.width == 0 || size.height == 0 {
+            return;
+        }
+        self.normal = Some((pos, size));
     }
 
     fn paint(&mut self, el: &ActiveEventLoop) {
@@ -249,7 +337,11 @@ impl ApplicationHandler<Wake> for Soft {
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             // Moving doesn't change the contents (see NoRepaintOnMove).
-            WindowEvent::Moved(_) => return,
+            WindowEvent::Moved(p) => {
+                self.track(Some(p), None);
+                return;
+            }
+            WindowEvent::Resized(s) => self.track(None, Some(s)),
             WindowEvent::CloseRequested => {
                 self.close(el);
                 return;

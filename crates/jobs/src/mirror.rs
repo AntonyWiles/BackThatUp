@@ -40,12 +40,12 @@ pub struct Stats {
 impl Stats {
     pub fn summary(&self) -> String {
         format!(
-            "{} copied, {} updated, {} deleted, {} unchanged, {} bytes copied, {} errors{}",
+            "{} copied, {} updated, {} deleted, {} unchanged, {} written, {} errors{}",
             self.copied,
             self.updated,
             self.deleted,
             self.unchanged,
-            self.bytes_copied,
+            btu_scan::human_bytes(self.bytes_copied),
             self.errors.len(),
             if self.checked > 0 {
                 format!(", {} copies checked", self.checked)

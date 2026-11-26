@@ -1755,7 +1755,7 @@ fn what_to_back_up(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut 
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(icon::CHECK).color(style::GREEN));
                             ui.label(RichText::new(icon::FOLDER).color(ACCENT));
-                            ui.label(RichText::new(s).monospace());
+                            ui.label(RichText::new(s));
                             if style::icon_button(ui, icon::CLOSE, "Untick").clicked() {
                                 actions.push(Action::Set(s.clone(), false));
                             }
@@ -1764,7 +1764,7 @@ fn what_to_back_up(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut 
                     for k in &ed.sel.skip {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(icon::BLOCK).color(style::AMBER));
-                            ui.label(RichText::new(k).monospace().color(MUTED));
+                            ui.label(RichText::new(k).color(MUTED));
                             if style::icon_button(ui, icon::UNDO, "Back it up again").clicked() {
                                 actions.push(Action::Set(k.clone(), true));
                             }
@@ -1777,7 +1777,7 @@ fn what_to_back_up(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut 
     let mut opened = None;
     egui::Panel::right("file_details")
         .resizable(true)
-        .default_size(520.0)
+        .default_size((ui.available_width() * 0.55).clamp(520.0, 1100.0))
         .min_size(300.0)
         .show(ui, |ui| {
             let (acts, open) = det.show(ui, &|p, d, s| ed.status(p, d, s));

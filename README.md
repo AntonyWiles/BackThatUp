@@ -142,7 +142,9 @@ edit in the middle of a large file stores roughly one new chunk.
    list, a week view of every job's schedule, folder picker, restore browser
    (restore, test restore, verify), PC map tree list, log viewer, and a
    control API for scripting it. It uses Windows' own Segoe UI font and
-   Fluent icons. It draws itself on the CPU and never uses the GPU, so it
+   Fluent icons. It is laid out for 1920x1080 and larger: the first time it
+   fills most of the screen (maximized on a 1920x1080 one), after that it
+   opens where it was last closed (kept in `settings.json`). It draws itself on the CPU and never uses the GPU, so it
    needs no graphics driver and is fast in VMs and over Remote Desktop.
 7. **Disk cleanup** *(done)*: temp files, crash dumps, thumbnail and browser
    caches, Windows Update downloads, old logs, recycle bin; previewed with

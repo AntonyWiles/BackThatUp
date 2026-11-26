@@ -13,6 +13,20 @@ pub struct Settings {
     /// Start the window as administrator (asking Windows first), so backups
     /// can use shadow copies.
     pub always_admin: bool,
+    /// Where the window was when it was last closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowPlace>,
+}
+
+/// The window's normal (not maximized) place on screen, in physical
+/// pixels, and whether it was maximized.
+#[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlace {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
 }
 
 pub fn path(store: &Store) -> PathBuf {
@@ -55,7 +69,10 @@ mod tests {
     fn round_trip() {
         let (dir, st) = store("rt");
         assert_eq!(Settings::load(&st), Settings::default());
-        let s = Settings { always_admin: true };
+        let s = Settings {
+            always_admin: true,
+            window: Some(WindowPlace { x: 10, y: 20, width: 1600, height: 900, maximized: true }),
+        };
         s.save(&st).unwrap();
         assert_eq!(Settings::load(&st), s);
         assert!(dir.join("settings.json").exists());
