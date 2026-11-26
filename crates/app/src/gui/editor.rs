@@ -402,9 +402,10 @@ impl Editor {
 
     fn selected_partition(&self) -> Option<&Partition> {
         let root = self.sel.sources.first()?;
+        let want = partitions::normalize_root(root).unwrap_or_else(|| root.clone());
         self.partitions
             .iter()
-            .find(|p| p.root.eq_ignore_ascii_case(root))
+            .find(|p| p.root.eq_ignore_ascii_case(&want))
     }
 
     fn partition_estimated_bytes(&self) -> Option<u64> {
@@ -690,10 +691,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             let files_sub = if ed.kind == Kind::Partition {
                 match ed.sel.sources.first() {
                     None => ("Pick a partition".to_string(), true),
-                    Some(root) => match ed.partition_estimated_bytes() {
-                        Some(b) => (format!("{root} · {}", btu_scan::human_bytes(b)), false),
-                        None => (root.clone(), false),
-                    },
+                    Some(root) => {
+                        let root = ed.selected_partition().map_or_else(|| root.clone(), |p| p.name());
+                        match ed.partition_estimated_bytes() {
+                            Some(b) => (format!("{root} · {}", btu_scan::human_bytes(b)), false),
+                            None => (root, false),
+                        }
+                    }
                 }
             } else {
                 let raw = match ed.sel.sources.len() {
@@ -1593,7 +1597,8 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
         let selected_root = ed.sel.sources.first().cloned().unwrap_or_default();
         let mut pick: Option<String> = None;
         for p in &ed.partitions {
-            let is_sel = selected_root.eq_ignore_ascii_case(&p.root);
+            let is_sel = partitions::normalize_root(&selected_root)
+                .is_some_and(|r| r.eq_ignore_ascii_case(&p.root));
             let used = p.used().unwrap_or(0);
             let frac = if p.size > 0 {
                 used as f32 / p.size as f32
@@ -1617,16 +1622,23 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
                             ACCENT
                         }));
                         ui.label(
-                            RichText::new(&p.root)
+                            RichText::new(p.name())
                                 .family(style::semibold())
                                 .size(15.0),
                         );
-                        let name = if p.label.is_empty() {
+                        let name = if !p.label.is_empty() {
+                            p.label.as_str()
+                        } else if p.lettered() {
                             p.kind.as_str()
                         } else {
-                            &p.label
+                            ""
                         };
-                        ui.label(RichText::new(name).size(13.5));
+                        if !name.is_empty() {
+                            ui.label(RichText::new(name).size(13.5));
+                        }
+                        if p.lettered() && p.role != partitions::Role::Data {
+                            style::badge(ui, p.role.label(), MUTED, SURFACE2);
+                        }
                         if !p.filesystem.is_empty() {
                             style::badge(ui, &p.filesystem, MUTED, SURFACE2);
                         }
@@ -1696,7 +1708,9 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
             ui.add_space(6.0);
         }
         if let Some(root) = pick {
-            let keep_skips = if selected_root.eq_ignore_ascii_case(&root) {
+            let keep_skips = if partitions::normalize_root(&selected_root)
+                .is_some_and(|r| r.eq_ignore_ascii_case(&root))
+            {
                 ed.sel.skip.clone()
             } else {
                 Vec::new()

@@ -394,6 +394,7 @@ fn image_summary(id: &str, snap: &Snapshot, s: &ImageStats) -> String {
 /// - `shadow_device`: `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN` (no trailing `\`)
 /// - `shadow_root`: `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN\` (for walking exclusions)
 /// - `all_sectors`: if `false`, queries `FSCTL_GET_VOLUME_BITMAP` to skip unallocated clusters.
+/// - `vss`: whether `shadow_device` is a shadow copy (`false` for a live volume).
 #[allow(clippy::too_many_arguments)]
 pub fn image_volume(
     repo: &mut Repo,
@@ -402,6 +403,7 @@ pub fn image_volume(
     mut partition: PartitionInfo,
     ignore: &Ignore,
     all_sectors: bool,
+    vss: bool,
     taken_ns: Option<u64>,
     progress: &mut dyn FnMut(&ImageProgress),
 ) -> Result<(String, Snapshot, ImageStats)> {
@@ -455,7 +457,7 @@ pub fn image_volume(
         total_bytes,
         block_size: DEFAULT_BLOCK_SIZE,
         used_clusters_only: !all_sectors && bitmap.is_some(),
-        vss: true,
+        vss,
         taken_ns,
         ignore: ignore.clone(),
         excluded_files,

@@ -416,6 +416,11 @@ fn volume_of(path: &Path) -> Result<String, String> {
     let s = path
         .to_str()
         .ok_or_else(|| "path is not valid Unicode".to_string())?;
+    // A volume without a drive letter, addressed by its GUID path.
+    if s.len() >= 11 && s[..11].eq_ignore_ascii_case(r"\\?\Volume{") {
+        let end = s.find('}').ok_or_else(|| "bad volume path".to_string())?;
+        return Ok(format!("{}\\", &s[..=end]));
+    }
     if s.starts_with(r"\\") {
         return Err("network folders can't be shadow-copied".into());
     }

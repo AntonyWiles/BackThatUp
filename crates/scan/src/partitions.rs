@@ -10,8 +10,9 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceW,
-    GetVolumeNameForVolumeMountPointW, OPEN_EXISTING,
+    CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW,
+    FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceW, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNamesForVolumeNameW, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
@@ -51,10 +52,59 @@ impl Style {
     }
 }
 
+/// What a partition is for, from its GPT type GUID or MBR type byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Data,
+    Efi,
+    Recovery,
+    /// MBR active partition holding the boot files ("System Reserved").
+    SystemReserved,
+    MsReserved,
+}
+
+impl Role {
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::Data => "Data",
+            Role::Efi => "EFI System",
+            Role::Recovery => "Recovery",
+            Role::SystemReserved => "System Reserved",
+            Role::MsReserved => "MS Reserved",
+        }
+    }
+}
+
+const GPT_EFI: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+const GPT_RECOVERY: &str = "de94bba4-06d1-4d40-a16a-bfd50179d6ac";
+const GPT_MSR: &str = "e3c9e316-0b5c-4db8-817d-f92df00215ae";
+
+/// Role of a GPT partition type GUID.
+pub fn gpt_role(type_guid: &str) -> Role {
+    match type_guid.to_ascii_lowercase().as_str() {
+        GPT_EFI => Role::Efi,
+        GPT_RECOVERY => Role::Recovery,
+        GPT_MSR => Role::MsReserved,
+        _ => Role::Data,
+    }
+}
+
+/// Role of an MBR partition from its type byte and active (boot) flag. An
+/// active partition without a drive letter is the "System Reserved" one.
+pub fn mbr_role(type_byte: u8, active: bool, lettered: bool) -> Role {
+    match type_byte {
+        0xEF => Role::Efi,
+        0x27 => Role::Recovery,
+        _ if active && !lettered => Role::SystemReserved,
+        _ => Role::Data,
+    }
+}
+
 /// A mounted partition/volume with filesystem and disk-layout details.
 #[derive(Debug, Clone)]
 pub struct Partition {
-    /// Mount root, e.g. `C:\`.
+    /// Mount root, e.g. `C:\`, or the volume GUID path (`\\?\Volume{...}\`)
+    /// for a partition without a drive letter (EFI, Recovery, System Reserved).
     pub root: String,
     /// Volume GUID path, e.g. `\\?\Volume{...}\`.
     pub volume_guid: String,
@@ -62,6 +112,7 @@ pub struct Partition {
     pub label: String,
     pub filesystem: String,
     pub style: Style,
+    pub role: Role,
     pub disk_number: Option<u32>,
     pub partition_number: Option<u32>,
     /// Starting byte offset on the physical disk.
@@ -87,6 +138,27 @@ pub struct Partition {
 }
 
 impl Partition {
+    /// True when the partition has a drive letter.
+    pub fn lettered(&self) -> bool {
+        !self.root.starts_with(r"\\")
+    }
+
+    /// Short name: the drive root, or the role/location of an unlettered
+    /// partition (`EFI System`, `Disk 0, Part 4`).
+    pub fn name(&self) -> String {
+        if self.lettered() {
+            return self.root.clone();
+        }
+        if self.role != Role::Data {
+            return self.role.label().to_string();
+        }
+        match (self.disk_number, self.partition_number) {
+            (Some(d), Some(p)) => format!("Disk {d}, Part {p}"),
+            _ if !self.label.is_empty() => self.label.clone(),
+            _ => "Volume".into(),
+        }
+    }
+
     /// Used bytes on the filesystem, when known.
     pub fn used(&self) -> Option<u64> {
         Some(self.total?.saturating_sub(self.free?))
@@ -109,26 +181,73 @@ impl Partition {
     }
 }
 
-/// List all local mounted partitions (excluding network shares and optical drives).
+/// List all local partitions that hold a volume, on GPT and MBR disks,
+/// lettered or not (EFI, Recovery, System Reserved), in disk order.
+/// Network shares and optical drives are left out.
 pub fn list() -> Vec<Partition> {
-    drives::list()
+    let mut out: Vec<Partition> = drives::list()
         .into_iter()
         .filter(|d| matches!(d.kind, DriveKind::Fixed | DriveKind::Removable))
         .map(from_drive)
-        .collect()
+        .collect();
+    for guid in volume_guids() {
+        if out.iter().any(|p| p.volume_guid.eq_ignore_ascii_case(&guid)) {
+            continue;
+        }
+        // Lettered volumes left out above (optical, network) stay out.
+        if mount_paths(&guid).iter().any(|m| normalize_letter(m).is_some()) {
+            continue;
+        }
+        if let Some(p) = from_volume(&guid) {
+            out.push(p);
+        }
+    }
+    out.sort_by(|a, b| {
+        (a.disk_number.unwrap_or(u32::MAX), a.offset, &a.root)
+            .cmp(&(b.disk_number.unwrap_or(u32::MAX), b.offset, &b.root))
+    });
+    out
 }
 
-/// Inspect a single partition by drive root (e.g. `C:\`, `C:`, `c:\`).
+/// Inspect a single partition by drive root (`C:\`, `C:`, `c:\`) or volume
+/// GUID path (`\\?\Volume{...}\`).
 pub fn inspect(root: &str) -> Option<Partition> {
     let want = normalize_root(root)?;
+    if want.starts_with(r"\\") {
+        return from_volume(&want);
+    }
     drives::list()
         .into_iter()
         .find(|d| d.root.eq_ignore_ascii_case(&want))
         .map(from_drive)
 }
 
-/// Normalize `C:`, `c:/`, `C:\` -> `Some("C:\\")`. Returns `None` for non-root paths.
+/// Normalize `C:`, `c:/`, `C:\` -> `Some("C:\\")`, and a volume GUID path to
+/// `\\?\Volume{guid}\` (lowercase GUID, trailing `\`). `None` for anything else.
 pub fn normalize_root(path: &str) -> Option<String> {
+    normalize_letter(path).or_else(|| normalize_volume(path))
+}
+
+fn normalize_volume(path: &str) -> Option<String> {
+    let t = path.trim().replace('/', "\\");
+    let t = t.strip_suffix('\\').unwrap_or(&t);
+    let rest = t.strip_prefix(r"\\?\").or_else(|| t.strip_prefix(r"\\.\"))?;
+    // "Volume{" + 36-char GUID + "}"
+    if rest.len() != 44 || !rest.is_char_boundary(7) || !rest[..7].eq_ignore_ascii_case("Volume{") || !rest.ends_with('}') {
+        return None;
+    }
+    let guid = &rest[7..43];
+    let ok = guid.char_indices().all(|(i, c)| {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            c == '-'
+        } else {
+            c.is_ascii_hexdigit()
+        }
+    });
+    ok.then(|| format!(r"\\?\Volume{{{}}}\", guid.to_ascii_lowercase()))
+}
+
+fn normalize_letter(path: &str) -> Option<String> {
     let t = path.trim().replace('/', "\\");
     let t = t.strip_prefix(r"\\?\").unwrap_or(&t);
     let bytes = t.as_bytes();
@@ -141,13 +260,69 @@ pub fn normalize_root(path: &str) -> Option<String> {
     None
 }
 
+/// Every volume GUID path on the machine (`\\?\Volume{...}\`).
+fn volume_guids() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut buf = [0u16; 128];
+    let h = unsafe { FindFirstVolumeW(buf.as_mut_ptr(), buf.len() as u32) };
+    if h == INVALID_HANDLE_VALUE {
+        return out;
+    }
+    loop {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if let Some(v) = normalize_volume(&String::from_utf16_lossy(&buf[..end])) {
+            out.push(v);
+        }
+        if unsafe { FindNextVolumeW(h, buf.as_mut_ptr(), buf.len() as u32) } == 0 {
+            break;
+        }
+    }
+    unsafe {
+        FindVolumeClose(h);
+    }
+    out
+}
+
+/// Drive letters and folders a volume is mounted at.
+fn mount_paths(guid: &str) -> Vec<String> {
+    let w = wide(guid);
+    let mut buf = vec![0u16; 1024];
+    let mut len = 0u32;
+    let ok = unsafe {
+        GetVolumePathNamesForVolumeNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, &mut len)
+    };
+    if ok == 0 {
+        return Vec::new();
+    }
+    buf.split(|&c| c == 0)
+        .take_while(|s| !s.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect()
+}
+
+/// A partition without a drive letter, addressed by its volume GUID path.
+/// Volumes not backed by a disk partition (virtual drives) are skipped.
+fn from_volume(guid: &str) -> Option<Partition> {
+    let d = drives::info(guid.to_string());
+    if !matches!(d.kind, DriveKind::Fixed | DriveKind::Removable) {
+        return None;
+    }
+    let p = from_drive(d);
+    (p.disk_number.is_some() && p.partition_number.is_some()).then_some(p)
+}
+
 fn from_drive(d: Drive) -> Partition {
     let system_drive = std::env::var("SystemDrive")
         .ok()
         .and_then(|s| normalize_root(&s))
         .unwrap_or_else(|| "C:\\".into());
     let is_system = d.root.eq_ignore_ascii_case(&system_drive);
-    let volume_guid = query_volume_guid(&d.root);
+    let lettered = !d.root.starts_with(r"\\");
+    let volume_guid = if lettered {
+        query_volume_guid(&d.root)
+    } else {
+        d.root.clone()
+    };
     let (sector_size, cluster_size) = query_geometry(&d.root);
     let vss_supported = matches!(d.kind, DriveKind::Fixed)
         && (d.filesystem.eq_ignore_ascii_case("NTFS") || d.filesystem.eq_ignore_ascii_case("ReFS"));
@@ -159,6 +334,7 @@ fn from_drive(d: Drive) -> Partition {
         label: d.label,
         filesystem: d.filesystem,
         style: Style::Unknown,
+        role: Role::Data,
         disk_number: None,
         partition_number: None,
         offset: 0,
@@ -173,13 +349,21 @@ fn from_drive(d: Drive) -> Partition {
         vss_supported,
     };
 
-    // Device path for volume IOCTLs: `\\.\C:` (no trailing backslash).
-    let dev = format!(r"\\.\{}", d.root.trim_end_matches('\\'));
-    query_device_ioctls(&dev, &mut part);
+    query_device_ioctls(&device_path(&d.root), &mut part, lettered);
     part
 }
 
-fn query_device_ioctls(dev: &str, out: &mut Partition) {
+/// Device path for volume IOCTLs and raw reads, without a trailing
+/// backslash: `\\.\C:` or `\\?\Volume{...}`.
+pub fn device_path(root: &str) -> String {
+    if root.starts_with(r"\\") {
+        root.trim_end_matches('\\').to_string()
+    } else {
+        format!(r"\\.\{}", root.trim_end_matches('\\'))
+    }
+}
+
+fn query_device_ioctls(dev: &str, out: &mut Partition, lettered: bool) {
     let w = wide(dev);
     // Open with 0 access first: Windows allows IOCTL_STORAGE_GET_DEVICE_NUMBER
     // and IOCTL_DISK_GET_PARTITION_INFO_EX on volumes even without admin in
@@ -213,7 +397,8 @@ fn query_device_ioctls(dev: &str, out: &mut Partition) {
             null_mut(),
         )
     };
-    if ok != 0 {
+    // Virtual drives report partition 0xFFFFFFFF: not a disk partition.
+    if ok != 0 && sdn.PartitionNumber != u32::MAX && sdn.DeviceNumber != u32::MAX {
         out.disk_number = Some(sdn.DeviceNumber);
         if sdn.PartitionNumber > 0 {
             out.partition_number = Some(sdn.PartitionNumber);
@@ -234,12 +419,12 @@ fn query_device_ioctls(dev: &str, out: &mut Partition) {
             null_mut(),
         )
     };
-    if ok != 0 {
+    if ok != 0 && out.disk_number.is_some() {
         out.offset = info.StartingOffset.max(0) as u64;
         if info.PartitionLength > 0 {
             out.size = info.PartitionLength as u64;
         }
-        if info.PartitionNumber > 0 {
+        if info.PartitionNumber > 0 && info.PartitionNumber != u32::MAX {
             out.partition_number = Some(info.PartitionNumber);
         }
         match info.PartitionStyle {
@@ -248,11 +433,13 @@ fn query_device_ioctls(dev: &str, out: &mut Partition) {
                 let gpt = unsafe { info.Anonymous.Gpt };
                 out.partition_id = format_guid(&gpt.PartitionId);
                 out.partition_type = format_guid(&gpt.PartitionType);
+                out.role = gpt_role(&out.partition_type);
             }
             PARTITION_STYLE_MBR => {
                 out.style = Style::Mbr;
                 let mbr = unsafe { info.Anonymous.Mbr };
                 out.partition_id = format!("0x{:02X}", mbr.PartitionType);
+                out.role = mbr_role(mbr.PartitionType, mbr.BootIndicator, lettered);
             }
             PARTITION_STYLE_RAW => {
                 out.style = Style::Raw;
@@ -341,6 +528,34 @@ mod tests {
         assert_eq!(normalize_root(r"C:\Users"), None);
         assert_eq!(normalize_root(r"\\server\share"), None);
         assert_eq!(normalize_root(""), None);
+        let g = r"\\?\Volume{0A1B2C3D-0000-1111-2222-333344445555}";
+        let want = r"\\?\Volume{0a1b2c3d-0000-1111-2222-333344445555}\";
+        assert_eq!(normalize_root(g).as_deref(), Some(want));
+        assert_eq!(normalize_root(&format!("{g}\\")).as_deref(), Some(want));
+        assert_eq!(normalize_root(r"\\?\Volume{nope}\"), None);
+    }
+
+    #[test]
+    fn roles_for_gpt_and_mbr() {
+        assert_eq!(gpt_role("C12A7328-F81F-11D2-BA4B-00A0C93EC93B"), Role::Efi);
+        assert_eq!(gpt_role(GPT_RECOVERY), Role::Recovery);
+        assert_eq!(gpt_role(GPT_MSR), Role::MsReserved);
+        assert_eq!(gpt_role("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"), Role::Data);
+        assert_eq!(mbr_role(0xEF, false, false), Role::Efi);
+        assert_eq!(mbr_role(0x27, false, false), Role::Recovery);
+        assert_eq!(mbr_role(0x07, true, false), Role::SystemReserved);
+        assert_eq!(mbr_role(0x07, true, true), Role::Data);
+        assert_eq!(mbr_role(0x07, false, false), Role::Data);
+    }
+
+    #[test]
+    fn lists_unlettered_partitions_by_volume_path() {
+        for p in list().iter().filter(|p| !p.lettered()) {
+            assert_eq!(normalize_root(&p.root).as_deref(), Some(p.root.as_str()));
+            assert!(p.disk_number.is_some() && p.partition_number.is_some());
+            let again = inspect(&p.root).expect("inspect by volume path");
+            assert_eq!(again.offset, p.offset);
+        }
     }
 
     #[test]

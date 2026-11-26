@@ -314,7 +314,11 @@ fn open_or_init_repo(dest: &Path, compression: Option<Compression>) -> Result<Re
 
 /// Convert `btu_scan::partitions::Partition` into snapshot metadata.
 pub fn partition_info_for(root: &str) -> PartitionInfo {
-    match btu_scan::partitions::inspect(root) {
+    partition_info(root, btu_scan::partitions::inspect(root))
+}
+
+pub fn partition_info(root: &str, part: Option<btu_scan::partitions::Partition>) -> PartitionInfo {
+    match part {
         Some(p) => PartitionInfo {
             mount: p.root,
             volume_guid: p.volume_guid,
@@ -338,6 +342,68 @@ pub fn partition_info_for(root: &str) -> PartitionInfo {
     }
 }
 
+/// Where a partition backup reads from: a shadow copy when the volume
+/// supports one, else the live volume (FAT partitions such as EFI System).
+/// Keep it alive until reading is done; dropping it releases the copy.
+pub struct PartitionSource {
+    /// Raw device to image, without a trailing `\`.
+    pub device: String,
+    /// Folder root to read files from.
+    pub root: PathBuf,
+    pub taken_ns: u64,
+    pub shadows: Option<btu_vss::ShadowSet>,
+}
+
+impl PartitionSource {
+    pub fn vss(&self) -> bool {
+        self.shadows.is_some()
+    }
+
+    /// Live reads only for real disk partitions that VSS can't copy.
+    pub fn live(p: Option<&btu_scan::partitions::Partition>) -> bool {
+        p.is_some_and(|p| !p.vss_supported && p.disk_number.is_some())
+    }
+
+    /// `part` is `btu_scan::partitions::inspect(root)`.
+    pub fn open(
+        root: &str,
+        part: Option<&btu_scan::partitions::Partition>,
+    ) -> Result<PartitionSource, String> {
+        if Self::live(part) {
+            let taken_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            return Ok(PartitionSource {
+                device: btu_scan::partitions::device_path(root),
+                root: PathBuf::from(root),
+                taken_ns,
+                shadows: None,
+            });
+        }
+        let shadows = btu_vss::ShadowSet::create(&[root])
+            .map_err(|e| format!("partition backup requires a shadow copy: {e}"))?;
+        if let Some((p, why)) = shadows.unsupported.first() {
+            return Err(format!("partition backup requires a shadow copy ({p}: {why})"));
+        }
+        let shadow_root = shadows
+            .map(Path::new(root))
+            .ok_or_else(|| format!("partition backup requires a shadow copy of {root}"))?;
+        let device = shadows
+            .shadows()
+            .iter()
+            .find(|sh| sh.volume.eq_ignore_ascii_case(root))
+            .map(|sh| sh.device.clone())
+            .ok_or_else(|| format!("no shadow copy device found for {root}"))?;
+        Ok(PartitionSource {
+            device,
+            root: shadow_root,
+            taken_ns: shadows.taken_ns,
+            shadows: Some(shadows),
+        })
+    }
+}
+
 fn run_partition(
     store: &Store,
     job: &Job,
@@ -346,27 +412,24 @@ fn run_partition(
 ) -> Result<Outcome, String> {
     let root = btu_scan::partitions::normalize_root(&job.sources[0])
         .ok_or_else(|| format!("{} is not a partition root", job.sources[0]))?;
-    let info = partition_info_for(&root);
+    let part = btu_scan::partitions::inspect(&root);
+    let name = part.as_ref().map_or_else(|| root.clone(), |p| p.name());
     let ignore = job.ignore_with(&root, shared).map_err(|e| e.to_string())?;
     let mut repo = open_or_init_repo(Path::new(&job.destination), job.compression)?;
 
-    // VSS is mandatory for full partition backups.
-    progress("making a shadow copy");
-    let shadows = btu_vss::ShadowSet::create(&[&root])
-        .map_err(|e| format!("partition backup requires a shadow copy: {e}"))?;
-    if let Some((p, why)) = shadows.unsupported.first() {
-        return Err(format!("partition backup requires a shadow copy ({p}: {why})"));
-    }
-    let shadow_root = shadows
-        .map(Path::new(&root))
-        .ok_or_else(|| format!("partition backup requires a shadow copy of {root}"))?;
-    let shadow_dev = shadows
-        .shadows()
-        .iter()
-        .find(|sh| sh.volume.eq_ignore_ascii_case(&root))
-        .map(|sh| sh.device.clone())
-        .ok_or_else(|| format!("no shadow copy device found for {root}"))?;
-    let taken_ns = shadows.taken_ns;
+    // VSS whenever the volume supports it; FAT partitions (EFI) are read live.
+    progress(if PartitionSource::live(part.as_ref()) {
+        "opening the volume"
+    } else {
+        "making a shadow copy"
+    });
+    let src = PartitionSource::open(&root, part.as_ref())?;
+    let info = partition_info(&root, part);
+    let shadow_root = src.root.clone();
+    let shadow_dev = src.device.clone();
+    let taken_ns = src.taken_ns;
+    let vss = src.vss();
+    let read_from = if vss { "shadow copy" } else { "live volume" };
 
     let mut parts = Vec::new();
     let mut warnings = 0u64;
@@ -376,7 +439,7 @@ fn run_partition(
 
     let snap_result = match job.partition_mode {
         PartitionMode::Image => {
-            progress(&format!("imaging partition {root}"));
+            progress(&format!("imaging partition {name}"));
             match partition::image_volume(
                 &mut repo,
                 &shadow_dev,
@@ -384,6 +447,7 @@ fn run_partition(
                 info,
                 &ignore,
                 job.image_all_sectors,
+                vss,
                 Some(taken_ns),
                 &mut |p| {
                     let pct = if p.total > 0 {
@@ -402,7 +466,7 @@ fn run_partition(
                 Ok((id, snap, s)) => {
                     unreadable.extend(snap.errors.iter().cloned());
                     let mut desc = format!(
-                        "{root}: partition image {} (shadow copy), {}, {} blocks, {} new data",
+                        "{name}: partition image {} ({read_from}), {}, {} blocks, {} new data",
                         &id[..12],
                         btu_core_human(s.total_bytes),
                         s.blocks_stored,
@@ -417,7 +481,7 @@ fn run_partition(
                     parts.push(desc);
                     Ok(snap)
                 }
-                Err(e) => Err(format!("{root}: {e}")),
+                Err(e) => Err(format!("{name}: {e}")),
             }
         }
         PartitionMode::Files => {
@@ -437,7 +501,7 @@ fn run_partition(
                 Ok((id, snap, s)) => {
                     unreadable.extend(snap.errors.iter().cloned());
                     parts.push(format!(
-                        "{root}: partition snapshot {} (shadow copy), {} files, {} new data",
+                        "{name}: partition snapshot {} ({read_from}), {} files, {} new data",
                         &id[..12],
                         s.files,
                         btu_core_human(s.bytes_stored)
@@ -448,13 +512,13 @@ fn run_partition(
                     }
                     Ok(snap)
                 }
-                Err(e) => Err(format!("{root}: {e}")),
+                Err(e) => Err(format!("{name}: {e}")),
             }
         }
     };
 
     // Release the shadow copy before verification and pruning.
-    drop(shadows);
+    drop(src);
 
     match snap_result {
         Ok(snap) => {
@@ -474,11 +538,11 @@ fn run_partition(
                 ) {
                     Ok(t) if t.ok() => {}
                     Ok(t) => failed.push(format!(
-                        "{root}: test restore failed for {} {}",
+                        "{name}: test restore failed for {} {}",
                         t.failures.len(),
                         if snap.is_image() { "blocks" } else { "files" }
                     )),
-                    Err(e) => failed.push(format!("{root}: test restore: {e}")),
+                    Err(e) => failed.push(format!("{name}: test restore: {e}")),
                 }
             }
         }

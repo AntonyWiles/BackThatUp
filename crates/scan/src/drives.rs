@@ -58,57 +58,54 @@ pub fn list() -> Vec<Drive> {
         if mask & (1 << i) == 0 {
             continue;
         }
-        let root = format!("{}:\\", (b'A' + i as u8) as char);
-        let root_w = wide(&root);
-
-        // SAFETY: root_w is a valid NUL-terminated wide string.
-        let kind = match unsafe { GetDriveTypeW(root_w.as_ptr()) } {
-            2 => DriveKind::Removable,
-            3 => DriveKind::Fixed,
-            4 => DriveKind::Network,
-            5 => DriveKind::Optical,
-            6 => DriveKind::RamDisk,
-            _ => DriveKind::Unknown,
-        };
-
-        let mut label = [0u16; 261];
-        let mut fs = [0u16; 261];
-        // SAFETY: buffers are sized as passed; null pointers are permitted for
-        // the outputs we don't need.
-        let have_info = unsafe {
-            GetVolumeInformationW(
-                root_w.as_ptr(),
-                label.as_mut_ptr(),
-                label.len() as u32,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                fs.as_mut_ptr(),
-                fs.len() as u32,
-            )
-        } != 0;
-
-        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-        // SAFETY: output pointers reference live u64 locals.
-        let have_space =
-            unsafe { GetDiskFreeSpaceExW(root_w.as_ptr(), &mut avail, &mut total, &mut free) } != 0;
-
-        out.push(Drive {
-            root,
-            kind,
-            label: if have_info {
-                from_wide(&label)
-            } else {
-                String::new()
-            },
-            filesystem: if have_info {
-                from_wide(&fs)
-            } else {
-                String::new()
-            },
-            total: have_space.then_some(total),
-            free: have_space.then_some(free),
-        });
+        out.push(info(format!("{}:\\", (b'A' + i as u8) as char)));
     }
     out
+}
+
+/// Type, label, filesystem and space for one root: `C:\` or a volume GUID
+/// path such as `\\?\Volume{...}\`.
+pub fn info(root: String) -> Drive {
+    let root_w = wide(&root);
+
+    // SAFETY: root_w is a valid NUL-terminated wide string.
+    let kind = match unsafe { GetDriveTypeW(root_w.as_ptr()) } {
+        2 => DriveKind::Removable,
+        3 => DriveKind::Fixed,
+        4 => DriveKind::Network,
+        5 => DriveKind::Optical,
+        6 => DriveKind::RamDisk,
+        _ => DriveKind::Unknown,
+    };
+
+    let mut label = [0u16; 261];
+    let mut fs = [0u16; 261];
+    // SAFETY: buffers are sized as passed; null pointers are permitted for
+    // the outputs we don't need.
+    let have_info = unsafe {
+        GetVolumeInformationW(
+            root_w.as_ptr(),
+            label.as_mut_ptr(),
+            label.len() as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs.as_mut_ptr(),
+            fs.len() as u32,
+        )
+    } != 0;
+
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: output pointers reference live u64 locals.
+    let have_space =
+        unsafe { GetDiskFreeSpaceExW(root_w.as_ptr(), &mut avail, &mut total, &mut free) } != 0;
+
+    Drive {
+        root,
+        kind,
+        label: if have_info { from_wide(&label) } else { String::new() },
+        filesystem: if have_info { from_wide(&fs) } else { String::new() },
+        total: have_space.then_some(total),
+        free: have_space.then_some(free),
+    }
 }

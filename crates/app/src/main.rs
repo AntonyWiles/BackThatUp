@@ -629,25 +629,18 @@ fn cmd_partition_backup(a: &Args) -> Result<(), String> {
             let _ = ignore.add(r);
         }
     }
-    let info = runner::partition_info_for(&root);
+    let part = partitions::inspect(&root);
     let t0 = Instant::now();
     let mut status = Status::new();
-    status.show(|| "making a shadow copy".to_string());
-    let shadows = btu_vss::ShadowSet::create(&[&root])
-        .map_err(|e| format!("partition backup requires a shadow copy: {e}"))?;
-    if let Some((path, why)) = shadows.unsupported.first() {
-        return Err(format!("partition backup requires a shadow copy ({path}: {why})"));
-    }
-    let shadow_root = shadows
-        .map(Path::new(&root))
-        .ok_or_else(|| format!("partition backup requires a shadow copy of {root}"))?;
-    let shadow_dev = shadows
-        .shadows()
-        .iter()
-        .find(|sh| sh.volume.eq_ignore_ascii_case(&root))
-        .map(|sh| sh.device.clone())
-        .ok_or_else(|| format!("no shadow copy device found for {root}"))?;
-    let taken_ns = shadows.taken_ns;
+    let live = runner::PartitionSource::live(part.as_ref());
+    status.show(|| if live { "opening the volume" } else { "making a shadow copy" }.to_string());
+    let src = runner::PartitionSource::open(&root, part.as_ref())?;
+    let info = runner::partition_info(&root, part);
+    let shadow_root = src.root.clone();
+    let shadow_dev = src.device.clone();
+    let taken_ns = src.taken_ns;
+    let vss = src.vss();
+    let read_from = if vss { "a shadow copy" } else { "the live volume" };
 
     match mode {
         PartitionMode::Image => {
@@ -658,6 +651,7 @@ fn cmd_partition_backup(a: &Args) -> Result<(), String> {
                 info,
                 &ignore,
                 all_sectors,
+                vss,
                 Some(taken_ns),
                 &mut |pr| {
                     status.show(|| {
@@ -675,12 +669,12 @@ fn cmd_partition_backup(a: &Args) -> Result<(), String> {
                     })
                 },
             );
-            drop(shadows);
+            drop(src);
             let (id, snap, s) = result.map_err(|e| e.to_string())?;
             status.clear();
             let secs = t0.elapsed().as_secs_f64();
             println!(
-                "Partition image {} of {} (read from a shadow copy)",
+                "Partition image {} of {} (read from {read_from})",
                 &id[..12],
                 snap.source
             );
@@ -722,12 +716,12 @@ fn cmd_partition_backup(a: &Args) -> Result<(), String> {
                     )
                 })
             });
-            drop(shadows);
+            drop(src);
             let (id, snap, s) = result.map_err(|e| e.to_string())?;
             status.clear();
             let secs = t0.elapsed().as_secs_f64();
             println!(
-                "Partition snapshot {} of {} (read from a shadow copy)",
+                "Partition snapshot {} of {} (read from {read_from})",
                 &id[..12],
                 snap.source
             );
@@ -1078,15 +1072,21 @@ fn cmd_partitions() -> Result<(), String> {
             _ => "-".into(),
         };
         let free = p.free.map_or("-".into(), human_bytes);
-        let label = match (p.label.is_empty(), p.is_system) {
+        let mut label = match (p.label.is_empty(), p.is_system) {
             (true, true) => "[System]".to_string(),
             (false, true) => format!("{} [System]", p.label),
             (true, false) => String::new(),
             (false, false) => p.label.clone(),
         };
+        if p.role != partitions::Role::Data {
+            label = format!("{} [{}]", label, p.role.label()).trim_start().to_string();
+        }
+        if !p.lettered() {
+            label = format!("{label}  {}", p.root).trim_start().to_string();
+        }
         println!(
             "{:<5} {:<14} {:<5} {:<6} {:>11} {:>11} {:<4}  {}",
-            p.root,
+            if p.lettered() { p.root.as_str() } else { "-" },
             loc,
             p.style.label(),
             if p.filesystem.is_empty() { "-" } else { &p.filesystem },
