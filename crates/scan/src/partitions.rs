@@ -161,6 +161,13 @@ impl Partition {
         }
     }
 
+    /// True when a partition backup can read it: through a shadow copy, or
+    /// live off a real disk partition (FAT volumes such as EFI System).
+    /// Virtual drives without VSS (cloud-sync drives) can't be imaged.
+    pub fn can_image(&self) -> bool {
+        self.vss_supported || self.disk_number.is_some()
+    }
+
     /// Used bytes on the filesystem, when known.
     pub fn used(&self) -> Option<u64> {
         Some(self.total?.saturating_sub(self.free?))

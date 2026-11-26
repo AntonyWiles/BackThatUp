@@ -1545,13 +1545,32 @@ fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
         style::title(ui, icon::KEY, "Volume Shadow Copy (VSS)");
         if ed.kind == Kind::Partition {
             ed.vss = Vss::Require;
+            // FAT volumes (EFI System) can't be shadow copied: they are read live.
+            let live = ed
+                .selected_partition()
+                .is_some_and(|p| btu_jobs::runner::PartitionSource::live(Some(p)));
             ui.horizontal(|ui| {
-                style::badge(
-                    ui,
-                    &style::label(icon::SHIELD, "Required (always on)"),
-                    Color32::WHITE,
-                    Color32::from_rgb(28, 92, 54),
-                );
+                if live {
+                    let fs = ed
+                        .selected_partition()
+                        .map(|p| p.filesystem.clone())
+                        .filter(|f| !f.is_empty())
+                        .unwrap_or_else(|| "this filesystem".into());
+                    style::badge(
+                        ui,
+                        &style::label(icon::WARNING, &format!("Not supported on {fs}")),
+                        Color32::WHITE,
+                        Color32::from_rgb(130, 88, 22),
+                    );
+                    style::badge(ui, "Live read", MUTED, SURFACE2);
+                } else {
+                    style::badge(
+                        ui,
+                        &style::label(icon::SHIELD, "Required (always on)"),
+                        Color32::WHITE,
+                        Color32::from_rgb(28, 92, 54),
+                    );
+                }
                 if !elevated {
                     style::badge(
                         ui,
@@ -1625,7 +1644,8 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
 
         // Disks in order, then volumes on no physical disk.
         let mut groups: Vec<(Option<u32>, Vec<&Partition>)> = Vec::new();
-        for p in &ed.partitions {
+        // Volumes that can't be imaged stay out, unless an older job picked one.
+        for p in ed.partitions.iter().filter(|p| p.can_image() || is_sel(p)) {
             match groups.iter_mut().find(|(d, _)| *d == p.disk_number) {
                 Some((_, v)) => v.push(p),
                 None => groups.push((p.disk_number, vec![p])),
@@ -1911,12 +1931,19 @@ fn partition_row(ui: &mut egui::Ui, p: &Partition, is_sel: bool) -> egui::Respon
                             Color32::WHITE,
                             Color32::from_rgb(28, 92, 54),
                         );
+                    } else if p.can_image() {
+                        style::badge(
+                            ui,
+                            &style::label(icon::WARNING, "No VSS · live read"),
+                            Color32::WHITE,
+                            Color32::from_rgb(130, 88, 22),
+                        );
                     } else {
                         style::badge(
                             ui,
-                            &style::label(icon::WARNING, "No VSS"),
+                            &style::label(icon::ERROR, "Can't image"),
                             Color32::WHITE,
-                            Color32::from_rgb(130, 88, 22),
+                            style::RED_BG,
                         );
                     }
                 });
@@ -2109,6 +2136,11 @@ fn picker_button(
 pub fn save_editor(app: &mut App) -> Result<String, String> {
     let ed = app.editor.as_ref().ok_or("no job is open")?;
     let job = ed.build()?;
+    if job.kind == Kind::Partition {
+        if let Some(p) = ed.selected_partition().filter(|p| !p.can_image()) {
+            return Err(format!("{} can't be backed up as a partition", p.name()));
+        }
+    }
     let original = ed.saved.as_ref().map(|j| j.name.clone());
     let clash = app
         .cfg

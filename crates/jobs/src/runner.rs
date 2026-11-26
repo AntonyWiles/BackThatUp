@@ -369,6 +369,12 @@ impl PartitionSource {
         root: &str,
         part: Option<&btu_scan::partitions::Partition>,
     ) -> Result<PartitionSource, String> {
+        if let Some(p) = part.filter(|p| !p.can_image()) {
+            let fs = if p.filesystem.is_empty() { "unknown" } else { p.filesystem.as_str() };
+            return Err(format!(
+                "{root} is not a disk partition and its filesystem ({fs}) has no shadow copy support; it can't be backed up as a partition"
+            ));
+        }
         if Self::live(part) {
             let taken_ns = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
