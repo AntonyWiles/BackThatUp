@@ -459,6 +459,13 @@ impl App {
         let ctx = ui.ctx().clone();
         self.poll_task();
         api::poll(self, &ctx);
+        if crate::elevate::drives_mapped() {
+            self.drives = drives::list();
+            self.commander.refresh();
+            if let Some(ed) = self.editor.as_mut() {
+                ed.refresh_drives();
+            }
+        }
         if self.task.is_none() && self.loaded.elapsed() > Duration::from_secs(10) {
             self.reload();
         }

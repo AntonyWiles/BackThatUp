@@ -91,9 +91,14 @@ fn net_drive_args() -> Vec<String> {
         .collect()
 }
 
+/// Drives `--net-drive=` asked for that couldn't be mapped silently yet.
+static PENDING: std::sync::Mutex<Vec<(char, String)>> = std::sync::Mutex::new(Vec::new());
+/// A drive was mapped after the window read the drive list.
+static MAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Take the `--net-drive=` arguments out of `args` and map those drives
-/// here, waiting a few seconds at most (an unreachable share is reported in
-/// the app log and the drive is just missing).
+/// here with saved credentials, waiting a few seconds at most. Those that
+/// need a password wait for the window ([`map_pending`]).
 pub fn take_net_drives(args: &mut Vec<String>) {
     let wanted: Vec<(char, String)> = args
         .iter()
@@ -112,14 +117,42 @@ pub fn take_net_drives(args: &mut Vec<String>) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for (letter, unc) in wanted {
-            match btu_scan::drives::reconnect(letter, &unc) {
-                Ok(()) => crate::applog::log(&format!("mapped {letter}: to {unc} for this window")),
-                Err(e) => crate::applog::log(&e),
+            match btu_scan::drives::reconnect(letter, &unc, None) {
+                Ok(()) => {
+                    crate::applog::log(&format!("mapped {letter}: to {unc}"));
+                    MAPPED.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Err(e) => {
+                    crate::applog::log(&format!("{e} (will ask for a password)"));
+                    PENDING.lock().expect("pending lock").push((letter, unc));
+                }
             }
         }
         let _ = tx.send(());
     });
     let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+}
+
+/// Once the window is up: map the drives that need a password, with the
+/// Windows sign-in prompt in front of `hwnd`.
+pub fn map_pending(hwnd: isize) {
+    std::thread::spawn(move || {
+        let pending = std::mem::take(&mut *PENDING.lock().expect("pending lock"));
+        for (letter, unc) in pending {
+            match btu_scan::drives::reconnect(letter, &unc, Some(hwnd)) {
+                Ok(()) => {
+                    crate::applog::log(&format!("mapped {letter}: to {unc}"));
+                    MAPPED.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Err(e) => crate::applog::log(&e),
+            }
+        }
+    });
+}
+
+/// True once if a drive was mapped since the last call.
+pub fn drives_mapped() -> bool {
+    MAPPED.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
 fn run_as_admin(exe: &Path, args: &[String]) -> Result<(), String> {

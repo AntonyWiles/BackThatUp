@@ -107,6 +107,13 @@ pub struct Editor {
 }
 
 impl Editor {
+    /// A drive came or went: list the drives again in the tree.
+    pub fn refresh_drives(&mut self) {
+        self.tree.refresh();
+    }
+}
+
+impl Editor {
     pub fn new(job: Option<Job>) -> Editor {
         let mut ed = match job.clone() {
             Some(j) => Editor {

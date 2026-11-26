@@ -29,6 +29,9 @@ $unc = "\\$HostAddress\$Share"
 $mapper = @"
 `$pass = (Get-Content 'C:\btu\vmlink\pass' -Raw).Trim()
 net use $Drive /delete /y 2>&1 | Out-Null
+# Saved in Credential Manager too, so an elevated BackThatUp (its own logon
+# session, which can't see this mapping) can map the share again silently.
+cmdkey /add:$HostAddress /user:$Account /pass:`$pass | Out-Null
 `$out = net use $Drive '$unc' /user:$Account `$pass /persistent:no 2>&1
 Set-Content C:\btu\vmlink\map-dest.log -Value ("`$(Get-Date -Format s) exit `$LASTEXITCODE`r`n" + (`$out -join "`r`n"))
 "@

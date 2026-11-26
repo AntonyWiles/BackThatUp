@@ -163,9 +163,11 @@ pub fn network_mappings() -> Vec<(char, String)> {
 }
 
 /// Map `letter:` to the share `unc` for this logon session (not
-/// remembered). Does nothing if the letter is already in use. Windows asks
-/// for a name and password only if the share needs them.
-pub fn reconnect(letter: char, unc: &str) -> Result<(), String> {
+/// remembered). Does nothing if the letter is already in use. With no
+/// `owner` it only uses saved credentials; with the main window as `owner`
+/// Windows asks for a name and password, in front of it, if the share needs
+/// them.
+pub fn reconnect(letter: char, unc: &str, owner: Option<isize>) -> Result<(), String> {
     let letter = letter.to_ascii_uppercase();
     if !letter.is_ascii_uppercase() || !unc.starts_with("\\\\") {
         return Err(format!("not a network drive: {letter}: = {unc}"));
@@ -182,14 +184,14 @@ pub fn reconnect(letter: char, unc: &str) -> Result<(), String> {
     res.lpLocalName = local.as_mut_ptr();
     res.lpRemoteName = remote.as_mut_ptr();
     // SAFETY: `res` and the strings it points at outlive the call; null
-    // owner, password and user mean "no window" and "current credentials".
+    // password and user mean "current or saved credentials".
     let err = unsafe {
         WNetAddConnection3W(
-            std::ptr::null_mut(),
+            owner.map_or(std::ptr::null_mut(), |h| h as *mut _),
             &res,
             std::ptr::null(),
             std::ptr::null(),
-            CONNECT_TEMPORARY | CONNECT_INTERACTIVE,
+            if owner.is_some() { CONNECT_TEMPORARY | CONNECT_INTERACTIVE } else { CONNECT_TEMPORARY },
         )
     };
     if err == 0 {

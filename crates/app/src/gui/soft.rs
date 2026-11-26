@@ -157,6 +157,7 @@ impl Soft {
                 && let RawWindowHandle::Win32(w) = h.as_raw()
             {
                 super::folder_dialog::set_owner(w.hwnd.get());
+                crate::elevate::map_pending(w.hwnd.get());
             }
         }
         let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
