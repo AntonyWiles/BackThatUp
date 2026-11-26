@@ -10,6 +10,10 @@ use btu_jobs::{
     Conflict, Job, Kind, PARTITION_DEFAULT_EXCLUDES, PartitionMode, Retention, Schedule, Vss,
 };
 use btu_scan::partitions::{self, Partition};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use egui::{self, Color32, Margin, RichText, Sense, Stroke};
 
 use super::files::{self, Action};
@@ -88,6 +92,8 @@ pub struct Editor {
     tree: files::Tree,
     /// The Exclusions section has already scrolled its tree to the job.
     excl_seen: bool,
+    /// Free space where the backup goes.
+    space: Space,
     pub section: Section,
     /// File types found in the job's folders.
     pub found: Option<Vec<TypeStat>>,
@@ -139,6 +145,7 @@ impl Editor {
                 switch_to: None,
                 tree: files::Tree::default(),
                 excl_seen: false,
+                space: Space::default(),
                 section: Section::Files,
                 found: None,
                 details: details::Details::default(),
@@ -185,6 +192,7 @@ impl Editor {
                 switch_to: None,
                 tree: files::Tree::default(),
                 excl_seen: false,
+                space: Space::default(),
                 section: Section::Type,
                 found: None,
                 details: details::Details::default(),
@@ -1297,7 +1305,7 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
         if let Some(p) = picker::inline(pick, ui, PickTarget::EditorDest) {
             ed.destination = p;
         }
-        let free = free_space(&ed.destination);
+        let free = ed.space.get(&ed.destination, ui.ctx());
         if let Some((free, total)) = free {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -1455,18 +1463,43 @@ fn versions_to_keep(ed: &mut Editor, ui: &mut egui::Ui) {
     });
 }
 
-/// Free and total bytes on the drive holding `path`, if it can be found.
-fn free_space(path: &str) -> Option<(u64, u64)> {
-    let p = path.trim();
-    if p.len() < 2 {
-        return None;
+/// Free and total bytes where the backup goes. Looked up on another thread
+/// and at most every few seconds: asking a network share, or every drive,
+/// on each frame made the window hang.
+type Answer = Arc<Mutex<Option<(String, Option<(u64, u64)>)>>>;
+
+#[derive(Default)]
+struct Space {
+    path: String,
+    asked: Option<Instant>,
+    /// The path last answered for, and its answer.
+    got: Answer,
+    busy: Arc<AtomicBool>,
+}
+
+impl Space {
+    fn get(&mut self, path: &str, ctx: &egui::Context) -> Option<(u64, u64)> {
+        let p = path.trim();
+        if p != self.path {
+            self.path = p.to_string();
+            self.asked = None;
+        }
+        let stale = self.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(10));
+        if stale && p.len() >= 2 && !self.busy.swap(true, Ordering::AcqRel) {
+            self.asked = Some(Instant::now());
+            let (got, busy, p, ctx) = (self.got.clone(), self.busy.clone(), p.to_string(), ctx.clone());
+            std::thread::spawn(move || {
+                let r = btu_scan::drives::space(&p);
+                *got.lock().expect("space lock") = Some((p, r));
+                busy.store(false, Ordering::Release);
+                ctx.request_repaint();
+            });
+        }
+        match &*self.got.lock().expect("space lock") {
+            Some((q, r)) if *q == self.path => *r,
+            _ => None,
+        }
     }
-    let drives = btu_scan::drives::list();
-    let d = drives
-        .iter()
-        .filter(|d| p.to_lowercase().starts_with(&d.root.to_lowercase()))
-        .max_by_key(|d| d.root.len())?;
-    Some((d.free?, d.total?))
 }
 
 /// Compression, checks after each run, and open/locked files (VSS).

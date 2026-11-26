@@ -199,6 +199,7 @@ CLEAN UP:
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    elevate::take_net_drives(&mut args);
     // Kept as given, to start an elevated copy with the same arguments.
     let given = args.clone();
     let no_elevate = args.iter().any(|a| a == "--no-elevate");

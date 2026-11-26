@@ -72,7 +72,54 @@ pub fn quote_arg(a: &str) -> String {
 /// exit; Err says why not (for example, the user said no).
 pub fn relaunch_elevated(args: &[String]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("could not find this program's file: {e}"))?;
-    run_as_admin(&exe, args)
+    let mut args = args.to_vec();
+    args.extend(net_drive_args());
+    run_as_admin(&exe, &args)
+}
+
+/// The elevated copy runs in its own logon session and can't see drives
+/// mapped in ours (a NAS on T:, say), so we tell it which ones to map again.
+pub const NET_DRIVE: &str = "--net-drive=";
+
+fn net_drive_args() -> Vec<String> {
+    if is_elevated() {
+        return Vec::new();
+    }
+    btu_scan::drives::network_mappings()
+        .into_iter()
+        .map(|(letter, unc)| format!("{NET_DRIVE}{letter}:={unc}"))
+        .collect()
+}
+
+/// Take the `--net-drive=` arguments out of `args` and map those drives
+/// here, waiting a few seconds at most (an unreachable share is reported in
+/// the app log and the drive is just missing).
+pub fn take_net_drives(args: &mut Vec<String>) {
+    let wanted: Vec<(char, String)> = args
+        .iter()
+        .filter_map(|a| a.strip_prefix(NET_DRIVE))
+        .filter_map(|v| {
+            let (l, unc) = v.split_once(":=")?;
+            let mut c = l.chars();
+            let letter = c.next().filter(|_| c.next().is_none())?;
+            Some((letter, unc.to_string()))
+        })
+        .collect();
+    args.retain(|a| !a.starts_with(NET_DRIVE));
+    if wanted.is_empty() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (letter, unc) in wanted {
+            match btu_scan::drives::reconnect(letter, &unc) {
+                Ok(()) => crate::applog::log(&format!("mapped {letter}: to {unc} for this window")),
+                Err(e) => crate::applog::log(&e),
+            }
+        }
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
 }
 
 fn run_as_admin(exe: &Path, args: &[String]) -> Result<(), String> {

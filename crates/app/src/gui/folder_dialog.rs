@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
@@ -23,6 +24,22 @@ const FOS_PATHMUSTEXIST: u32 = 0x800;
 const SIGDN_FILESYSPATH: i32 = 0x8005_8000_u32 as i32;
 
 type Unk = *mut c_void;
+
+/// The main window, so the dialog is owned by it: it then always sits in
+/// front of the window instead of opening behind it, where the blocked
+/// window looked frozen.
+static OWNER: AtomicIsize = AtomicIsize::new(0);
+
+pub fn set_owner(hwnd: isize) {
+    OWNER.store(hwnd, Ordering::Relaxed);
+}
+
+fn owner() -> *mut c_void {
+    match OWNER.load(Ordering::Relaxed) {
+        0 => unsafe { GetActiveWindow() },
+        h => h as *mut c_void,
+    }
+}
 
 /// IFileDialog's vtable, in declaration order (IUnknown, IModalWindow, IFileDialog).
 #[repr(C)]
@@ -127,7 +144,7 @@ unsafe fn show(title: &str, start: &str) -> Option<PathBuf> {
         }
 
         let mut out = None;
-        if (v.show)(dlg, GetActiveWindow()) >= 0 {
+        if (v.show)(dlg, owner()) >= 0 {
             let mut item: Unk = null_mut();
             if (v.get_result)(dlg, &mut item) >= 0 && !item.is_null() {
                 let iv = vtbl::<ShellItemVtbl>(item);

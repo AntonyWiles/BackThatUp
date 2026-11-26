@@ -151,6 +151,14 @@ impl Soft {
                 .with_taskbar_icon(Icon::from_resource(1, None).ok())
         };
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = window.window_handle()
+                && let RawWindowHandle::Win32(w) = h.as_raw()
+            {
+                super::folder_dialog::set_owner(w.hwnd.get());
+            }
+        }
         let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
         let surface =
             softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
