@@ -66,6 +66,8 @@ pub struct Tree {
     pub selected: Option<String>,
     /// Scroll to this folder the next time the tree is drawn.
     scroll_to: Option<String>,
+    /// The tree's scroll offset and height, last frame.
+    view: (f32, f32),
 }
 
 /// What the user did in the tree this frame.
@@ -220,12 +222,12 @@ impl Tree {
                 }
                 _ => false,
             });
-            if let Some(i) = at {
-                let step = row_h + ui.spacing().item_spacing.y;
-                area = area.vertical_scroll_offset((i as f32 - 2.0).max(0.0) * step);
+            let step = row_h + ui.spacing().item_spacing.y;
+            if let Some(off) = at.and_then(|i| reveal_offset(i, step, self.view)) {
+                area = area.vertical_scroll_offset(off);
             }
         }
-        area
+        let out = area
             .show_rows(ui, row_h, rows.len(), |ui, range| {
                 for row in &rows[range] {
                     ui.horizontal(|ui| {
@@ -336,6 +338,7 @@ impl Tree {
                     });
                 }
             });
+        self.view = (out.state.clamped_offset().y, out.inner_rect.height());
         if let Some(p) = select {
             self.selected = Some(p);
         }
@@ -347,6 +350,18 @@ impl Tree {
         }
         actions
     }
+}
+
+/// The scroll offset that brings row `i` into view, or None when it is
+/// already in view. `view` is the area's offset and height last frame.
+pub(super) fn reveal_offset(i: usize, step: f32, view: (f32, f32)) -> Option<f32> {
+    let (off, height) = view;
+    let (top, bottom) = (i as f32 * step, (i + 1) as f32 * step);
+    if height > 0.0 && top >= off && bottom <= off + height {
+        return None;
+    }
+    // Out of view (or not drawn yet): a little below the top.
+    Some((top - (height / 4.0).max(2.0 * step)).max(0.0))
 }
 
 /// A small open/closed triangle.

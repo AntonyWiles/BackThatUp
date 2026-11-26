@@ -177,6 +177,10 @@ pub struct View {
     cov: Option<(String, Arc<Coverage>)>,
     changes: Changes,
     scroll_tree: bool,
+    /// The tree's scroll offset and height, last frame.
+    tree_view: (f32, f32),
+    /// Start the list at the top next frame (a different folder is open).
+    list_top: bool,
 }
 
 impl Default for View {
@@ -206,6 +210,8 @@ impl Default for View {
             cov: None,
             changes: Changes::default(),
             scroll_tree: false,
+            tree_view: (0.0, 0.0),
+            list_top: false,
         }
     }
 }
@@ -556,6 +562,7 @@ impl View {
     /// Just arrived in a new folder from `from`: like Explorer, select the
     /// folder we came out of when it is in this one.
     fn land(&mut self, from: Option<String>) {
+        self.list_top = true;
         self.selected.clear();
         self.anchor = None;
         self.cursor = None;
@@ -1245,12 +1252,14 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         && let Some(i) = rows.iter().position(|r| same(&r.full, f))
     {
         let step = row_h + ui.spacing().item_spacing.y;
-        area = area.vertical_scroll_offset((i as f32 - 4.0).max(0.0) * step);
+        if let Some(off) = files::reveal_offset(i, step, v.tree_view) {
+            area = area.vertical_scroll_offset(off);
+        }
     }
     let cov = v.cov.as_ref().map(|c| c.1.clone());
     let now = now_secs();
     let mut toggle = None;
-    area.show_rows(ui, row_h, rows.len(), |ui, range| {
+    let out = area.show_rows(ui, row_h, rows.len(), |ui, range| {
         for r in &rows[range] {
             ui.horizontal(|ui| {
                 ui.set_height(row_h);
@@ -1300,6 +1309,7 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
             });
         }
     });
+    v.tree_view = (out.state.clamped_offset().y, out.inner_rect.height());
     if let Some(t) = toggle {
         let k = key(&t);
         if !v.open.remove(&k) {
@@ -1371,6 +1381,11 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
             let mut area = egui::ScrollArea::vertical()
                 .id_salt("cmd_list_rows")
                 .auto_shrink([false, false]);
+            // A newly opened folder starts at the top, not where the last one was.
+            if std::mem::take(&mut v.list_top) {
+                v.list_off = 0.0;
+                area = area.vertical_scroll_offset(0.0);
+            }
             if let Some(p) = v.scroll_to.take()
                 && let Some(i) = rows.iter().position(|r| same(&r.e.full, &p))
             {
@@ -1682,7 +1697,7 @@ fn jobs_summary(app: &App, ui: &mut egui::Ui, now: u64) {
     }
     for j in &app.cfg.jobs {
         let (c, t) = job_health(j, &app.state, now);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             style::dot(ui, c, 5.0);
             ui.label(RichText::new(&j.name).family(style::semibold()));
             ui.label(RichText::new(t).size(11.5).color(c));
