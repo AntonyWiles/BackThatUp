@@ -777,8 +777,9 @@ impl VersionReader {
     }
 }
 
-impl Read for VersionReader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+impl VersionReader {
+    /// Read from `pos` up to the end of the block or gap it is in.
+    fn read_some(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         let total = self.version.total_bytes;
         if self.pos >= total || out.is_empty() {
             return Ok(0);
@@ -808,6 +809,22 @@ impl Read for VersionReader {
         };
         self.pos += n as u64;
         Ok(n)
+    }
+}
+
+/// Fills `out` completely unless the partition ends first: filesystem
+/// readers (the `ntfs` crate) expect reads not to stop at block edges.
+impl Read for VersionReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let mut done = 0;
+        while done < out.len() {
+            let n = self.read_some(&mut out[done..])?;
+            if n == 0 {
+                break;
+            }
+            done += n;
+        }
+        Ok(done)
     }
 }
 

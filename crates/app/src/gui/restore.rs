@@ -12,7 +12,7 @@ use btu_scan::human_bytes;
 use egui::{self, Align2, Color32, FontId, RichText, Sense};
 
 use super::style::{self, ACCENT, ACCENT_BG, AMBER, MUTED, icon};
-use super::{App, Done, PickTarget, editor, job_health, now_secs, picker};
+use super::{App, Done, PickTarget, archive_view, editor, job_health, now_secs, picker};
 
 #[derive(Default)]
 pub struct View {
@@ -31,6 +31,8 @@ pub struct View {
     /// and those versions (newest first).
     pub folder_job: Option<String>,
     pub versions: Vec<btu_jobs::folders::Version>,
+    /// A partition backup file shown instead of snapshots.
+    pub archive: Option<archive_view::ArchiveView>,
     /// The first job's backup was opened on the first visit.
     opened: bool,
 }
@@ -40,6 +42,7 @@ impl View {
         snaps.reverse(); // newest first
         self.loaded_repo = Some(repo);
         self.folder_job = None;
+        self.archive = None;
         self.snaps = snaps;
         self.select(if self.snaps.is_empty() { None } else { Some(0) });
     }
@@ -71,6 +74,15 @@ impl View {
         v.reverse();
         self.versions = v;
         self.folder_job = Some(job.name.clone());
+        self.archive = None;
+    }
+
+    /// Show the partition backup file `path`.
+    pub fn show_archive(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.archive = Some(archive_view::ArchiveView::open(path)?);
+        self.folder_job = None;
+        self.loaded_repo = None;
+        Ok(())
     }
 }
 
@@ -92,9 +104,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         app.restore.opened = true;
         if app.restore.loaded_repo.is_none()
             && app.restore.folder_job.is_none()
-            && let Some(j) = app.cfg.jobs.iter().find(|j| j.kind.uses_repo() || j.kind == Kind::Folders)
+            && app.restore.archive.is_none()
+            && let Some(j) = app.cfg.jobs.iter().find(|j| {
+                j.kind.uses_repo() || j.kind == Kind::Folders || j.kind == Kind::Partition
+            })
         {
-            if j.kind == Kind::Folders {
+            if j.kind == Kind::Partition {
+                let f = j.backup_file();
+                if f.is_file() {
+                    let _ = app.restore.show_archive(&f);
+                }
+            } else if j.kind == Kind::Folders {
                 let j = j.clone();
                 app.restore.show_folders(&j);
             } else if std::path::Path::new(&j.destination).join("config").is_file() {
@@ -107,6 +127,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     // Left: every job's backup, then any other destination.
     let mut load_repo: Option<String> = None;
     let mut folders: Option<btu_jobs::Job> = None;
+    let mut open_file: Option<PathBuf> = None;
     egui::Panel::left("restore_jobs")
         .default_size(300.0)
         .min_size(240.0)
@@ -129,7 +150,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             )
                             .clicked()
                         {
-                            load_repo = Some(app.restore.repo.trim().to_string());
+                            let r = app.restore.repo.trim().to_string();
+                            if archive_view::is_backup_file(&r) {
+                                open_file = Some(PathBuf::from(r));
+                            } else {
+                                load_repo = Some(r);
+                            }
                         }
                     });
                     if let Some(p) = picker::inline(&mut app.picker, ui, PickTarget::RestoreRepo) {
@@ -147,6 +173,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         let (ic, kind) = editor::kind_word(j.kind);
                         let selected = if j.kind == Kind::Folders {
                             v.folder_job.as_deref() == Some(j.name.as_str())
+                        } else if j.kind == Kind::Partition {
+                            v.archive.as_ref().is_some_and(|a| {
+                                same_path(&a.path, &j.backup_file().to_string_lossy())
+                            })
                         } else {
                             v.folder_job.is_none()
                                 && v.loaded_repo
@@ -182,6 +212,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         if r.clicked() {
                             if j.kind == Kind::Folders {
                                 folders = Some(j.clone());
+                            } else if j.kind == Kind::Partition {
+                                open_file = Some(j.backup_file());
                             } else if j.kind.uses_repo() {
                                 load_repo = Some(j.destination.clone());
                             } else {
@@ -199,6 +231,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
     if let Some(j) = folders {
         app.restore.show_folders(&j);
+    }
+    if let Some(f) = open_file
+        && !busy
+        && let Err(e) = app.restore.show_archive(&f)
+    {
+        app.toast(e, false);
+    }
+    if app.restore.archive.is_some() {
+        archive_view::show(app, ui, ctx);
+        return;
     }
 
     if let Some(job) = app.restore.folder_job.clone() {

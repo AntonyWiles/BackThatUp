@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{App, Tab, clean, commander, editor, job_health, map, menu, now_secs, restore};
+use super::{App, Tab, archive_view, clean, commander, editor, job_health, map, menu, now_secs, restore};
 
 pub struct Request {
     body: Value,
@@ -207,12 +207,12 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "state", "tab tab=dashboard|jobs|skip|schedule|restore|map|clean|log|settings", "reload",
             "settings_set always_admin=", "service action=install|uninstall|start|stop", "banner_close",
             "run_job name=", "run_all", "job_toggle name=",
-            "editor_open [name=] [section=]", "editor_set <field>=... (name kind sources skip skip_types destination exclude max_size schedule watch catch_up skip_on_battery shared_skip section keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly keep_deleted undo_days conflict check_copies test_restore verify full_verify_days compression partition_mode image_all_sectors vss enabled folder picked show_hidden only_backed_up filter)", "files_pane",
+            "editor_open [name=] [section=]", "editor_set <field>=... (name kind sources skip skip_types destination exclude max_size schedule watch catch_up skip_on_battery shared_skip section keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly keep_deleted undo_days conflict check_copies test_restore verify full_verify_days compression full_every image_all_sectors vss enabled folder picked show_hidden only_backed_up filter)", "files_pane",
             "type_scan", "shared_scan", "shared_set [types=] [exclude=] [paths=] [max_size=]",
             "drop_files paths=",
             "editor_save", "editor_cancel", "editor_delete",
             "tree_tick path= on=", "tree_open path= [open=] [files=]",
-            "restore_open repo=", "restore_select index=", "restore_cd path=", "restore_pick path=",
+            "restore_open repo= (a folder, or a .btu backup file)", "restore_select index= (or id= in a .btu)", "restore_cd path=", "restore_pick path=",
             "restore_target path=", "restore_start", "test_restore", "verify full=",
             "map_scan path=", "map_zoom path=[names...]", "map_tab tab=all|largest",
             "menu path= action=open|reveal|copy|map|skip|unskip", "menu job= action=run|edit|toggle|open_dest", "menu_items path=",
@@ -431,8 +431,41 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
         "restore_open" => {
             app.restore.repo = arg_str(body, "repo")?.to_string();
             app.tab = Tab::Restore;
+            if archive_view::is_backup_file(&app.restore.repo) {
+                let p = std::path::PathBuf::from(app.restore.repo.trim());
+                app.restore.show_archive(&p)?;
+                return Ok(json!("opened"));
+            }
             restore::load(app, ctx);
             Ok(json!("opening (use wait)"))
+        }
+        "restore_select" if app.restore.archive.is_some() => {
+            let id = arg(body, "id")?.as_u64().ok_or("'id' must be a number")? as u32;
+            let av = app.restore.archive.as_mut().expect("checked");
+            if !av.versions.iter().any(|v| v.id == id) {
+                return Err(format!("the file has no backup #{id}"));
+            }
+            av.select(id);
+            Ok(json!(id))
+        }
+        "restore_cd" | "restore_pick" if app.restore.archive.is_some() => {
+            let p = arg_str(body, "path")?.replace('/', "\\").trim_matches('\\').to_string();
+            let av = app.restore.archive.as_mut().expect("checked");
+            if cmd == "restore_cd" {
+                av.go(&p);
+            }
+            av.pick = p.clone();
+            Ok(json!(p))
+        }
+        "restore_start" if app.restore.archive.is_some() => {
+            let pick = app.restore.archive.as_ref().expect("checked").pick.clone();
+            archive_view::start_restore(app, ctx, &pick).map(Value::from)
+        }
+        "verify" if app.restore.archive.is_some() => {
+            let path = app.restore.archive.as_ref().expect("checked").path.clone();
+            let full = body.get("full").and_then(Value::as_bool).unwrap_or(false);
+            archive_view::check_file(app, ctx, path, full);
+            Ok(json!("check started (use wait)"))
         }
         "restore_select" => {
             let i = arg(body, "index")?.as_u64().ok_or("'index' must be a number")? as usize;
@@ -732,6 +765,21 @@ fn state(app: &App) -> Value {
         }),
         "pick": r.pick,
         "target": r.target,
+        "archive": r.archive.as_ref().map(|a| json!({
+            "path": a.path,
+            "file_bytes": a.file_bytes,
+            "versions": a.versions.iter().map(|v| json!({
+                "id": v.id, "full": v.full, "time": btu_core::time::format(v.time),
+                "data_bytes": v.data_bytes, "added_bytes": v.added_bytes, "source": v.partition.mount,
+            })).collect::<Vec<_>>(),
+            "selected": a.selected,
+            "cwd": a.cwd,
+            "listing": a.entries.as_ref().ok().map(|es| es.iter().map(|e| json!({
+                "name": e.name, "dir": e.dir, "size": e.size, "modified": e.modified,
+            })).collect::<Vec<_>>()),
+            "error": a.entries.as_ref().err(),
+            "pick": a.pick,
+        })),
     });
     let m = &app.map;
     let map = match &m.root {

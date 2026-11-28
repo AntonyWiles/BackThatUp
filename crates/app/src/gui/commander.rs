@@ -1818,7 +1818,7 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
                             acts.push(Act::OpenCopy(c.to_string_lossy().into_owned()));
                         }
                     }
-                    None if (j.kind.uses_repo() || j.kind == Kind::Folders)
+                    None if (j.kind.uses_repo() || j.kind == Kind::Folders || j.kind == Kind::Partition)
                         && ui.button(style::label(icon::HISTORY, "Restore")).clicked() =>
                     {
                         acts.push(Act::Restore(j.name.clone()));
@@ -1987,7 +1987,9 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<String, Strin
                 .ok_or_else(|| format!("no job called '{name}'"))?
                 .clone();
             app.tab = Tab::Restore;
-            if j.kind.uses_repo() {
+            if j.kind == Kind::Partition {
+                app.restore.show_archive(&j.backup_file())?;
+            } else if j.kind.uses_repo() {
                 app.restore.repo = j.destination.clone();
                 if !app.busy() {
                     restore::load(app, ctx);

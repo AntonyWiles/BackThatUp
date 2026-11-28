@@ -1,0 +1,509 @@
+//! Restore page for partition backups: one `.btu` file, its versions, and
+//! the files inside each, with restore of a file, a folder or everything.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+
+use btu_core::archive::{Archive, Version};
+use btu_core::browse::{Browser, Entry};
+use btu_core::time;
+use btu_scan::human_bytes;
+use egui::{self, Align2, FontId, RichText, Sense};
+
+use super::style::{self, ACCENT, ACCENT_BG, AMBER, MUTED, icon};
+use super::{App, Done, PickTarget, now_secs, picker};
+
+const ROW_H: f32 = 22.0;
+
+/// An open backup file.
+pub struct ArchiveView {
+    pub path: PathBuf,
+    pub file_bytes: u64,
+    /// Newest first.
+    pub versions: Vec<Version>,
+    pub selected: Option<u32>,
+    /// Folder being browsed, `\`-separated ("" = top).
+    pub cwd: String,
+    /// The browsed folder's contents, or why it can't be shown.
+    pub entries: Result<Vec<Entry>, String>,
+    /// Item chosen for restore ("" = everything).
+    pub pick: String,
+    browser: Option<(u32, Browser)>,
+}
+
+impl ArchiveView {
+    pub fn open(path: &Path) -> Result<ArchiveView, String> {
+        let a = Archive::open(path).map_err(|e| e.to_string())?;
+        let mut versions = a.versions().to_vec();
+        versions.reverse();
+        let mut v = ArchiveView {
+            path: path.to_path_buf(),
+            file_bytes: a.file_bytes(),
+            selected: None,
+            versions,
+            cwd: String::new(),
+            entries: Ok(Vec::new()),
+            pick: String::new(),
+            browser: None,
+        };
+        if let Some(id) = v.versions.first().map(|v| v.id) {
+            v.select(id);
+        }
+        Ok(v)
+    }
+
+    pub fn select(&mut self, id: u32) {
+        self.selected = Some(id);
+        self.cwd.clear();
+        self.pick.clear();
+        self.browser = None;
+        self.refresh();
+    }
+
+    pub fn go(&mut self, dir: &str) {
+        self.cwd = dir.to_string();
+        self.pick.clear();
+        self.refresh();
+    }
+
+    /// List the current folder of the selected version.
+    pub fn refresh(&mut self) {
+        let Some(id) = self.selected else {
+            self.entries = Ok(Vec::new());
+            return;
+        };
+        if self.browser.as_ref().is_none_or(|(b, _)| *b != id) {
+            let opened = Archive::open(&self.path)
+                .and_then(|a| Browser::open(&a, id))
+                .map_err(|e| e.to_string());
+            match opened {
+                Ok(b) => self.browser = Some((id, b)),
+                Err(e) => {
+                    self.browser = None;
+                    self.entries = Err(e);
+                    return;
+                }
+            }
+        }
+        let (_, b) = self.browser.as_mut().expect("just opened");
+        self.entries = b.list(&self.cwd).map_err(|e| e.to_string());
+    }
+
+    fn version(&self) -> Option<&Version> {
+        let id = self.selected?;
+        self.versions.iter().find(|v| v.id == id)
+    }
+
+    fn child(&self, name: &str) -> String {
+        if self.cwd.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}\\{name}", self.cwd)
+        }
+    }
+}
+
+/// Is `p` a partition backup file?
+pub fn is_backup_file(p: &str) -> bool {
+    Path::new(p.trim())
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(btu_core::archive::EXTENSION))
+}
+
+pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let busy = app.busy();
+    let now = now_secs();
+    let Some(av) = app.restore.archive.as_mut() else {
+        return;
+    };
+
+    // Middle: the backups in the file.
+    let mut select = None;
+    let mut check = None;
+    egui::Panel::left("archive_versions")
+        .default_size(340.0)
+        .min_size(260.0)
+        .resizable(true)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                style::title(ui, icon::LIBRARY, "Backups");
+                style::badge(ui, &av.versions.len().to_string(), MUTED, style::SURFACE2);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(style::label(icon::SEARCH, "Full check")))
+                        .clicked()
+                    {
+                        check = Some(true);
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(style::label(icon::CHECK, "Quick check")))
+                        .clicked()
+                    {
+                        check = Some(false);
+                    }
+                });
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{}  ·  {}", av.path.display(), human_bytes(av.file_bytes)))
+                        .size(11.5)
+                        .color(MUTED),
+                )
+                .truncate(),
+            );
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .id_salt("archive_versions_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for v in &av.versions {
+                        let r = style::select_card(ui, av.selected == Some(v.id), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(time::format(v.time))
+                                        .family(style::semibold())
+                                        .size(13.0),
+                                );
+                                ui.label(RichText::new(time::ago(v.time, now)).size(11.5).color(MUTED));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("#{}", v.id))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(MUTED),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} · {} added · {}",
+                                        human_bytes(v.data_bytes),
+                                        human_bytes(v.added_bytes),
+                                        v.partition.mount
+                                    ))
+                                    .size(11.5)
+                                    .color(MUTED),
+                                )
+                                .truncate(),
+                            );
+                            ui.horizontal(|ui| {
+                                if v.full {
+                                    style::badge(ui, "Full", ACCENT, style::SURFACE2);
+                                } else {
+                                    style::badge(ui, "Incremental", MUTED, style::SURFACE2);
+                                }
+                                if !v.errors.is_empty() {
+                                    style::badge(
+                                        ui,
+                                        &format!("{} notes", v.errors.len()),
+                                        AMBER,
+                                        style::SURFACE2,
+                                    );
+                                }
+                            });
+                        });
+                        if r.clicked() {
+                            select = Some(v.id);
+                        }
+                    }
+                    if av.versions.is_empty() {
+                        ui.label(RichText::new("No backups").color(MUTED));
+                    }
+                });
+        });
+    if let Some(id) = select {
+        av.select(id);
+    }
+    if let Some(full) = check {
+        let path = av.path.clone();
+        check_file(app, ctx, path, full);
+        return;
+    }
+    let Some(v) = av.version().cloned() else {
+        return;
+    };
+
+    // Bottom: where to restore to.
+    let mut restore: Option<String> = None;
+    egui::Panel::bottom("archive_restore_bar")
+        .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 8)))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Restore to");
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.restore.target)
+                        .hint_text(r"E:\Restored")
+                        .desired_width(420.0),
+                );
+                picker::button(&mut app.picker, ui, PickTarget::RestoreTarget, &app.restore.target);
+                ui.add_space(12.0);
+                let av = app.restore.archive.as_ref().expect("open");
+                let what = if av.pick.is_empty() {
+                    "everything".to_string()
+                } else {
+                    format!("'{}'", av.pick.rsplit('\\').next().unwrap_or(&av.pick))
+                };
+                if style::primary(
+                    ui,
+                    !busy && !app.restore.target.trim().is_empty(),
+                    icon::HISTORY,
+                    &format!("Restore {what}"),
+                )
+                .clicked()
+                {
+                    restore = Some(av.pick.clone());
+                }
+            });
+            if let Some(p) = picker::inline(&mut app.picker, ui, PickTarget::RestoreTarget) {
+                app.restore.target = p;
+            }
+        });
+
+    let av = app.restore.archive.as_mut().expect("open");
+    partition_line(ui, &v);
+    if let Some(p) = files(av, &v, ui) {
+        restore = Some(p);
+    }
+    if let Some(item) = restore {
+        if let Err(e) = start_restore(app, ctx, &item) {
+            app.toast(e, false);
+        }
+    }
+}
+
+fn partition_line(ui: &mut egui::Ui, v: &Version) {
+    let pi = &v.partition;
+    let mut meta = vec![pi.mount.clone()];
+    if !pi.label.is_empty() {
+        meta.push(pi.label.clone());
+    }
+    if !pi.filesystem.is_empty() {
+        meta.push(pi.filesystem.clone());
+    }
+    meta.push(human_bytes(v.total_bytes));
+    if let Some(d) = pi.disk_number {
+        meta.push(match pi.partition_number {
+            Some(n) => format!("Disk {d}, partition {n}"),
+            None => format!("Disk {d}"),
+        });
+    }
+    ui.label(RichText::new(style::label(icon::DISC, &meta.join(" · "))).size(11.5).color(MUTED));
+}
+
+/// The file list. Returns an item to restore now (right-click Restore).
+fn files(av: &mut ArchiveView, v: &Version, ui: &mut egui::Ui) -> Option<String> {
+    let mut go: Option<String> = None;
+    let mut restore = None;
+    ui.horizontal(|ui| {
+        let up = ui.add_enabled(!av.cwd.is_empty(), egui::Button::new(icon::UP));
+        if up.clicked()
+            || (!av.cwd.is_empty()
+                && ui.input(|i| i.key_pressed(egui::Key::Backspace))
+                && !ui.ctx().egui_wants_keyboard_input())
+        {
+            go = Some(av.cwd.rsplit_once('\\').map(|(p, _)| p.to_string()).unwrap_or_default());
+        }
+        ui.spacing_mut().item_spacing.x = 2.0;
+        if ui
+            .add(egui::Button::new(RichText::new(&v.partition.mount).strong()).frame_when_inactive(false))
+            .clicked()
+        {
+            go = Some(String::new());
+        }
+        let mut acc = String::new();
+        for part in av.cwd.split('\\').filter(|p| !p.is_empty()) {
+            ui.label(RichText::new("›").color(MUTED));
+            if !acc.is_empty() {
+                acc.push('\\');
+            }
+            acc.push_str(part);
+            if ui.add(egui::Button::new(part).frame_when_inactive(false)).clicked() {
+                go = Some(acc.clone());
+            }
+        }
+    });
+    ui.add_space(4.0);
+
+    let entries = match &av.entries {
+        Ok(e) => e.clone(),
+        Err(e) => {
+            ui.colored_label(AMBER, style::label(icon::WARNING, e));
+            if let Some(g) = go {
+                av.go(&g);
+            }
+            return None;
+        }
+    };
+    let w = ui.available_width();
+    let (size_w, mod_w) = (110.0, 170.0);
+    let name_w = (w - size_w - mod_w - 16.0).max(160.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        style::column_head(ui, name_w, "Name", false);
+        style::column_head(ui, size_w, "Size", true);
+        style::column_head(ui, mod_w, "Modified", false);
+    });
+    ui.separator();
+    if entries.is_empty() {
+        ui.label(RichText::new("Empty").color(MUTED));
+    }
+    let mut pick = None;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical()
+        .id_salt(("archive_browse", v.id, av.cwd.clone()))
+        .auto_shrink([false, false])
+        .show_rows(ui, ROW_H, entries.len(), |ui, range| {
+            for (n, e) in entries[range.clone()].iter().enumerate() {
+                let path = av.child(&e.name);
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), Sense::click());
+                let p = ui.painter();
+                if av.pick == path {
+                    p.rect_filled(r, 4, ACCENT_BG);
+                } else if resp.hovered() {
+                    p.rect_filled(r, 4, style::HOVER);
+                } else if (range.start + n) % 2 == 1 {
+                    p.rect_filled(r, 0, style::SURFACE);
+                }
+                let y = r.center().y;
+                let x = r.left() + 6.0;
+                let (ic, c) = if e.dir { (icon::FOLDER, AMBER) } else { (icon::FILE, MUTED) };
+                p.text(egui::pos2(x, y), Align2::LEFT_CENTER, ic, FontId::proportional(13.0), c);
+                let name_r = egui::Rect::from_x_y_ranges((x + 22.0)..=(r.left() + name_w - 6.0), r.y_range());
+                let name_c = if e.hidden || e.system { MUTED } else { style::TEXT };
+                p.with_clip_rect(name_r).text(
+                    name_r.left_center(),
+                    Align2::LEFT_CENTER,
+                    &e.name,
+                    FontId::proportional(13.0),
+                    name_c,
+                );
+                if !e.dir {
+                    p.text(
+                        egui::pos2(r.left() + name_w + size_w - 6.0, y),
+                        Align2::RIGHT_CENTER,
+                        human_bytes(e.size),
+                        FontId::proportional(12.5),
+                        MUTED,
+                    );
+                }
+                if e.modified > 0 {
+                    p.text(
+                        egui::pos2(r.left() + name_w + size_w + 6.0, y),
+                        Align2::LEFT_CENTER,
+                        time::format(e.modified as u64),
+                        FontId::proportional(12.5),
+                        MUTED,
+                    );
+                }
+                if resp.clicked() {
+                    pick = Some(path.clone());
+                }
+                if resp.double_clicked() && e.dir {
+                    go = Some(path.clone());
+                }
+                resp.context_menu(|ui| {
+                    if ui.button(style::label(icon::HISTORY, "Restore")).clicked() {
+                        restore = Some(path.clone());
+                        ui.close();
+                    }
+                    if e.dir && ui.button(style::label(icon::OPEN_FOLDER, "Open")).clicked() {
+                        go = Some(path.clone());
+                        ui.close();
+                    }
+                    if ui.button("Copy path").clicked() {
+                        ui.ctx().copy_text(format!("{}{path}", v.partition.mount));
+                        ui.close();
+                    }
+                });
+            }
+        });
+    if let Some(p) = pick {
+        av.pick = p;
+    }
+    if let Some(g) = go {
+        av.go(&g);
+    }
+    if let Some(r) = &restore {
+        av.pick = r.clone();
+    }
+    restore
+}
+
+/// Copy `item` ("" = everything) of the selected version into the target
+/// folder, in the background.
+pub fn start_restore(app: &mut App, ctx: &egui::Context, item: &str) -> Result<String, String> {
+    let Some(av) = app.restore.archive.as_ref() else {
+        return Err("open a backup file first".into());
+    };
+    let Some(id) = av.selected else {
+        return Err("select a backup first".into());
+    };
+    let target = app.restore.target.trim().to_string();
+    if target.is_empty() {
+        return Err("choose a folder to restore to".into());
+    }
+    let path = av.path.clone();
+    let item = item.to_string();
+    let what = if item.is_empty() {
+        "everything".to_string()
+    } else {
+        format!("'{item}'")
+    };
+    app.spawn(ctx, format!("Restoring {what}"), None, move |set, cancel| {
+        let r = (|| {
+            let a = Archive::open(&path).map_err(|e| e.to_string())?;
+            let mut b = Browser::open(&a, id).map_err(|e| e.to_string())?;
+            let target = PathBuf::from(&target);
+            let st = b
+                .copy_out(&item, &target, &mut |s, cur| {
+                    if !cancel.load(Ordering::Relaxed) {
+                        set(format!("{} files, {}  {cur}", s.files, human_bytes(s.bytes)))
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            let msg = format!(
+                "Restored {} files ({}) from backup #{id} to {}",
+                st.files,
+                human_bytes(st.bytes),
+                target.display()
+            );
+            if st.errors.is_empty() {
+                Ok(msg)
+            } else {
+                Err(format!(
+                    "{msg}; {} could not be restored:\n{}",
+                    st.errors.len(),
+                    st.errors.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
+                ))
+            }
+        })();
+        Done::Message(r)
+    });
+    Ok(format!("restoring {what}"))
+}
+
+pub fn check_file(app: &mut App, ctx: &egui::Context, path: PathBuf, full: bool) {
+    app.spawn(ctx, if full { "Full check" } else { "Quick check" }, None, move |set, cancel| {
+        let r = (|| {
+            let a = Archive::open(&path).map_err(|e| e.to_string())?;
+            let r = a
+                .verify(full, &mut |d, n| {
+                    if !cancel.load(Ordering::Relaxed) && (d % 256 == 0 || d == n) {
+                        set(format!("{d} of {n} blocks"))
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            let msg = format!("{} backups, {} blocks", r.versions, r.blocks);
+            if r.ok() {
+                Ok(format!("Check OK: {msg}"))
+            } else {
+                Err(format!("Check FAILED ({msg}):\n{}", r.problems.join("\n")))
+            }
+        })();
+        Done::Message(r)
+    });
+}

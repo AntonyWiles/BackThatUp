@@ -1232,3 +1232,79 @@ fn partition_job_editor_options_exclusions_and_image_restore() {
     assert!(rmsg.contains("Restored partition image"), "{rmsg}");
     assert_eq!(fs::read(&out_img).unwrap(), disk);
 }
+
+#[test]
+fn partition_backup_file_browses_and_restores_files() {
+    use btu_core::archive::Archive;
+    use btu_core::{Compression, Ignore, PartitionInfo, partition};
+    use std::io::Cursor;
+
+    let w = Win::open("btu-file");
+    let disk = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/data/ntfs-testfs1.img")).unwrap();
+    let file = w.path("Backups").join("T drive.btu");
+    let mut a = Archive::open_for_backup(&file).unwrap();
+    let opts = partition::ImageOptions {
+        partition: PartitionInfo {
+            mount: "T:\\".into(),
+            filesystem: "NTFS".into(),
+            size: disk.len() as u64,
+            ..Default::default()
+        },
+        total_bytes: disk.len() as u64,
+        block_size: 64 * 1024,
+        used_clusters_only: false,
+        vss: true,
+        taken_ns: None,
+        ignore: Ignore::new(),
+        excluded_files: 0,
+        errors: Vec::new(),
+    };
+    for _ in 0..2 {
+        a.backup(&mut Cursor::new(&disk), None, &[], &opts, Compression::Fast, false, &mut |_| {})
+            .unwrap();
+    }
+    drop(a);
+
+    w.ok("restore_open", json!({ "repo": file.to_string_lossy() }));
+    let av = w.state()["restore"]["archive"].clone();
+    let versions = av["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2);
+    // Newest first; the second added nothing new.
+    assert_eq!(versions[0]["id"], json!(2));
+    assert_eq!(versions[0]["full"], json!(false));
+    assert_eq!(versions[1]["full"], json!(true));
+    assert_eq!(av["selected"], json!(2));
+    let names: Vec<String> = av["listing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names[0], "many_subdirs", "{names:?}");
+    assert!(names.contains(&"1000-bytes-file".to_string()), "{names:?}");
+
+    w.ok("restore_cd", json!({ "path": "many_subdirs" }));
+    let av = w.state()["restore"]["archive"].clone();
+    assert_eq!(av["cwd"], json!("many_subdirs"));
+    assert_eq!(av["listing"].as_array().unwrap().len(), 512);
+
+    // Restore one file from the older backup.
+    w.ok("restore_select", json!({ "id": 1 }));
+    w.ok("restore_pick", json!({ "path": "1000-bytes-file" }));
+    let target = w.path("restored");
+    w.ok("restore_target", json!({ "path": target.to_string_lossy() }));
+    w.ok("restore_start", json!({}));
+    let msg = w.wait_ok();
+    assert!(msg.contains("Restored 1 files"), "{msg}");
+    assert_eq!(fs::read(target.join("1000-bytes-file")).unwrap(), b"12345".repeat(200));
+
+    // A folder.
+    w.ok("restore_pick", json!({ "path": "many_subdirs/12" }));
+    w.ok("restore_start", json!({}));
+    w.wait_ok();
+    assert!(target.join("12").is_dir());
+
+    w.ok("verify", json!({ "full": true }));
+    let msg = w.wait_ok();
+    assert!(msg.contains("Check OK: 2 backups"), "{msg}");
+}

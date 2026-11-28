@@ -2,6 +2,7 @@
 //! egui inside the same executable as the command line.
 
 mod api;
+mod archive_view;
 mod calendar;
 mod clean;
 mod commander;
