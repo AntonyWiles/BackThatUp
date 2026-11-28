@@ -437,7 +437,7 @@ impl App {
             });
     }
 
-    /// The last result, bottom left, for a minute.
+    /// The last result, top right, for a minute.
     fn toast_area(&mut self, ctx: &egui::Context) {
         let Some((msg, ok, at)) = &self.toast else { return };
         if at.elapsed() > Duration::from_secs(60) {
@@ -447,7 +447,7 @@ impl App {
         let color = if *ok { GREEN } else { RED };
         let (msg, mut close) = (msg.clone(), false);
         egui::Area::new(egui::Id::unique("toast"))
-            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(192.0, -16.0))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 14.0))
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(SURFACE)
@@ -461,7 +461,7 @@ impl App {
                             if msg.lines().count() > 1 {
                                 r.on_hover_text(msg.clone());
                             }
-                            if ui.small_button("✕").clicked() {
+                            if ui.small_button(icon::CLOSE).clicked() {
                                 close = true;
                             }
                         });

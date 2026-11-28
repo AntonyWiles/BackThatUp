@@ -63,6 +63,18 @@ fn alive(pid: u32) -> bool {
     }
 }
 
+/// `\\?\C:\p` -> `C:\p`, `\\?\UNC\server\share\p` -> `\\server\share\p`.
+fn plain_path(p: &Path) -> PathBuf {
+    let s = p.display().to_string();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
 fn same_file(a: &Path, b: &Path) -> bool {
     let c = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     c(a) == c(b)
@@ -100,7 +112,7 @@ pub fn start(store: &Store, file: &Path, version: u32, trace: Option<&Path>) -> 
         return Ok(r);
     }
     let file = std::fs::canonicalize(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let file = PathBuf::from(file.display().to_string().trim_start_matches(r"\\?\"));
+    let file = plain_path(&file);
     let d = dir(store);
     std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     let nanos = std::time::SystemTime::now()
@@ -263,5 +275,21 @@ pub fn serve(rec_path: &Path, file: &Path, version: u32, trace: Option<&Path>) -
             }
             Err(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn plain_paths() {
+        assert_eq!(plain_path(Path::new(r"\\?\C:\a\b.btu")), PathBuf::from(r"C:\a\b.btu"));
+        assert_eq!(
+            plain_path(Path::new(r"\\?\UNC\192.0.2.1\d$\t c.btu")),
+            PathBuf::from(r"\\192.0.2.1\d$\t c.btu")
+        );
+        assert_eq!(plain_path(Path::new(r"T:\x.btu")), PathBuf::from(r"T:\x.btu"));
     }
 }
