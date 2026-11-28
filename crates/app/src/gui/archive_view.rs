@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use btu_core::archive::{Archive, Version};
 use btu_core::browse::{Browser, Entry};
@@ -11,7 +12,7 @@ use btu_scan::human_bytes;
 use btu_jobs::newpart::DiskSpace;
 use egui::{self, Align2, Color32, FontId, RichText, Sense};
 
-use super::style::{self, ACCENT, ACCENT_BG, AMBER, MUTED, icon};
+use super::style::{self, ACCENT, ACCENT_BG, AMBER, GREEN, MUTED, icon};
 use super::{App, Done, PickTarget, now_secs, picker};
 
 const ROW_H: f32 = 22.0;
@@ -32,6 +33,9 @@ pub struct ArchiveView {
     /// The "Restore partition" panel, when open.
     pub whole: Option<Whole>,
     browser: Option<(u32, Browser)>,
+    /// Versions of this file mounted as drives, and when that was read.
+    pub mounts: Vec<crate::mount::Record>,
+    mounts_read: Option<Instant>,
 }
 
 impl ArchiveView {
@@ -49,6 +53,8 @@ impl ArchiveView {
             pick: String::new(),
             whole: None,
             browser: None,
+            mounts: Vec::new(),
+            mounts_read: None,
         };
         if let Some(id) = v.versions.first().map(|v| v.id) {
             v.select(id);
@@ -93,6 +99,23 @@ impl ArchiveView {
         self.entries = b.list(&self.cwd).map_err(|e| e.to_string());
     }
 
+    /// The drive version `id` is mounted on.
+    pub fn mounted(&self, id: u32) -> Option<&crate::mount::Record> {
+        self.mounts.iter().find(|r| r.version == id)
+    }
+
+    /// Read which versions are mounted, at most every two seconds.
+    fn read_mounts(&mut self, store: &btu_jobs::Store, now: bool) {
+        if now || self.mounts_read.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            self.mounts_read = Some(Instant::now());
+            let me = std::fs::canonicalize(&self.path).ok();
+            self.mounts = crate::mount::list(store)
+                .into_iter()
+                .filter(|r| std::fs::canonicalize(&r.file).ok() == me)
+                .collect();
+        }
+    }
+
     fn version(&self) -> Option<&Version> {
         let id = self.selected?;
         self.versions.iter().find(|v| v.id == id)
@@ -120,6 +143,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let Some(av) = app.restore.archive.as_mut() else {
         return;
     };
+    av.read_mounts(&app.store, false);
 
     // Middle: the backups in the file.
     let mut select = None;
@@ -208,6 +232,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                         style::SURFACE2,
                                     );
                                 }
+                                if let Some(m) = av.mounted(v.id) {
+                                    style::badge(ui, &style::label(icon::DRIVE, &m.letter), GREEN, style::SURFACE2);
+                                }
                             });
                         });
                         if r.clicked() {
@@ -234,6 +261,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     // Bottom: where to restore to.
     let mut restore: Option<String> = None;
     let mut toggle_whole = false;
+    let mut drive: Option<DriveAction> = None;
     egui::Panel::bottom("archive_restore_bar")
         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 8)))
         .show(ui, |ui| {
@@ -270,6 +298,28 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 {
                     toggle_whole = true;
                 }
+                ui.add_space(12.0);
+                match av.mounted(v.id) {
+                    Some(m) => {
+                        if ui.button(style::label(icon::OPEN_FOLDER, &format!("Open {}", m.letter))).clicked() {
+                            drive = Some(DriveAction::Open(m.letter.clone()));
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(style::label(icon::CLOSE, &format!("Unmount {}", m.letter))))
+                            .clicked()
+                        {
+                            drive = Some(DriveAction::Unmount(m.clone()));
+                        }
+                    }
+                    None => {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(style::label(icon::DRIVE, "Mount as drive")))
+                            .clicked()
+                        {
+                            drive = Some(DriveAction::Mount(v.id));
+                        }
+                    }
+                }
             });
             if let Some(p) = picker::inline(&mut app.picker, ui, PickTarget::RestoreTarget) {
                 app.restore.target = p;
@@ -290,6 +340,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
     if let Some(job) = whole_job {
         start_whole(app, ctx, job);
+        return;
+    }
+    if let Some(d) = drive {
+        drive_action(app, ctx, d);
         return;
     }
     if let Some(item) = restore {
@@ -530,6 +584,34 @@ pub fn check_file(app: &mut App, ctx: &egui::Context, path: PathBuf, full: bool)
         })();
         Done::Message(r)
     });
+}
+
+pub enum DriveAction {
+    Mount(u32),
+    Open(String),
+    Unmount(crate::mount::Record),
+}
+
+/// Mount the selected backup as a drive (Windows asks for administrator
+/// rights), open it, or unmount it.
+pub fn drive_action(app: &mut App, ctx: &egui::Context, d: DriveAction) {
+    let Some(av) = app.restore.archive.as_mut() else { return };
+    // Read the mounts again as soon as this is done.
+    av.mounts_read = None;
+    let path = av.path.clone();
+    let store = app.store.clone();
+    match d {
+        DriveAction::Open(letter) => super::restore::explore(format!("{letter}\\")),
+        DriveAction::Mount(id) => app.spawn(ctx, format!("Mounting backup #{id}"), None, move |_, _| {
+            Done::Message(crate::mount::start(&store, &path, id, None).map(|r| {
+                super::restore::explore(format!("{}\\", r.letter));
+                format!("Backup #{id} mounted on {}", r.letter)
+            }))
+        }),
+        DriveAction::Unmount(r) => app.spawn(ctx, format!("Unmounting {}", r.letter), None, move |_, _| {
+            Done::Message(crate::mount::stop(&r).map(|()| format!("Unmounted {}", r.letter)))
+        }),
+    }
 }
 
 /// Where a whole-partition restore goes.

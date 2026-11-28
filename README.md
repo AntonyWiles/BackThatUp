@@ -215,7 +215,20 @@ btu test-restore E:\Backups\repo        restore 50 random files and compare with
 btu forget E:\Backups\repo --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --prune
 btu prune E:\Backups\repo               free space no snapshot uses any more
 btu log E:\Backups\repo                 what recent backups, forgets and prunes did
+
+btu mount E:\Backups\pc.btu [--version N]   a partition backup as a read-only drive
+btu mounts                              mounted backups and their drive letters
+btu unmount F: | E:\Backups\pc.btu | all
 ```
+
+Mounting needs no driver: `btu` serves the backup as a read-only disk from a
+small iSCSI target on 127.0.0.1 (crates/mount), and the iSCSI initiator built
+into Windows attaches it. Windows mounts the backed-up file system itself, so
+everything (ACLs, streams, any file size) reads as it was. It needs
+administrator rights (Windows asks); an elevated background `btu mount-serve`
+keeps the drive attached until it is unmounted. A program holding the drive
+open (Task Manager does) stops the unmount and is named in the error. In the
+window: Restore, open a `.btu`, pick a backup, Mount as drive.
 
 Ignore rules (`--exclude`, or one per line in an `--exclude-file`) are
 case-insensitive: `name/` matches a folder anywhere, `*.ext` a name anywhere,

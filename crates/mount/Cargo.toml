@@ -1,0 +1,19 @@
+[package]
+name = "btu-mount"
+description = "Mount a partition backup as a read-only drive: a loopback iSCSI target the Windows initiator attaches"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3 = { version = "1.8.7", features = ["pure"] }
+btu-core = { path = "../core" }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_IscsiDisc",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Services",
+] }

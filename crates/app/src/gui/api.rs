@@ -213,7 +213,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "editor_save", "editor_cancel", "editor_delete",
             "tree_tick path= on=", "tree_open path= [open=] [files=]",
             "restore_open repo= (a folder, or a .btu backup file)", "restore_select index= (or id= in a .btu)", "restore_cd path=", "restore_pick path=",
-            "restore_target path=", "restore_start", "restore_image file= (a .btu backup to a .img file)", "restore_partition_panel on=", "test_restore", "verify full=",
+            "restore_target path=", "restore_start", "restore_image file= (a .btu backup to a .img file)", "restore_partition_panel on=", "restore_mount", "restore_unmount", "test_restore", "verify full=",
             "map_scan path=", "map_zoom path=[names...]", "map_tab tab=all|largest",
             "menu path= action=open|reveal|copy|map|skip|unskip", "menu job= action=run|edit|toggle|open_dest", "menu_items path=",
             "clean_scan", "clean_select id= on=", "clean_delete confirm=true",
@@ -466,6 +466,18 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             Ok(json!("writing (use wait)"))
         }
         "restore_image" => Err("open a .btu backup file first".into()),
+        "restore_mount" | "restore_unmount" => {
+            let av = app.restore.archive.as_mut().ok_or("open a .btu backup file first")?;
+            let id = av.selected.ok_or("select a backup first")?;
+            let action = match (cmd, av.mounted(id)) {
+                ("restore_mount", None) => archive_view::DriveAction::Mount(id),
+                ("restore_mount", Some(r)) => return Ok(json!(r.letter)),
+                (_, Some(r)) => archive_view::DriveAction::Unmount(r.clone()),
+                (_, None) => return Err(format!("backup #{id} is not mounted")),
+            };
+            archive_view::drive_action(app, ctx, action);
+            Ok(json!("started (use wait)"))
+        }
         "restore_partition_panel" => {
             let av = app.restore.archive.as_mut().ok_or("open a .btu backup file first")?;
             let on = body.get("on").and_then(Value::as_bool).unwrap_or(true);
@@ -782,6 +794,7 @@ fn state(app: &App) -> Value {
             "versions": a.versions.iter().map(|v| json!({
                 "id": v.id, "full": v.full, "time": btu_core::time::format(v.time),
                 "data_bytes": v.data_bytes, "added_bytes": v.added_bytes, "source": v.partition.mount,
+                "mounted": a.mounted(v.id).map(|m| m.letter.clone()),
             })).collect::<Vec<_>>(),
             "selected": a.selected,
             "cwd": a.cwd,

@@ -168,9 +168,11 @@ dependencies = [
 name = "btu"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "btu-clean",
  "btu-core",
  "btu-jobs",
+ "btu-mount",
  "btu-scan",
  "btu-vss",
  "egui",
@@ -213,6 +215,15 @@ dependencies = [
  "btu-vss",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "btu-mount"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "btu-core",
  "windows-sys 0.61.2",
 ]
 

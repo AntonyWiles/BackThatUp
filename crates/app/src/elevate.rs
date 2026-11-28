@@ -74,7 +74,16 @@ pub fn relaunch_elevated(args: &[String]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("could not find this program's file: {e}"))?;
     let mut args = args.to_vec();
     args.extend(net_drive_args());
-    run_as_admin(&exe, &args)
+    run_as_admin(&exe, &args, 1)
+}
+
+/// Start this program as administrator with `args`, with no window
+/// (Windows asks the user first). Ok: it started.
+pub fn start_elevated_hidden(args: &[String]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("could not find this program's file: {e}"))?;
+    let mut args = args.to_vec();
+    args.extend(net_drive_args());
+    run_as_admin(&exe, &args, 0)
 }
 
 /// The elevated copy runs in its own logon session and can't see drives
@@ -155,7 +164,7 @@ pub fn drives_mapped() -> bool {
     MAPPED.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
-fn run_as_admin(exe: &Path, args: &[String]) -> Result<(), String> {
+fn run_as_admin(exe: &Path, args: &[String], show: i32) -> Result<(), String> {
     let params = args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
     let verb = wide("runas");
     let file = wide(exe);
@@ -169,7 +178,7 @@ fn run_as_admin(exe: &Path, args: &[String]) -> Result<(), String> {
     info.lpFile = file.as_ptr();
     info.lpParameters = params.as_ptr();
     info.lpDirectory = dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
-    info.nShow = 1; // SW_SHOWNORMAL
+    info.nShow = show; // SW_SHOWNORMAL (1) or SW_HIDE (0)
     // SAFETY: every string pointer in `info` outlives the call.
     if unsafe { ShellExecuteExW(&mut info) } != 0 {
         return Ok(());

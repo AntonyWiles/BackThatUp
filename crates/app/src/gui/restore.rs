@@ -86,7 +86,7 @@ impl View {
     }
 }
 
-fn explore(path: impl AsRef<std::ffi::OsStr>) {
+pub(super) fn explore(path: impl AsRef<std::ffi::OsStr>) {
     if std::env::var_os("BTU_NO_SHELL").is_none() {
         let _ = std::process::Command::new("explorer").arg(path).spawn();
     }

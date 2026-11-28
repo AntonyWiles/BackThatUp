@@ -4,6 +4,7 @@
 mod applog;
 mod elevate;
 mod gui;
+mod mount;
 mod service;
 mod settings;
 
@@ -58,6 +59,10 @@ BACK UP:
         --no-default-excludes       Don't add default Windows exclusions (pagefile.sys,
                                     hiberfil.sys, swapfile.sys, System Volume Information,
                                     $Recycle.Bin)
+    mount <file.btu> [--version N]  Show a partition backup (default: the newest) as a
+                                    read-only drive. Asks for administrator rights
+    unmount <E:|file.btu|all>       Detach mounted backups
+    mounts                          List mounted backups
     snapshots <repo>                List snapshots and when each source was last backed up
     ls <repo> <snapshot> [path]     List files in a snapshot (or partition image details)
     restore <repo> <snapshot> <target> [--only path] [--to-partition --force]
@@ -259,6 +264,24 @@ fn main() -> ExitCode {
             &["--all-sectors", "--no-default-excludes", "--full"],
         )
         .and_then(|a| cmd_partition_backup(&a)),
+        "mount" => Args::parse(rest, &["--version", "--trace"], &[]).and_then(|a| cmd_mount(&store, &a)),
+        "mount-serve" => Args::parse(rest, &["--record", "--version", "--trace"], &[]).and_then(|a| {
+            hide_own_console();
+            let p = a.positional(1, 0, "mount-serve --record R --version N <file.btu>")?;
+            let rec = a.opt("--record").ok_or("--record is needed")?;
+            let v = a.num("--version")?.ok_or("--version is needed")?;
+            mount::serve(Path::new(rec), Path::new(&p[0]), v, a.opt("--trace").map(Path::new))
+        }),
+        "unmount" => Args::parse(rest, &[], &[]).and_then(|a| cmd_unmount(&store, &a)),
+        "mounts" => Args::parse(rest, &[], &[]).map(|_| {
+            let all = mount::list(&store);
+            if all.is_empty() {
+                println!("No backups are mounted.");
+            }
+            for r in all {
+                println!("{}  {} #{}", r.letter, r.file.display(), r.version);
+            }
+        }),
         "snapshots" => Args::parse(rest, &[], &[]).and_then(|a| cmd_snapshots(&a)),
         "ls" => Args::parse(rest, &[], &[]).and_then(|a| cmd_ls(&a)),
         "restore" => {
@@ -1904,6 +1927,46 @@ fn cmd_mirror(a: &Args) -> Result<(), String> {
         println!("  {e}");
     }
     Ok(())
+}
+
+fn cmd_mount(store: &Store, a: &Args) -> Result<(), String> {
+    let p = a.positional(1, 0, "mount <file.btu> [--version N]")?;
+    let file = PathBuf::from(&p[0]);
+    let archive = btu_core::archive::Archive::open(&file).map_err(|e| e.to_string())?;
+    let version = match a.num("--version")? {
+        Some(v) => archive.version(v).map_err(|e| e.to_string())?.id,
+        None => archive.latest().ok_or("the backup file has no backups yet")?.id,
+    };
+    drop(archive);
+    let r = mount::start(store, &file, version, a.opt("--trace").map(Path::new))?;
+    println!("Mounted backup #{version} of {} on {} (read-only)", file.display(), r.letter);
+    Ok(())
+}
+
+fn cmd_unmount(store: &Store, a: &Args) -> Result<(), String> {
+    let p = a.positional(1, 0, "unmount <E:|file.btu|all>")?;
+    let what = p[0].trim().trim_end_matches('\\');
+    let all = mount::list(store);
+    let pick: Vec<_> = all
+        .into_iter()
+        .filter(|r| {
+            what.eq_ignore_ascii_case("all")
+                || r.letter.eq_ignore_ascii_case(what)
+                || r.letter.eq_ignore_ascii_case(&format!("{what}:"))
+                || std::fs::canonicalize(what).ok() == std::fs::canonicalize(&r.file).ok()
+        })
+        .collect();
+    if pick.is_empty() {
+        return Err(format!("no mounted backup matches '{what}'"));
+    }
+    let mut errors = Vec::new();
+    for r in pick {
+        match mount::stop(&r) {
+            Ok(()) => println!("Unmounted {} ({} #{})", r.letter, r.file.display(), r.version),
+            Err(e) => errors.push(e),
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
 
 fn cmd_agent(store: &Store) -> Result<(), String> {
