@@ -121,6 +121,87 @@ impl ClusterBitmap {
         }
         zeroed
     }
+
+    /// Bytes of `[start, end)` in allocated clusters or before the file area.
+    pub fn allocated_bytes(&self, start: u64, end: u64) -> u64 {
+        if end <= start {
+            return 0;
+        }
+        if self.cluster_size == 0 {
+            return end - start;
+        }
+        let fao = self.file_area_offset;
+        let cs = self.cluster_size;
+        let mut n = 0;
+        let mut s = start;
+        if s < fao {
+            let e = end.min(fao);
+            n += e - s;
+            s = e;
+        }
+        if s >= end {
+            return n;
+        }
+        let first = (s - fao) / cs;
+        let last = (end - 1 - fao) / cs;
+        n += self.count_allocated(first, last + 1) * cs;
+        // Take off the parts of the end clusters outside the range.
+        let head = s - (fao + first * cs);
+        if head > 0 && self.is_allocated(first) {
+            n -= head;
+        }
+        let tail = fao + (last + 1) * cs - end;
+        if tail > 0 && self.is_allocated(last) {
+            n -= tail;
+        }
+        n
+    }
+
+    /// Allocated clusters in `[a, b)`.
+    fn count_allocated(&self, a: u64, b: u64) -> u64 {
+        let in_map = b.min(self.total_clusters);
+        // Clusters past the bitmap count as allocated.
+        let mut n = b.saturating_sub(self.total_clusters.max(a));
+        let mut c = a;
+        while c < in_map && !c.is_multiple_of(8) {
+            n += self.is_allocated(c) as u64;
+            c += 1;
+        }
+        while c + 8 <= in_map {
+            n += self.bits.get((c / 8) as usize).map_or(8, |b| b.count_ones() as u64);
+            c += 8;
+        }
+        while c < in_map {
+            n += self.is_allocated(c) as u64;
+            c += 1;
+        }
+        n
+    }
+}
+
+/// Bytes of `[start, end)` an image keeps: allocated (per `bitmap`, or all
+/// without one) and outside `excluded` (merged, see [`merge_ranges`]).
+pub fn kept_bytes(bitmap: Option<&ClusterBitmap>, excluded: &[(u64, u64)], start: u64, end: u64) -> u64 {
+    let alloc = |s: u64, e: u64| bitmap.map_or(e.saturating_sub(s), |bm| bm.allocated_bytes(s, e));
+    let mut n = alloc(start, end);
+    let i = excluded.partition_point(|&(_, re)| re <= start);
+    for &(rs, re) in &excluded[i..] {
+        if rs >= end {
+            break;
+        }
+        n -= alloc(rs.max(start), re.min(end));
+    }
+    n
+}
+
+/// Bytes of `[start, end)` inside `excluded` (merged).
+fn excluded_overlap(excluded: &[(u64, u64)], start: u64, end: u64) -> u64 {
+    let i = excluded.partition_point(|&(_, re)| re <= start);
+    excluded[i..]
+        .iter()
+        .take_while(|&&(rs, _)| rs < end)
+        .map(|&(rs, re)| re.min(end).saturating_sub(rs.max(start)))
+        .sum()
 }
 
 /// Statistics from a raw partition image backup.
@@ -142,6 +223,10 @@ pub struct ImageStats {
 pub struct ImageProgress<'a> {
     pub offset: u64,
     pub total: u64,
+    /// Data to back up handled so far: allocated, not excluded.
+    pub done: u64,
+    /// All the data to back up: `total` less free space and exclusions.
+    pub data_total: u64,
     pub stats: &'a ImageStats,
 }
 
@@ -445,18 +530,25 @@ pub(crate) fn scan_blocks<R: Read + Seek>(
     let mut need_seek = true;
     let mut offset = 0u64;
     let mut buf = vec![0u8; block_size as usize];
+    let bitmap = bitmap.filter(|_| opts.used_clusters_only);
+    let data_total = kept_bytes(bitmap, excluded, 0, total);
+    let mut done = 0u64;
 
     while offset < total {
         let len = (total - offset).min(block_size) as usize;
+        let end = offset + len as u64;
+        let kept = kept_bytes(bitmap, excluded, offset, end);
 
-        if opts.used_clusters_only
-            && let Some(bm) = bitmap
-            && !bm.any_allocated(offset, len as u64)
-        {
-            stats.unallocated_bytes += len as u64;
+        // Nothing to keep (free space, excluded files): not read at all.
+        if kept == 0 {
+            let alloc = bitmap.map_or(len as u64, |bm| bm.allocated_bytes(offset, end));
+            stats.unallocated_bytes += len as u64 - alloc;
+            if alloc > 0 {
+                stats.excluded_bytes += excluded_overlap(excluded, offset, end);
+            }
             need_seek = true;
-            offset += len as u64;
-            progress(&ImageProgress { offset, total, stats });
+            offset = end;
+            progress(&ImageProgress { offset, total, done, data_total, stats });
             continue;
         }
 
@@ -471,9 +563,7 @@ pub(crate) fn scan_blocks<R: Read + Seek>(
         read_full(reader, slice).map_err(|e| Error::io(Path::new(&opts.partition.mount), e))?;
         stats.bytes_read += len as u64;
 
-        if opts.used_clusters_only
-            && let Some(bm) = bitmap
-        {
+        if let Some(bm) = bitmap {
             stats.unallocated_bytes += bm.zero_unallocated(offset, slice);
         }
 
@@ -488,8 +578,9 @@ pub(crate) fn scan_blocks<R: Read + Seek>(
             stats.blocks_stored += 1;
         }
 
-        offset += len as u64;
-        progress(&ImageProgress { offset, total, stats });
+        offset = end;
+        done += kept;
+        progress(&ImageProgress { offset, total, done, data_total, stats });
     }
     Ok(())
 }
@@ -1343,6 +1434,90 @@ mod tests {
         assert!(block[4096..8192].iter().all(|&b| b == 0));
         assert!(block[8192..12288].iter().all(|&b| b == 0xFF));
         assert!(block[12288..16384].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn counts_allocated_and_kept_bytes() {
+        // 20 clusters of 4 KiB after a 1 KiB pre-file area; clusters 0, 2, 5,
+        // 8..16 allocated; 16..20 past the bitmap count as allocated.
+        let bm = ClusterBitmap {
+            total_clusters: 16,
+            cluster_size: 4096,
+            file_area_offset: 1024,
+            bits: vec![0b0010_0101, 0xFF],
+        };
+        let at = |c: u64| 1024 + c * 4096;
+        assert_eq!(bm.allocated_bytes(0, 1024), 1024);
+        assert_eq!(bm.allocated_bytes(0, at(1)), 1024 + 4096);
+        assert_eq!(bm.allocated_bytes(at(1), at(2)), 0);
+        // Half of cluster 0, all of 1 and 2, a quarter of 3.
+        assert_eq!(bm.allocated_bytes(at(0) + 2048, at(3) + 1024), 2048 + 4096);
+        assert_eq!(bm.allocated_bytes(at(0), at(16)), 11 * 4096);
+        assert_eq!(bm.allocated_bytes(at(0), at(20)), 15 * 4096);
+        // Matches a cluster-by-cluster count everywhere.
+        for s in (0..at(20)).step_by(1500) {
+            for e in (s..at(20)).step_by(2300) {
+                let slow: u64 = (s..e)
+                    .filter(|&b| b < 1024 || bm.is_allocated((b - 1024) / 4096))
+                    .count() as u64;
+                assert_eq!(bm.allocated_bytes(s, e), slow, "[{s}, {e})");
+            }
+        }
+
+        // Excluding cluster 2 and the free cluster 3 takes off only cluster 2.
+        let ex = vec![(at(2), at(4))];
+        assert_eq!(kept_bytes(Some(&bm), &ex, 0, at(20)), 1024 + 14 * 4096);
+        assert_eq!(kept_bytes(Some(&bm), &ex, at(2), at(4)), 0);
+        assert_eq!(kept_bytes(None, &ex, 0, at(20)), at(20) - 2 * 4096);
+    }
+
+    #[test]
+    fn fully_excluded_blocks_are_not_read() {
+        // Four 64 KiB blocks, all allocated; block 1 is one excluded file and
+        // block 2 is half excluded.
+        let block_size = 64 * 1024u32;
+        let total = 4 * block_size as u64;
+        let disk = vec![0x5Au8; total as usize];
+        let bm = ClusterBitmap {
+            total_clusters: 64,
+            cluster_size: 4096,
+            file_area_offset: 0,
+            bits: vec![0xFF; 8],
+        };
+        let excluded = vec![(65536, 131072), (131072, 163840)];
+        let opts = ImageOptions {
+            partition: PartitionInfo { mount: "X:\\".into(), size: total, ..Default::default() },
+            total_bytes: total,
+            block_size,
+            used_clusters_only: true,
+            vss: false,
+            taken_ns: None,
+            ignore: Ignore::new(),
+            excluded_files: 2,
+            errors: Vec::new(),
+        };
+        let excluded = merge_ranges(excluded);
+        let mut stats = ImageStats::default();
+        let mut seen = Vec::new();
+        let mut stored = Vec::new();
+        scan_blocks(
+            &mut Cursor::new(&disk),
+            Some(&bm),
+            &excluded,
+            &opts,
+            &mut stats,
+            &mut |p| seen.push((p.done, p.data_total)),
+            &mut |off, _| {
+                stored.push(off);
+                Ok(0)
+            },
+        )
+        .unwrap();
+        assert_eq!(stats.bytes_read, 3 * 65536);
+        assert_eq!(stats.excluded_bytes, 65536 + 32768);
+        assert_eq!(stored, vec![0, 131072, 196608]);
+        let data = total - 65536 - 32768;
+        assert_eq!(seen, vec![(65536, data), (65536, data), (98304, data), (data, data)]);
     }
 
     #[test]

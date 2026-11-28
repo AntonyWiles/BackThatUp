@@ -653,15 +653,15 @@ fn cmd_partition_backup(a: &Args) -> Result<(), String> {
         full,
         &mut |pr| {
             status.show(|| {
-                let pct = if pr.total > 0 {
-                    (pr.offset as f64 * 100.0 / pr.total as f64).min(100.0)
+                let pct = if pr.data_total > 0 {
+                    (pr.done as f64 * 100.0 / pr.data_total as f64).min(100.0)
                 } else {
                     0.0
                 };
                 format!(
                     "{kind}: {pct:.0}%  {} / {}  {} written",
-                    human_bytes(pr.offset),
-                    human_bytes(pr.total),
+                    human_bytes(pr.done),
+                    human_bytes(pr.data_total),
                     human_bytes(pr.stats.bytes_stored)
                 )
             })

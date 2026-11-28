@@ -598,15 +598,15 @@ fn run_partition(
         job.compression.unwrap_or(Compression::DEFAULT),
         full,
         &mut |p| {
-            let pct = if p.total > 0 {
-                (p.offset as f64 * 100.0 / p.total as f64).min(100.0)
+            let pct = if p.data_total > 0 {
+                (p.done as f64 * 100.0 / p.data_total as f64).min(100.0)
             } else {
                 0.0
             };
             progress(&format!(
                 "{kind}: {pct:.0}% ({} / {})  {} written",
-                btu_core_human(p.offset),
-                btu_core_human(p.total),
+                btu_core_human(p.done),
+                btu_core_human(p.data_total),
                 btu_core_human(p.stats.bytes_stored)
             ));
         },
