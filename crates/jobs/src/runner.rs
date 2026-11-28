@@ -44,6 +44,85 @@ pub fn run_job(store: &Store, job: &Job, progress: Progress) -> RunRecord {
     rec
 }
 
+/// Exit code a job process is killed with by Stop (ERROR_CANCELLED).
+pub const STOPPED_CODE: u32 = 1223;
+
+static CHILD_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static CHILDREN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// From now on, `run_job_isolated` runs each job in its own `exe run`
+/// process, so it can be killed outright.
+pub fn use_child_process(exe: PathBuf) {
+    let _ = CHILD_EXE.set(exe);
+}
+
+/// Job processes started by this process that are still running.
+pub fn children_running() -> usize {
+    CHILDREN.load(Ordering::Relaxed)
+}
+
+/// Like `run_job`, but in a child process when `use_child_process` was
+/// called. A killed child is recorded as stopped.
+pub fn run_job_isolated(store: &Store, job: &Job, progress: Progress) -> RunRecord {
+    let Some(exe) = CHILD_EXE.get() else {
+        return run_job(store, job, progress);
+    };
+    use std::io::BufRead;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let started = now();
+    let fail = |summary: String| {
+        let rec = RunRecord {
+            started,
+            finished: now(),
+            ok: false,
+            summary,
+            sources: job.sources.clone(),
+            ..Default::default()
+        };
+        let _ = store.record(&job.name, rec.clone());
+        rec
+    };
+    let child = Command::new(exe)
+        .arg("--no-elevate")
+        .arg("--config")
+        .arg(&store.config_path)
+        .args(["run", &job.name, "--progress"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => return fail(format!("could not start the job process: {e}")),
+    };
+    CHILDREN.fetch_add(1, Ordering::Relaxed);
+    let mut rec: Option<RunRecord> = None;
+    if let Some(out) = child.stdout.take() {
+        for line in std::io::BufReader::new(out).lines() {
+            let Ok(line) = line else { break };
+            if let Some(m) = line.strip_prefix("P ") {
+                progress(m);
+            } else if let Some(j) = line.strip_prefix("R ") {
+                rec = serde_json::from_str(j).ok();
+            }
+        }
+    }
+    let status = child.wait();
+    CHILDREN.fetch_sub(1, Ordering::Relaxed);
+    let code = status.ok().and_then(|s| s.code());
+    match rec {
+        Some(r) => r,
+        None if code == Some(STOPPED_CODE as i32) => fail("Stopped".into()),
+        None => fail(format!(
+            "the job process ended without a result (exit code {})",
+            code.map_or("none".into(), |c| c.to_string())
+        )),
+    }
+}
+
 /// What a run that didn't fail produced.
 struct Outcome {
     summary: String,
@@ -852,7 +931,7 @@ fn drain(rx: &Receiver<String>) {
 }
 
 fn run_logged(store: &Store, job: &Job, log: &mut dyn FnMut(&str)) {
-    let rec = run_job(store, job, &mut |_| {});
+    let rec = run_job_isolated(store, job, &mut |_| {});
     log(&format!(
         "'{}' {} in {}s: {}",
         job.name,

@@ -581,16 +581,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             app.set_agent(on);
             Ok(json!({ "agent": on }))
         }
-        "cancel" => match &app.task {
-            Some(t) => {
-                t.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                if let Some(sp) = &t.scan {
-                    sp.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                Ok(json!("cancel requested"))
-            }
-            None => Ok(json!("nothing running")),
-        },
+        "cancel" | "stop" => Ok(json!(app.stop_all())),
         "pointer_click" => {
             // A real click, in points, through egui's input: for checking
             // menus and other things only the mouse reaches.

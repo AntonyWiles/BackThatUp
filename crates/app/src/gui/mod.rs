@@ -333,6 +333,7 @@ impl App {
         } else {
             format!("Running {} jobs", jobs.len())
         };
+        use_child_jobs();
         self.spawn(ctx, title, None, move |set, cancel| {
             let mut lines = Vec::new();
             let mut all_ok = true;
@@ -340,7 +341,13 @@ impl App {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let rec = runner::run_job(&store, j, &mut |m| set(format!("{}: {m}", j.name)));
+                let rec =
+                    runner::run_job_isolated(&store, j, &mut |m| set(format!("{}: {m}", j.name)));
+                if cancel.load(Ordering::Relaxed) {
+                    lines.push(format!("STOPPED '{}'", j.name));
+                    all_ok = false;
+                    break;
+                }
                 // Missing files are worth a red toast even though the run
                 // itself counts as ok.
                 all_ok &= rec.ok && rec.unreadable == 0;
@@ -360,6 +367,35 @@ impl App {
             let text = lines.join("\n");
             Done::Message(if all_ok { Ok(text) } else { Err(text) })
         });
+    }
+}
+
+/// Run jobs in their own processes from now on, so Stop can kill them.
+fn use_child_jobs() {
+    if let Ok(exe) = std::env::current_exe() {
+        runner::use_child_process(exe);
+    }
+}
+
+impl App {
+    /// Stop everything now: cancel the task and kill every other btu process.
+    pub fn stop_all(&mut self) -> String {
+        if let Some(t) = &self.task {
+            t.cancel.store(true, Ordering::Relaxed);
+            if let Some(sp) = &t.scan {
+                sp.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        let (killed, failed) = crate::kill::all_others();
+        let msg = if failed > 0 {
+            format!("Stopped: {killed} killed, {failed} could not be killed (run as administrator)")
+        } else {
+            format!("Stopped: {killed} killed")
+        };
+        if self.task.is_none() {
+            self.toast(msg.clone(), failed == 0);
+        }
+        msg
     }
 }
 
@@ -488,17 +524,24 @@ impl App {
 
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
+                let children = runner::children_running();
+                if self.task.is_some() || children > 0 {
+                    // Fixed at the left edge, before any text that changes.
+                    let stop = egui::Button::new(RichText::new("■ STOP").strong().color(Color32::WHITE))
+                        .fill(RED)
+                        .min_size(egui::vec2(110.0, 26.0));
+                    if ui.add(stop).clicked() {
+                        self.stop_all();
+                    }
+                }
                 if let Some(t) = &self.task {
                     busy_marker(ui);
                     let s = t.status.lock().expect("status lock").clone();
                     ui.label(format!("{} ({}s)", t.title, t.started.elapsed().as_secs()));
-                    ui.weak(s);
-                    if ui.button("Cancel").clicked() {
-                        t.cancel.store(true, Ordering::Relaxed);
-                        if let Some(sp) = &t.scan {
-                            sp.cancel.store(true, Ordering::Relaxed);
-                        }
-                    }
+                    ui.add(egui::Label::new(RichText::new(s).weak()).truncate());
+                } else if children > 0 {
+                    busy_marker(ui);
+                    ui.label(format!("Running {children} job(s)"));
                 } else if let Some((msg, ok, at)) = &self.toast {
                     let color = if *ok {
                         Color32::from_rgb(70, 170, 90)
@@ -859,6 +902,7 @@ impl App {
                 );
                 return;
             };
+            use_child_jobs();
             let stop = Arc::new(AtomicBool::new(false));
             let lines = Arc::new(Mutex::new(Vec::new()));
             let (st, ln, store) = (stop.clone(), lines.clone(), self.store.clone());

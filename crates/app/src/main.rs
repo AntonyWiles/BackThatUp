@@ -4,6 +4,7 @@
 mod applog;
 mod elevate;
 mod gui;
+mod kill;
 mod service;
 mod settings;
 
@@ -284,7 +285,7 @@ fn main() -> ExitCode {
         "log" => Args::parse(rest, &["--lines"], &[]).and_then(|a| cmd_log(&a)),
         "job" => cmd_job(&store, rest),
         "skip" => cmd_skip(&store, rest),
-        "run" => Args::parse(rest, &[], &["--due", "--all"]).and_then(|a| cmd_run(&store, &a)),
+        "run" => Args::parse(rest, &[], &["--due", "--all", "--progress"]).and_then(|a| cmd_run(&store, &a)),
         "mirror" => Args::parse(
             rest,
             &["--exclude", "--exclude-file", "--max-size"],
@@ -1901,6 +1902,25 @@ fn cmd_run(store: &Store, a: &Args) -> Result<(), String> {
     };
     if jobs.is_empty() {
         println!("Nothing to run.");
+        return Ok(());
+    }
+    if a.flag("--progress") {
+        // Machine-readable, for the window: "P <status>" lines, then
+        // "R <record json>" per job.
+        let mut last = Instant::now() - Duration::from_secs(1);
+        for job in &jobs {
+            let rec = runner::run_job(store, job, &mut |m| {
+                if last.elapsed() >= Duration::from_millis(100) {
+                    last = Instant::now();
+                    let mut o = std::io::stdout().lock();
+                    let _ = writeln!(o, "P {}", m.replace(['\r', '\n'], " "));
+                    let _ = o.flush();
+                }
+            });
+            let mut o = std::io::stdout().lock();
+            let _ = writeln!(o, "R {}", serde_json::to_string(&rec).unwrap_or_default());
+            let _ = o.flush();
+        }
         return Ok(());
     }
     let mut failed = 0;
