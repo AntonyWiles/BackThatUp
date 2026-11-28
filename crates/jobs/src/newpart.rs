@@ -1,0 +1,285 @@
+//! Restore a whole partition backup onto a disk: into free space as a new
+//! partition (smaller or larger than the original), or over an existing
+//! partition. Disk layout changes go through Windows' Storage cmdlets
+//! (New-Partition, Resize-Partition), so Windows places, shrinks and
+//! labels partitions the way Disk Management would.
+
+use std::path::Path;
+use std::process::Command;
+
+use btu_core::archive::{Archive, Version};
+use btu_core::partition::{self, RestoreImageStats};
+use serde::Deserialize;
+
+/// A disk and the largest free stretch on it.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct DiskSpace {
+    pub number: u32,
+    pub name: String,
+    pub size: u64,
+    /// Largest unallocated extent, bytes.
+    pub free: u64,
+    /// GPT, MBR or RAW.
+    pub style: String,
+    pub bus: String,
+    /// Holds the running Windows (boot or system partition).
+    pub system: bool,
+    pub readonly: bool,
+    pub offline: bool,
+}
+
+const MIB: u64 = 1 << 20;
+
+fn powershell(script: &str) -> Result<String, String> {
+    let full = format!("$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; {script}");
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &full])
+        .output()
+        .map_err(|e| format!("could not run PowerShell: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let first = err
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("PowerShell failed");
+        Err(first.trim_start_matches("New-Partition : ").trim_start_matches("Resize-Partition : ").to_string())
+    }
+}
+
+/// Every disk, with its largest free extent.
+pub fn disks() -> Result<Vec<DiskSpace>, String> {
+    let json = powershell(
+        "ConvertTo-Json -Compress -InputObject @(Get-Disk | Sort-Object Number | ForEach-Object { \
+           [pscustomobject]@{ number = [uint32]$_.Number; name = [string]$_.FriendlyName; \
+             size = [uint64]$_.Size; free = [uint64]$_.LargestFreeExtent; \
+             style = [string]$_.PartitionStyle; bus = [string]$_.BusType; \
+             system = [bool]($_.IsBoot -or $_.IsSystem); readonly = [bool]$_.IsReadOnly; \
+             offline = [bool]$_.IsOffline } })",
+    )?;
+    serde_json::from_str(&json).map_err(|e| format!("reading the disk list: {e} ({json})"))
+}
+
+/// A partition this module made.
+#[derive(Debug, Clone, Deserialize)]
+struct Made {
+    number: u32,
+    size: u64,
+    #[serde(default)]
+    paths: Vec<String>,
+}
+
+impl Made {
+    /// `\\?\Volume{...}` (no trailing `\`).
+    fn volume(&self) -> Result<String, String> {
+        self.paths
+            .iter()
+            .find(|p| p.starts_with(r"\\?\Volume{"))
+            .map(|p| p.trim_end_matches('\\').to_string())
+            .ok_or_else(|| "Windows gave the new partition no volume".into())
+    }
+}
+
+fn create(disk: u32, size: u64, gpt_type: &str) -> Result<Made, String> {
+    let ty = if gpt_type.is_empty() {
+        String::new()
+    } else {
+        format!(" -GptType '{{{}}}'", gpt_type.trim_matches(['{', '}']))
+    };
+    let json = powershell(&format!(
+        "$p = New-Partition -DiskNumber {disk} -Size {size}{ty}; \
+         $p = Get-Partition -DiskNumber {disk} -PartitionNumber $p.PartitionNumber; \
+         [pscustomobject]@{{ number = [uint32]$p.PartitionNumber; size = [uint64]$p.Size; \
+           paths = @($p.AccessPaths) }} | ConvertTo-Json -Compress"
+    ))?;
+    serde_json::from_str(&json).map_err(|e| format!("reading the new partition: {e} ({json})"))
+}
+
+/// Smallest and largest size Windows can resize the partition to.
+fn supported(disk: u32, part: u32) -> Result<(u64, u64), String> {
+    let out = powershell(&format!(
+        "$s = Get-PartitionSupportedSize -DiskNumber {disk} -PartitionNumber {part}; \"$($s.SizeMin) $($s.SizeMax)\""
+    ))?;
+    let mut it = out.split_whitespace().map(str::parse::<u64>);
+    match (it.next(), it.next()) {
+        (Some(Ok(a)), Some(Ok(b))) => Ok((a, b)),
+        _ => Err(format!("reading the supported sizes: {out}")),
+    }
+}
+
+fn resize(disk: u32, part: u32, size: u64) -> Result<(), String> {
+    powershell(&format!("Resize-Partition -DiskNumber {disk} -PartitionNumber {part} -Size {size}")).map(|_| ())
+}
+
+fn assign_letter(disk: u32, part: u32) -> Result<String, String> {
+    let out = powershell(&format!(
+        "Add-PartitionAccessPath -DiskNumber {disk} -PartitionNumber {part} -AssignDriveLetter; \
+         (Get-Partition -DiskNumber {disk} -PartitionNumber {part}).DriveLetter"
+    ))?;
+    Ok(out.trim().chars().next().filter(char::is_ascii_alphabetic).map(|c| format!("{c}:\\")).unwrap_or_default())
+}
+
+fn remove(disk: u32, part: u32) {
+    let _ = powershell(&format!(
+        "Remove-Partition -DiskNumber {disk} -PartitionNumber {part} -Confirm:$false"
+    ));
+}
+
+fn round_up(n: u64) -> u64 {
+    n.div_ceil(MIB) * MIB
+}
+
+/// The size range a new partition for `v` can have on a disk with `free`
+/// bytes free: from about the data in it (Windows decides the exact
+/// minimum after restoring) to all the free space. `None` when even a
+/// same-size restore doesn't fit (shrinking needs room for the full size
+/// first).
+pub fn size_range(v: &Version, free: u64) -> Option<(u64, u64)> {
+    let full = round_up(v.total_bytes);
+    if free < full {
+        return None;
+    }
+    let min = round_up(v.data_bytes + v.data_bytes / 10).max(64 * MIB).min(full);
+    Some((min, free / MIB * MIB))
+}
+
+/// Restore version `id` of the backup file `path` as a new partition of
+/// `size` bytes on disk `disk`. Larger than the original: the filesystem
+/// is grown to fill it. Smaller: restored at full size, then shrunk by
+/// Windows. Returns the new partition's drive letter (or volume path).
+pub fn restore_to_new_partition(
+    path: &Path,
+    id: u32,
+    disk: u32,
+    size: u64,
+    progress: &mut dyn FnMut(&str),
+) -> Result<String, String> {
+    let a = Archive::open(path).map_err(|e| e.to_string())?;
+    let v = a.version(id).map_err(|e| e.to_string())?.clone();
+    let d = disks()?
+        .into_iter()
+        .find(|d| d.number == disk)
+        .ok_or_else(|| format!("there is no disk {disk}"))?;
+    if d.readonly || d.offline {
+        return Err(format!("disk {disk} is read-only or offline"));
+    }
+    let size = round_up(size);
+    let full = round_up(v.total_bytes);
+    let make = size.max(full);
+    if d.free < make {
+        return Err(format!(
+            "disk {disk} has {} free in one piece; this needs {}",
+            btu_scan::human_bytes(d.free),
+            btu_scan::human_bytes(make)
+        ));
+    }
+    let gpt_type = if d.style.eq_ignore_ascii_case("GPT") { v.partition.partition_type.as_str() } else { "" };
+
+    progress(&format!("creating a {} partition on disk {disk}", btu_scan::human_bytes(make)));
+    let made = create(disk, make, gpt_type)?;
+    let r = (|| -> Result<String, String> {
+        let vol = made.volume()?;
+        let mut src = a.reader(id).map_err(|e| e.to_string())?;
+        write_all(&mut src, &vol, progress)?;
+        if make > full {
+            progress("growing the filesystem to fill the partition");
+            partition::extend_filesystem(&vol).map_err(|e| e.to_string())?;
+        }
+        if size < make {
+            progress(&format!("shrinking to {}", btu_scan::human_bytes(size)));
+            let shrunk = supported(disk, made.number).and_then(|(min, _)| {
+                if size < min {
+                    Err(format!("Windows can shrink it to {} at the least", btu_scan::human_bytes(min)))
+                } else {
+                    resize(disk, made.number, size)
+                }
+            });
+            if let Err(e) = shrunk {
+                // The restore itself worked: keep it, at full size.
+                let at = assign_letter(disk, made.number).unwrap_or_default();
+                let at = if at.is_empty() { vol } else { at };
+                return Err(format!("restored to {at} at {}, but not shrunk: {e}", btu_scan::human_bytes(made.size)));
+            }
+        }
+        progress("assigning a drive letter");
+        let letter = assign_letter(disk, made.number).unwrap_or_default();
+        Ok(if letter.is_empty() { vol } else { letter })
+    })();
+    if r.is_err() && !matches!(&r, Err(e) if e.starts_with("restored to ")) {
+        // Nothing useful on it: give the space back.
+        remove(disk, made.number);
+    }
+    r
+}
+
+/// Restore version `id` over the partition at `target` (`F:\`), erasing it.
+/// The partition must be at least as large as the original; any extra
+/// room is added to the filesystem.
+pub fn restore_over_partition(
+    path: &Path,
+    id: u32,
+    target: &str,
+    progress: &mut dyn FnMut(&str),
+) -> Result<String, String> {
+    let root = btu_scan::partitions::normalize_root(target)
+        .ok_or_else(|| format!("{target} is not a partition (pick a drive such as F:\\)"))?;
+    if path
+        .to_string_lossy()
+        .get(..root.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(&root))
+    {
+        return Err(format!("the backup file is on {root}; it can't be restored over itself"));
+    }
+    let a = Archive::open(path).map_err(|e| e.to_string())?;
+    let mut src = a.reader(id).map_err(|e| e.to_string())?;
+    write_all(&mut src, &root, progress)?;
+    let part = btu_scan::partitions::inspect(&root);
+    if part.is_some_and(|p| p.size > round_up(src.version.total_bytes)) {
+        progress("growing the filesystem to fill the partition");
+        partition::extend_filesystem(&root).map_err(|e| e.to_string())?;
+    }
+    Ok(root)
+}
+
+fn write_all(src: &mut dyn partition::BlockSource, target: &str, progress: &mut dyn FnMut(&str)) -> Result<RestoreImageStats, String> {
+    partition::write_blocks_to_volume(src, target, true, &mut |s| {
+        let pct = if s.total_bytes > 0 { s.bytes_written as f64 * 100.0 / s.total_bytes as f64 } else { 0.0 };
+        progress(&format!(
+            "{pct:.0}%  {} of {} written",
+            btu_scan::human_bytes(s.bytes_written),
+            btu_scan::human_bytes(s.total_bytes)
+        ));
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_range_needs_room_for_the_full_size() {
+        let mut v = Version::test_value(true);
+        v.total_bytes = 100 * MIB * 1024; // 100 GiB
+        v.data_bytes = 30 * MIB * 1024;
+        assert_eq!(size_range(&v, 99 * MIB * 1024), None);
+        let (min, max) = size_range(&v, 500 * MIB * 1024 + 123).unwrap();
+        assert_eq!(max, 500 * MIB * 1024);
+        assert_eq!(min, 33 * MIB * 1024);
+        // Tiny data: no smaller than 64 MiB, never larger than the original.
+        v.data_bytes = 1;
+        assert_eq!(size_range(&v, u64::MAX).unwrap().0, 64 * MIB);
+        v.total_bytes = 10 * MIB;
+        assert_eq!(size_range(&v, u64::MAX).unwrap().0, 10 * MIB);
+    }
+
+    #[test]
+    fn lists_disks() {
+        // Reading the disk list needs no administrator rights.
+        let d = disks().unwrap();
+        assert!(!d.is_empty());
+        assert!(d.iter().any(|d| d.system), "{d:?}");
+    }
+}

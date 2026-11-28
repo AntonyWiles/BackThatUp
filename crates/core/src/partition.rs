@@ -925,6 +925,72 @@ pub fn write_blocks_to_volume(
     Ok(stats)
 }
 
+/// Grow the filesystem on `target` (`F:\` or `\\?\Volume{...}`) to fill
+/// its partition, after a backup was restored into a larger one.
+pub fn extend_filesystem(target: &str) -> Result<()> {
+    use windows_sys::Win32::System::Ioctl::{DISK_GEOMETRY, FSCTL_EXTEND_VOLUME, IOCTL_DISK_GET_DRIVE_GEOMETRY};
+    let t = target.trim().trim_end_matches(['\\', '/']);
+    let dev = if t.len() == 2 && t.ends_with(':') { format!(r"\\.\{t}") } else { t.to_string() };
+    let w = wide(&dev);
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(Error::io(Path::new(&dev), std::io::Error::last_os_error()));
+    }
+    let r = (|| -> Result<()> {
+        let len = query_volume_length(h)
+            .ok_or_else(|| Error::Invalid(format!("could not read the size of {target}")))?;
+        // SAFETY: plain data; all-zero is valid.
+        let mut geo: DISK_GEOMETRY = unsafe { std::mem::zeroed() };
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_DISK_GET_DRIVE_GEOMETRY,
+                null(),
+                0,
+                (&mut geo as *mut DISK_GEOMETRY).cast::<c_void>(),
+                std::mem::size_of::<DISK_GEOMETRY>() as u32,
+                &mut returned,
+                null_mut(),
+            ) != 0
+        };
+        let sector = if ok && geo.BytesPerSector > 0 { u64::from(geo.BytesPerSector) } else { 512 };
+        let sectors = (len / sector) as i64;
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                FSCTL_EXTEND_VOLUME,
+                (&sectors as *const i64).cast::<c_void>(),
+                8,
+                null_mut(),
+                0,
+                &mut returned,
+                null_mut(),
+            ) != 0
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::Invalid(format!(
+                "could not grow the filesystem on {target}: {}",
+                std::io::Error::last_os_error()
+            )))
+        }
+    })();
+    unsafe { CloseHandle(h) };
+    r
+}
+
 fn open_volume_read(device: &str) -> Result<*mut c_void> {
     let w = wide(device);
     let h = unsafe {

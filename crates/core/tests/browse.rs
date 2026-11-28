@@ -167,3 +167,17 @@ fn an_incremental_version_shows_its_own_files() {
 }
 
 
+
+/// Write a demo backup file to look at in the app:
+/// `$env:BTU_DEMO='C:\x\T.btu'; cargo test -p btu-core --test browse demo -- --ignored`
+#[test]
+#[ignore]
+fn demo_file() {
+    let p = PathBuf::from(std::env::var("BTU_DEMO").expect("set BTU_DEMO"));
+    let _ = fs::remove_file(&p);
+    let t = TempDir::new("demo");
+    let a = backed_up(&t, &image());
+    drop(a);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::copy(t.0.join("T.btu"), &p).unwrap();
+}

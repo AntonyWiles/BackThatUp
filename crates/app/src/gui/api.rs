@@ -213,7 +213,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "editor_save", "editor_cancel", "editor_delete",
             "tree_tick path= on=", "tree_open path= [open=] [files=]",
             "restore_open repo= (a folder, or a .btu backup file)", "restore_select index= (or id= in a .btu)", "restore_cd path=", "restore_pick path=",
-            "restore_target path=", "restore_start", "test_restore", "verify full=",
+            "restore_target path=", "restore_start", "restore_image file= (a .btu backup to a .img file)", "restore_partition_panel on=", "test_restore", "verify full=",
             "map_scan path=", "map_zoom path=[names...]", "map_tab tab=all|largest",
             "menu path= action=open|reveal|copy|map|skip|unskip", "menu job= action=run|edit|toggle|open_dest", "menu_items path=",
             "clean_scan", "clean_select id= on=", "clean_delete confirm=true",
@@ -460,6 +460,17 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
         "restore_start" if app.restore.archive.is_some() => {
             let pick = app.restore.archive.as_ref().expect("checked").pick.clone();
             archive_view::start_restore(app, ctx, &pick).map(Value::from)
+        }
+        "restore_image" if app.restore.archive.is_some() => {
+            archive_view::start_image(app, ctx, std::path::PathBuf::from(arg_str(body, "file")?));
+            Ok(json!("writing (use wait)"))
+        }
+        "restore_image" => Err("open a .btu backup file first".into()),
+        "restore_partition_panel" => {
+            let av = app.restore.archive.as_mut().ok_or("open a .btu backup file first")?;
+            let on = body.get("on").and_then(Value::as_bool).unwrap_or(true);
+            av.whole = on.then(|| archive_view::Whole::new(ctx));
+            Ok(json!(on))
         }
         "verify" if app.restore.archive.is_some() => {
             let path = app.restore.archive.as_ref().expect("checked").path.clone();

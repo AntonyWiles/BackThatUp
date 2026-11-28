@@ -1307,4 +1307,11 @@ fn partition_backup_file_browses_and_restores_files() {
     w.ok("verify", json!({ "full": true }));
     let msg = w.wait_ok();
     assert!(msg.contains("Check OK: 2 backups"), "{msg}");
+
+    // The whole partition, as a raw image file: the same bytes.
+    let img = w.path("whole.img");
+    w.ok("restore_image", json!({ "file": img.to_string_lossy() }));
+    let msg = w.wait_ok();
+    assert!(msg.contains("Wrote backup #1"), "{msg}");
+    assert!(fs::read(&img).unwrap() == disk, "restored image differs");
 }

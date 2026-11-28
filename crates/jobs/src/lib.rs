@@ -12,6 +12,7 @@ pub mod coverage;
 pub mod folders;
 pub mod fsutil;
 pub mod mirror;
+pub mod newpart;
 pub mod runner;
 pub mod schedule;
 pub mod selection;
