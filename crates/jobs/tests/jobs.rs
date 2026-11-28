@@ -301,7 +301,7 @@ fn skipped_paths_and_types_are_left_out() {
         verify: false,
         full_verify_days: 0,
         compression: None,
-        partition_mode: btu_jobs::PartitionMode::Image,
+        full_every: 0,
         image_all_sectors: false,
         vss: btu_jobs::Vss::Off,
         enabled: true,
@@ -368,7 +368,7 @@ fn saved_jobs_run_and_record_history() {
         verify: false,
         full_verify_days: 0,
         compression: None,
-        partition_mode: btu_jobs::PartitionMode::Image,
+        full_every: 0,
         image_all_sectors: false,
         vss: btu_jobs::Vss::Off,
         enabled: true,
@@ -463,7 +463,7 @@ fn the_shared_skip_list_applies_to_jobs_that_use_it() {
         verify: false,
         full_verify_days: 0,
         compression: None,
-        partition_mode: btu_jobs::PartitionMode::Image,
+        full_every: 0,
         image_all_sectors: false,
         vss: btu_jobs::Vss::Off,
         enabled: true,
@@ -564,7 +564,7 @@ fn verify_job(t: &TempDir, name: &str, verify: bool, full_days: u32) -> Job {
         verify,
         full_verify_days: full_days,
         compression: None,
-        partition_mode: btu_jobs::PartitionMode::Image,
+        full_every: 0,
         image_all_sectors: false,
         vss: btu_jobs::Vss::Off,
         enabled: true,
@@ -741,7 +741,7 @@ fn plain_job(name: &str, kind: Kind, sources: &[&Path], dest: &Path) -> Job {
         verify: false,
         full_verify_days: 0,
         compression: None,
-        partition_mode: btu_jobs::PartitionMode::Image,
+        full_every: 0,
         image_all_sectors: false,
         vss: btu_jobs::Vss::Off,
         enabled: true,
@@ -1263,13 +1263,13 @@ fn validate_rules_for_folders_and_update() {
     assert!(plain_job("u", Kind::Update, &[&x], &dest).validate().is_ok());
     assert!(plain_job("u", Kind::Update, &[&x], &x.join("in")).validate().is_err());
     assert!(Kind::Folders.keeps_versions() && !Kind::Update.keeps_versions());
-    assert!(Kind::Partition.keeps_versions() && Kind::Partition.uses_repo() && Kind::Partition.one_source());
+    assert!(Kind::Partition.keeps_versions() && !Kind::Partition.uses_repo() && Kind::Partition.one_source());
 }
 
 #[test]
 fn partition_job_validation_and_options() {
     use btu_core::Compression;
-    use btu_jobs::{PARTITION_DEFAULT_EXCLUDES, PartitionMode, Vss};
+    use btu_jobs::{PARTITION_DEFAULT_EXCLUDES, Vss};
 
     let base = || Job {
         name: "sys".into(),
@@ -1291,7 +1291,7 @@ fn partition_job_validation_and_options() {
         verify: true,
         full_verify_days: 30,
         compression: Some(Compression::Fast),
-        partition_mode: PartitionMode::Image,
+        full_every: 0,
         image_all_sectors: false,
         vss: Vss::Require,
         enabled: true,
@@ -1331,14 +1331,37 @@ fn partition_job_validation_and_options() {
 
     // Serde round-trip keeps defaults omitted and non-defaults intact.
     let mut j = base();
-    j.partition_mode = PartitionMode::Files;
+    j.full_every = 5;
     j.image_all_sectors = true;
     j.compression = Some(Compression::Max);
     let json = serde_json::to_string(&j).unwrap();
     assert!(json.contains(r#""kind":"partition""#), "{json}");
-    assert!(json.contains(r#""partition_mode":"files""#), "{json}");
+    assert!(json.contains(r#""full_every":5"#), "{json}");
     assert!(json.contains(r#""image_all_sectors":true"#), "{json}");
     assert!(json.contains(r#""compression":"max""#), "{json}");
     let back: Job = serde_json::from_str(&json).unwrap();
     assert_eq!(back, j);
+
+    // Old configs that still name a partition mode load fine.
+    let old = json.replace(r#""kind":"partition""#, r#""kind":"partition","partition_mode":"files""#);
+    assert_eq!(serde_json::from_str::<Job>(&old).unwrap(), j);
+
+    // One backup file, named after the job, unless the destination names one.
+    assert_eq!(base().backup_file(), std::path::Path::new(r"D:\Backups\C-Part\sys.btu"));
+    let mut named = base();
+    named.name = r#"C: system/"boot""#.into();
+    assert_eq!(named.backup_file(), std::path::Path::new(r#"D:\Backups\C-Part\C_ system__boot_.btu"#));
+    named.destination = r"E:\x\mine.BTU".into();
+    assert_eq!(named.backup_file(), std::path::Path::new(r"E:\x\mine.BTU"));
+
+    // Full backups: the first, then every `full_every`.
+    let v = |full: bool| btu_core::archive::Version::test_value(full);
+    let mut j = base();
+    assert!(btu_jobs::runner::full_due(&j, &[]));
+    assert!(!btu_jobs::runner::full_due(&j, &[v(true), v(false), v(false)]));
+    j.full_every = 3;
+    assert!(!btu_jobs::runner::full_due(&j, &[v(true), v(false)]));
+    assert!(btu_jobs::runner::full_due(&j, &[v(true), v(false), v(false)]));
+    j.full_every = 1;
+    assert!(btu_jobs::runner::full_due(&j, &[v(true)]));
 }

@@ -16,6 +16,7 @@
 //! optionally compressed payload. The header has room for an encryption flag,
 //! which is not implemented yet.
 
+pub mod archive;
 pub mod backup;
 pub mod container;
 pub mod error;

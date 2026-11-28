@@ -2666,7 +2666,7 @@ fn partitions_lists_system_partition_and_help_mentions_partition_commands() {
         .ok()
         .says("partitions")
         .says("partition-backup")
-        .says("--partition-mode");
+        .says("--full-every");
     t.run(&["partitions"]).ok().says("C:\\").says("[System]");
 }
 
@@ -2704,7 +2704,7 @@ fn partition_job_add_options_defaults_and_validation() {
     assert_eq!(j.sources, ["C:\\"]);
     assert_eq!(j.vss, Vss::Require);
     assert_eq!(j.compression, Some(btu_core::Compression::Fast));
-    assert_eq!(j.partition_mode, btu_jobs::PartitionMode::Image);
+    assert_eq!(j.full_every, 0);
     assert!(!j.image_all_sectors);
     assert!(j.verify && j.full_verify_days == 14 && j.test_restore == 10);
     assert!(j.exclude.iter().any(|e| e.eq_ignore_ascii_case("pagefile.sys")));
@@ -2714,7 +2714,8 @@ fn partition_job_add_options_defaults_and_validation() {
     t.run(&["job", "list"])
         .ok()
         .says("SysPart")
-        .says("partition mode: image (used sectors)")
+        .says(r"backup file: Z:\Backups\C-Image\SysPart.btu")
+        .says("full backup: first only, then incremental")
         .says("compression: fast")
         .says("shadow copy: require");
 
@@ -2729,8 +2730,8 @@ fn partition_job_add_options_defaults_and_validation() {
         "c:",
         "--dest",
         "Z:\\Backups\\C-Files",
-        "--partition-mode",
-        "files",
+        "--full-every",
+        "4",
         "--compression",
         "max",
         "--no-default-excludes",
@@ -2741,7 +2742,7 @@ fn partition_job_add_options_defaults_and_validation() {
     let cfg = t.store().load().unwrap();
     let jf = cfg.jobs.iter().find(|j| j.name == "SysFiles").unwrap();
     assert_eq!(jf.sources, ["C:\\"]);
-    assert_eq!(jf.partition_mode, btu_jobs::PartitionMode::Files);
+    assert_eq!(jf.full_every, 4);
     assert_eq!(jf.compression, Some(btu_core::Compression::Max));
     assert_eq!(jf.exclude, ["Games/"]);
 
@@ -2767,9 +2768,9 @@ fn partition_job_add_options_defaults_and_validation() {
     ])
     .fails("not on every file change");
     t.run(&[
-        "job", "add", "Bad6", "--kind", "partition", "--source", "C:\\", "--dest", "Z:\\r", "--partition-mode", "raw",
+        "job", "add", "Bad6", "--kind", "partition", "--source", "C:\\", "--dest", "Z:\\r", "--full-every", "often",
     ])
-    .fails("unknown --partition-mode");
+    .fails("--full-every wants a number");
 }
 
 #[test]

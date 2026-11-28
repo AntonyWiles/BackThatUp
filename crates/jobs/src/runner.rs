@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use btu_core::archive::Archive;
 use btu_core::{Compression, PartitionInfo, Repo, backup, forget, partition, testrestore, verify};
 
-use crate::config::{Job, Kind, PartitionMode, RunRecord, State, Store, Vss};
+use crate::config::{Job, Kind, RunRecord, State, Store, Vss};
 use crate::watch::Watch;
 use crate::{folders, fsutil, mirror, sync};
 
@@ -565,7 +566,9 @@ fn run_partition(
     let part = btu_scan::partitions::inspect(&root);
     let name = part.as_ref().map_or_else(|| root.clone(), |p| p.name());
     let ignore = job.ignore_with(&root, shared).map_err(|e| e.to_string())?;
-    let mut repo = open_or_init_repo(Path::new(&job.destination), job.compression)?;
+    let path = job.backup_file();
+    let mut archive = Archive::open_for_backup(&path).map_err(|e| e.to_string())?;
+    let full = full_due(job, archive.versions());
 
     // VSS whenever the volume supports it; FAT partitions (EFI) are read live.
     progress(if PartitionSource::live(part.as_ref()) {
@@ -575,159 +578,118 @@ fn run_partition(
     });
     let src = PartitionSource::open(&root, part.as_ref())?;
     let info = partition_info(&root, part);
-    let shadow_root = src.root.clone();
-    let shadow_dev = src.device.clone();
-    let taken_ns = src.taken_ns;
-    let vss = src.vss();
-    let read_from = if vss { "shadow copy" } else { "live volume" };
-
-    let mut parts = Vec::new();
-    let mut warnings = 0u64;
-    let mut unreadable: Vec<String> = Vec::new();
-    let mut failed = Vec::new();
-    let mut lost: Vec<String> = Vec::new();
-
-    let snap_result = match job.partition_mode {
-        PartitionMode::Image => {
-            progress(&format!("imaging partition {name}"));
-            match partition::image_volume(
-                &mut repo,
-                &shadow_dev,
-                &shadow_root,
-                info,
-                &ignore,
-                job.image_all_sectors,
-                vss,
-                Some(taken_ns),
-                &mut |p| {
-                    let pct = if p.total > 0 {
-                        (p.offset as f64 * 100.0 / p.total as f64).min(100.0)
-                    } else {
-                        0.0
-                    };
-                    progress(&format!(
-                        "{pct:.0}% ({} / {})  {} stored",
-                        btu_core_human(p.offset),
-                        btu_core_human(p.total),
-                        btu_core_human(p.stats.bytes_stored)
-                    ));
-                },
-            ) {
-                Ok((id, snap, s)) => {
-                    unreadable.extend(snap.errors.iter().cloned());
-                    let mut desc = format!(
-                        "{name}: partition image {} ({read_from}), {}, {} blocks, {} written",
-                        &id[..12],
-                        btu_core_human(s.total_bytes),
-                        s.blocks_stored,
-                        btu_core_human(s.bytes_stored)
-                    );
-                    if let Some(file) = snap.container() {
-                        desc.push_str(&format!(", file {file}"));
-                    }
-                    if s.unallocated_bytes > 0 {
-                        desc.push_str(&format!(", {} free skipped", btu_core_human(s.unallocated_bytes)));
-                    }
-                    if s.excluded_bytes > 0 {
-                        desc.push_str(&format!(", {} excluded", btu_core_human(s.excluded_bytes)));
-                    }
-                    parts.push(desc);
-                    Ok(snap)
-                }
-                Err(e) => Err(format!("{name}: {e}")),
-            }
-        }
-        PartitionMode::Files => {
-            let opts = backup::Options {
-                read_from: Some(shadow_root),
-                taken_ns: Some(taken_ns),
-                partition: Some(info),
+    let mut vol = partition::open_volume_source(
+        &src.device,
+        &src.root,
+        info,
+        &ignore,
+        job.image_all_sectors,
+        src.vss(),
+        Some(src.taken_ns),
+    )
+    .map_err(|e| format!("{name}: {e}"))?;
+    let kind = if full { "full" } else { "incremental" };
+    progress(&format!("{kind} backup of {name}"));
+    let result = archive.backup(
+        &mut vol.file,
+        vol.bitmap.as_ref(),
+        &vol.excluded,
+        &vol.opts,
+        job.compression.unwrap_or(Compression::DEFAULT),
+        full,
+        &mut |p| {
+            let pct = if p.total > 0 {
+                (p.offset as f64 * 100.0 / p.total as f64).min(100.0)
+            } else {
+                0.0
             };
-            match backup::backup_with(&mut repo, Path::new(&root), &ignore, &opts, &mut |p| {
-                progress(&format!(
-                    "{} files, {} read  {}",
-                    p.stats.files,
-                    btu_core_human(p.stats.bytes_read),
-                    p.current.display()
-                ))
-            }) {
-                Ok((id, snap, s)) => {
-                    unreadable.extend(snap.errors.iter().cloned());
-                    parts.push(format!(
-                        "{name}: partition snapshot {} ({read_from}), {} files, {} new data",
-                        &id[..12],
-                        s.files,
-                        btu_core_human(s.bytes_stored)
-                    ));
-                    if s.restored_files > 0 {
-                        warnings += s.restored_files;
-                        lost.push(restored_warning(&root, &snap.restored));
-                    }
-                    Ok(snap)
-                }
-                Err(e) => Err(format!("{name}: {e}")),
-            }
-        }
-    };
-
-    // Release the shadow copy before verification and pruning.
+            progress(&format!(
+                "{kind}: {pct:.0}% ({} / {})  {} written",
+                btu_core_human(p.offset),
+                btu_core_human(p.total),
+                btu_core_human(p.stats.bytes_stored)
+            ));
+        },
+    );
+    // Release the shadow copy before checking and tidying.
+    drop(vol);
     drop(src);
+    let (v, s) = result.map_err(|e| format!("{name}: {e}"))?;
 
-    match snap_result {
-        Ok(snap) => {
-            if job.test_restore > 0 {
-                progress(if snap.is_image() {
-                    "verifying sample image blocks"
-                } else {
-                    "test restore"
-                });
-                match testrestore::test_restore(
-                    &repo,
-                    &snap,
-                    Some(job.test_restore as usize),
-                    None,
-                    false,
-                    &mut |_, _, _| {},
-                ) {
-                    Ok(t) if t.ok() => {}
-                    Ok(t) => failed.push(format!(
-                        "{name}: test restore failed for {} {}",
-                        t.failures.len(),
-                        if snap.is_image() { "blocks" } else { "files" }
-                    )),
-                    Err(e) => failed.push(format!("{name}: test restore: {e}")),
-                }
-            }
-        }
-        Err(e) => failed.push(e),
+    let mut parts = vec![format!(
+        "{name}: {kind} backup {}, {} of data, {} written to {}",
+        v.id,
+        btu_core_human(v.data_bytes),
+        btu_core_human(s.bytes_stored),
+        path.display()
+    )];
+    if s.excluded_bytes > 0 {
+        parts[0].push_str(&format!(", {} excluded", btu_core_human(s.excluded_bytes)));
     }
+    let mut failed = Vec::new();
 
     if !job.retention.is_empty() {
-        progress("removing old snapshots");
-        let own = own_snapshots(std::slice::from_ref(&root));
-        let f = forget::forget_where(&mut repo, &job.retention.policy(), false, &own)
+        progress("removing old backups");
+        let n = archive
+            .apply_retention(&job.retention.policy())
             .map_err(|e| e.to_string())?;
-        if f.forgotten > 0 {
-            let p = forget::prune(&mut repo, false, &mut |_, _| {})
-                .map_err(|e| e.to_string())?;
-            parts.push(format!(
-                "forgot {} old snapshots, freed {}",
-                f.forgotten,
-                btu_core_human(p.bytes_freed)
-            ));
+        if n > 0 {
+            parts.push(format!("removed {n} old {}", if n == 1 { "backup" } else { "backups" }));
+            // Rewrite the file once a quarter of it is unused.
+            let unused = archive.unused_bytes().map_err(|e| e.to_string())?;
+            if unused * 4 > archive.file_bytes() {
+                progress("shrinking the backup file");
+                match archive.compact(&mut |d, t| {
+                    if d % 512 == 0 || d == t {
+                        progress(&format!("shrinking the backup file: {d} of {t} blocks"))
+                    }
+                }) {
+                    Ok(freed) => parts.push(format!("freed {}", btu_core_human(freed))),
+                    Err(e) => failed.push(format!("shrinking the backup file: {e}")),
+                }
+            }
         }
     }
-    match verify_after_run(store, job, &mut repo, &mut *progress) {
-        Ok(Some(p)) => parts.push(p),
-        Ok(None) => {}
-        Err(e) => failed.push(e),
+
+    let check_full = full_verify_due(job, &store.load_state(), now());
+    if check_full || job.verify {
+        progress(if check_full { "full check" } else { "checking" });
+        match archive.verify(check_full, &mut |d, t| {
+            if d % 512 == 0 || d == t {
+                progress(&format!("full check: {d} of {t} blocks"));
+            }
+        }) {
+            Ok(r) if r.ok() => {
+                if check_full {
+                    if let Err(e) = store.record_full_verify(&job.name, now()) {
+                        progress(&format!("could not save the check time: {e}"));
+                    }
+                    parts.push(format!("full check OK ({} blocks re-read)", r.blocks));
+                } else {
+                    parts.push("check OK".into());
+                }
+            }
+            Ok(r) => failed.push(format!("check FAILED: {}", r.problems.join("; "))),
+            Err(e) => failed.push(format!("check: {e}")),
+        }
     }
+
     if failed.is_empty() {
-        lost.extend(parts);
-        Ok(Outcome::new(lost.join("; "), warnings, &unreadable, "read"))
+        Ok(Outcome::new(parts.join("; "), 0, &v.errors, "read"))
     } else {
-        lost.extend(failed);
-        Err(lost.join("; "))
+        parts.extend(failed);
+        Err(parts.join("; "))
+    }
+}
+
+/// Whether the next partition backup must be a full one: the first, or
+/// `full_every` backups since the last full.
+pub fn full_due(job: &Job, versions: &[btu_core::archive::Version]) -> bool {
+    let since_full = versions.iter().rev().take_while(|v| !v.full).count() as u32;
+    match versions.last() {
+        None => true,
+        Some(_) if job.full_every == 0 => false,
+        Some(_) => since_full + 1 >= job.full_every,
     }
 }
 

@@ -126,6 +126,37 @@ pub struct Version {
     map_len: u64,
 }
 
+impl Version {
+    /// A placeholder version, for tests elsewhere.
+    #[doc(hidden)]
+    pub fn test_value(full: bool) -> Version {
+        Version {
+            id: 1,
+            full,
+            time: 0,
+            time_ns: 0,
+            host: String::new(),
+            vss: false,
+            partition: PartitionInfo::default(),
+            block_size: 0,
+            total_bytes: 0,
+            used_clusters_only: false,
+            unallocated_bytes: 0,
+            excluded_bytes: 0,
+            zero_bytes: 0,
+            excluded_files: 0,
+            blocks: 0,
+            data_bytes: 0,
+            new_blocks: 0,
+            added_bytes: 0,
+            ignore: Ignore::new(),
+            errors: Vec::new(),
+            map_pos: 0,
+            map_len: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Catalog {
     created: u64,
@@ -497,6 +528,46 @@ impl Archive {
             self.commit_catalog(catalog)?;
         }
         Ok(n)
+    }
+
+    /// Drop the versions `policy` doesn't keep. Returns how many went.
+    pub fn apply_retention(&mut self, policy: &crate::forget::Policy) -> Result<usize> {
+        if policy.is_empty() {
+            return Ok(0);
+        }
+        let as_snaps: Vec<(String, crate::snapshot::Snapshot)> = self
+            .catalog
+            .versions
+            .iter()
+            .map(|v| {
+                (
+                    v.id.to_string(),
+                    crate::snapshot::Snapshot {
+                        time: v.time,
+                        time_ns: v.time_ns,
+                        host: String::new(),
+                        source: String::new(),
+                        vss: v.vss,
+                        partition: None,
+                        image: None,
+                        files: 0,
+                        dirs: 0,
+                        bytes: 0,
+                        excluded: 0,
+                        ignore: Ignore::new(),
+                        errors: Vec::new(),
+                        restored: Vec::new(),
+                        entries: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        let drop: Vec<u32> = crate::forget::plan(&as_snaps, policy)
+            .into_iter()
+            .filter(|d| !d.keep())
+            .filter_map(|d| d.id.parse().ok())
+            .collect();
+        self.forget(&drop)
     }
 
     /// Bytes in the file that no version uses any more.
@@ -961,4 +1032,207 @@ fn write_in_order(
     }
     out.flush().ctx(path)?;
     Ok((blocks, new_blocks, pos))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let d = std::env::temp_dir().join(format!("btu-archive-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            TempDir(d)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const BS: u32 = 64 * 1024;
+
+    fn disk(blocks: u64) -> Vec<u8> {
+        let mut d = vec![0u8; (blocks * u64::from(BS)) as usize];
+        for (i, b) in d.iter_mut().enumerate() {
+            // Every other block stays zero.
+            if (i / BS as usize) % 2 == 0 {
+                *b = (i % 251) as u8;
+            }
+        }
+        d
+    }
+
+    fn opts(total: u64) -> ImageOptions {
+        ImageOptions {
+            partition: PartitionInfo {
+                mount: "X:\\".into(),
+                size: total,
+                ..Default::default()
+            },
+            total_bytes: total,
+            block_size: BS,
+            used_clusters_only: false,
+            vss: true,
+            taken_ns: None,
+            ignore: Ignore::new(),
+            excluded_files: 0,
+            errors: Vec::new(),
+        }
+    }
+
+    fn backup(a: &mut Archive, d: &[u8], full: bool) -> (Version, ImageStats) {
+        let o = opts(d.len() as u64);
+        a.backup(&mut Cursor::new(d), None, &[], &o, Compression::Fast, full, &mut |_| {})
+            .unwrap()
+    }
+
+    fn read_all(a: &Archive, id: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        a.reader(id).unwrap().read_to_end(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn full_then_incremental_shares_unchanged_blocks() {
+        let t = TempDir::new("inc");
+        let p = t.0.join("C.btu");
+        let mut a = Archive::open_for_backup(&p).unwrap();
+        let d1 = disk(8);
+        let (v1, s1) = backup(&mut a, &d1, false);
+        assert!(v1.full && v1.id == 1);
+        assert_eq!((v1.blocks, v1.new_blocks), (4, 4));
+        assert_eq!(s1.blocks_stored, 4);
+
+        let mut d2 = d1.clone();
+        d2[10] ^= 0xFF; // block 0 changes
+        d2[3 * BS as usize] = 7; // a zero block gains data
+        let (v2, _) = backup(&mut a, &d2, false);
+        assert!(!v2.full);
+        assert_eq!((v2.blocks, v2.new_blocks), (5, 2));
+        assert!(v2.added_bytes < v1.added_bytes);
+
+        // Both versions read back exactly, also after reopening.
+        drop(a);
+        let a = Archive::open(&p).unwrap();
+        assert_eq!(a.versions().len(), 2);
+        assert_eq!(read_all(&a, 1), d1);
+        assert_eq!(read_all(&a, 2), d2);
+        assert!(a.verify(true, &mut |_, _| {}).unwrap().ok());
+    }
+
+    #[test]
+    fn full_writes_every_block_again() {
+        let t = TempDir::new("full");
+        let p = t.0.join("C.btu");
+        let mut a = Archive::open_for_backup(&p).unwrap();
+        let d = disk(6);
+        backup(&mut a, &d, false);
+        let (v2, _) = backup(&mut a, &d, true);
+        assert!(v2.full);
+        assert_eq!(v2.new_blocks, v2.blocks);
+        let (v3, _) = backup(&mut a, &d, false);
+        assert_eq!(v3.new_blocks, 0);
+        assert_eq!(read_all(&a, 3), d);
+    }
+
+    struct Failing(Cursor<Vec<u8>>, u64);
+
+    impl Read for Failing {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.position() >= self.1 {
+                return Err(std::io::Error::other("disk went away"));
+            }
+            self.0.read(b)
+        }
+    }
+
+    impl Seek for Failing {
+        fn seek(&mut self, p: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(p)
+        }
+    }
+
+    #[test]
+    fn interrupted_backup_leaves_earlier_versions_and_is_cut_off() {
+        let t = TempDir::new("crash");
+        let p = t.0.join("C.btu");
+        let mut a = Archive::open_for_backup(&p).unwrap();
+        let d1 = disk(8);
+        backup(&mut a, &d1, false);
+        let committed = a.file_bytes();
+
+        let mut d2 = d1.clone();
+        for b in d2.iter_mut().step_by(97) {
+            *b ^= 0x55;
+        }
+        let o = opts(d2.len() as u64);
+        let mut r = Failing(Cursor::new(d2.clone()), 5 * u64::from(BS));
+        assert!(a.backup(&mut r, None, &[], &o, Compression::Fast, false, &mut |_| {}).is_err());
+        assert!(fs::metadata(&p).unwrap().len() > committed, "data was streamed in");
+        drop(a);
+
+        let mut a = Archive::open_for_backup(&p).unwrap();
+        assert_eq!(a.versions().len(), 1);
+        assert_eq!(read_all(&a, 1), d1);
+        let (v, _) = backup(&mut a, &d2, false);
+        assert_eq!(v.id, 2);
+        assert_eq!(read_all(&a, 2), d2);
+        assert_eq!(fs::metadata(&p).unwrap().len(), a.file_bytes());
+    }
+
+    #[test]
+    fn forget_and_compact_free_space() {
+        let t = TempDir::new("compact");
+        let p = t.0.join("C.btu");
+        let mut a = Archive::open_for_backup(&p).unwrap();
+        let d1 = disk(8);
+        let mut d2 = d1.clone();
+        d2.iter_mut().for_each(|b| *b = b.wrapping_add(1));
+        backup(&mut a, &d1, false);
+        backup(&mut a, &d2, false);
+        assert_eq!(a.forget(&[1]).unwrap(), 1);
+        assert_eq!(a.versions().len(), 1);
+        assert!(a.unused_bytes().unwrap() > 0);
+        let before = a.file_bytes();
+        let freed = a.compact(&mut |_, _| {}).unwrap();
+        assert!(freed > 0 && a.file_bytes() < before);
+        assert_eq!(fs::metadata(&p).unwrap().len(), a.file_bytes());
+        assert_eq!(a.unused_bytes().unwrap(), 0);
+        assert_eq!(read_all(&a, 2), d2);
+        // Still appendable after the swap.
+        let (v, _) = backup(&mut a, &d2, false);
+        assert_eq!((v.id, v.new_blocks), (3, 0));
+        assert!(!p.with_extension("btu-compacting").exists());
+    }
+
+    #[test]
+    fn verify_finds_damage_and_one_writer_at_a_time() {
+        let t = TempDir::new("verify");
+        let p = t.0.join("C.btu");
+        let mut a = Archive::open_for_backup(&p).unwrap();
+        backup(&mut a, &disk(4), false);
+        assert!(matches!(Archive::open_for_backup(&p), Err(Error::Invalid(_))));
+        let reading = Archive::open(&p).unwrap();
+        assert_eq!(reading.versions().len(), 1);
+        drop(a);
+        drop(reading);
+
+        let mut raw = fs::read(&p).unwrap();
+        raw[DATA_START as usize + 50] ^= 0xFF;
+        fs::write(&p, &raw).unwrap();
+        let a = Archive::open(&p).unwrap();
+        assert!(a.verify(false, &mut |_, _| {}).unwrap().ok());
+        let r = a.verify(true, &mut |_, _| {}).unwrap();
+        assert_eq!(r.damaged, 1);
+        let mut out = Vec::new();
+        assert!(a.reader(1).unwrap().read_to_end(&mut out).is_err());
+    }
 }

@@ -1119,9 +1119,9 @@ fn partition_job_editor_options_exclusions_and_image_restore() {
     w.ok("editor_set", json!({ "kind": "partition" }));
     let ed = w.state()["editor"].clone();
     assert_eq!(ed["kind"], json!("partition"));
-    assert_eq!(ed["kind_words"], json!("Full partition"));
+    assert_eq!(ed["kind_words"], json!("Partition"));
     assert_eq!(ed["vss"], json!("require"));
-    assert_eq!(ed["partition_mode"], json!("image"));
+    assert_eq!(ed["full_every"], json!(0));
     assert_eq!(ed["image_all_sectors"], json!(false));
     let excludes: Vec<String> = ed["exclude"]
         .as_array()
@@ -1140,7 +1140,7 @@ fn partition_job_editor_options_exclusions_and_image_restore() {
             "sources": ["C:\\"],
             "destination": "Z:\\Backups\\C-Image",
             "compression": "fast",
-            "partition_mode": "image",
+            "full_every": 5,
             "image_all_sectors": true,
             "verify": true,
             "full_verify_days": 14,
@@ -1152,7 +1152,7 @@ fn partition_job_editor_options_exclusions_and_image_restore() {
     );
     // Validate bad enum values are refused.
     assert!(w.err("editor_set", json!({ "compression": "ultra" })).contains("compression"));
-    assert!(w.err("editor_set", json!({ "partition_mode": "sector" })).contains("partition_mode"));
+    assert!(!w.err("editor_set", json!({ "full_every": "often" })).is_empty());
 
     // Save and verify persisted JSON on disk.
     w.ok("editor_save", json!({}));
@@ -1165,7 +1165,9 @@ fn partition_job_editor_options_exclusions_and_image_restore() {
     assert_eq!(saved["vss"], json!("require"));
     assert_eq!(saved["verify"], json!(true));
     assert_eq!(saved["full_verify_days"], json!(14));
-    assert_eq!(saved["test_restore"], json!(15));
+    assert_eq!(saved["full_every"], json!(5));
+    // Partition backups are checked whole; no sample test restore.
+    assert_eq!(saved.get("test_restore"), None);
     assert_eq!(saved["skip"], json!(["C:\\Games"]));
     assert_eq!(saved["skip_types"], json!(["iso", "tmp"]));
 

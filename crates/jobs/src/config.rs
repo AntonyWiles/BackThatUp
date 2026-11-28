@@ -41,9 +41,8 @@ pub enum Kind {
     Update,
     /// Two-way: changes on either side are carried to the other.
     Sync,
-    /// Full partition backup using Volume Shadow Copy (VSS): either a raw
-    /// sector/cluster image or a file-based full partition snapshot stored
-    /// in a deduplicated, compressed repository.
+    /// A whole partition, read from a shadow copy, into one backup file
+    /// (see `btu_core::archive`): a full backup, then incremental ones.
     Partition,
 }
 
@@ -90,48 +89,15 @@ impl Kind {
         matches!(self, Kind::Versioned | Kind::Folders | Kind::Partition)
     }
 
-    /// Versioned and partition store snapshots in a BackThatUp repository
-    /// (supporting compression, deduplication, quick/full verify and test-restore).
+    /// Versioned stores snapshots in a BackThatUp repository folder.
     pub fn uses_repo(self) -> bool {
+        matches!(self, Kind::Versioned)
+    }
+
+    /// Versioned and partition backups are compressed and can be checked
+    /// after each run (quick and full checks).
+    pub fn checked(self) -> bool {
         matches!(self, Kind::Versioned | Kind::Partition)
-    }
-}
-
-/// How a partition job captures the partition.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PartitionMode {
-    /// Raw sector/cluster-level partition image stored as compressed,
-    /// deduplicated 1 MiB blocks in the repository; excluded files' clusters
-    /// are zeroed out.
-    #[default]
-    Image,
-    /// File-based full partition snapshot: every file and folder on the
-    /// partition plus partition metadata; browsable and restorable
-    /// file-by-file or in full.
-    Files,
-}
-
-impl PartitionMode {
-    pub const ALL: [PartitionMode; 2] = [PartitionMode::Image, PartitionMode::Files];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PartitionMode::Image => "image",
-            PartitionMode::Files => "files",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<PartitionMode> {
-        Some(match s {
-            "image" => PartitionMode::Image,
-            "files" => PartitionMode::Files,
-            _ => return None,
-        })
-    }
-
-    fn is_default(&self) -> bool {
-        *self == PartitionMode::Image
     }
 }
 
@@ -300,11 +266,12 @@ pub struct Job {
     /// repository (`None` uses the repository default, `balanced`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compression: Option<Compression>,
-    /// Partition only: raw sector image vs file-based full partition snapshot.
-    #[serde(default, skip_serializing_if = "PartitionMode::is_default")]
-    pub partition_mode: PartitionMode,
-    /// Partition image mode only: read every sector instead of skipping
-    /// unallocated free space via the volume bitmap.
+    /// Partition only: make a full backup every this many backups (the
+    /// rest are incremental). 0: only the first is full.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub full_every: u32,
+    /// Partition only: read every sector instead of skipping unallocated
+    /// free space via the volume bitmap.
     #[serde(default, skip_serializing_if = "is_false")]
     pub image_all_sectors: bool,
     /// Versioned and partition: read the sources from a shadow copy.
@@ -342,7 +309,32 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+/// Where a partition job's backups go: `<destination>\<job name>.btu`, or
+/// the destination itself if it names a `.btu` file.
+pub fn backup_file_for(job_name: &str, destination: &str) -> PathBuf {
+    let dest = Path::new(destination);
+    let ext = btu_core::archive::EXTENSION;
+    if dest.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+        return dest.to_path_buf();
+    }
+    let mut name: String = job_name
+        .chars()
+        .map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c })
+        .collect();
+    name = name.trim().trim_end_matches('.').to_string();
+    if name.is_empty() {
+        name = "backup".into();
+    }
+    dest.join(format!("{name}.{ext}"))
+}
+
 impl Job {
+    /// Partition only: the one file its backups go in (see
+    /// [`backup_file_for`]).
+    pub fn backup_file(&self) -> PathBuf {
+        backup_file_for(&self.name, &self.destination)
+    }
+
     /// The rules every source shares: `exclude`, file types and size limit.
     pub fn ignore(&self) -> btu_core::Result<Ignore> {
         let mut ig = Ignore::new();

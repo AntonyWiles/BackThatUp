@@ -20,7 +20,7 @@ pub mod typescan;
 pub mod watch;
 
 pub use config::{
-    Config, Conflict, Job, Kind, PARTITION_DEFAULT_EXCLUDES, PartitionMode, Retention, RunRecord,
+    Config, Conflict, Job, Kind, PARTITION_DEFAULT_EXCLUDES, Retention, RunRecord,
     SkipList, State, Store, Vss,
 };
 pub use runner::{next_run, on_battery};
