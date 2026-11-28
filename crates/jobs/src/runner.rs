@@ -44,25 +44,56 @@ pub fn run_job(store: &Store, job: &Job, progress: Progress) -> RunRecord {
     rec
 }
 
-/// Exit code a job process is killed with by Stop (ERROR_CANCELLED).
-pub const STOPPED_CODE: u32 = 1223;
-
 static CHILD_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-static CHILDREN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A job running in its own process.
+struct Running {
+    id: u64,
+    name: String,
+    status: String,
+    started: Instant,
+    child: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
+    stopped: bool,
+}
+
+static RUNNING: std::sync::Mutex<Vec<Running>> = std::sync::Mutex::new(Vec::new());
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn running_list() -> std::sync::MutexGuard<'static, Vec<Running>> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// From now on, `run_job_isolated` runs each job in its own `exe run`
-/// process, so it can be killed outright.
+/// process, so one job can be stopped without touching anything else.
 pub fn use_child_process(exe: PathBuf) {
     let _ = CHILD_EXE.set(exe);
 }
 
-/// Job processes started by this process that are still running.
-pub fn children_running() -> usize {
-    CHILDREN.load(Ordering::Relaxed)
+/// Jobs running in child processes of this process: (name, status, elapsed).
+pub fn running() -> Vec<(String, String, Duration)> {
+    running_list()
+        .iter()
+        .map(|r| (r.name.clone(), r.status.clone(), r.started.elapsed()))
+        .collect()
+}
+
+pub fn is_running(name: &str) -> bool {
+    running_list().iter().any(|r| r.name == name)
+}
+
+/// Kill the process running `name`, and only that. False if it isn't running.
+pub fn stop_job(name: &str) -> bool {
+    let mut found = false;
+    for r in running_list().iter_mut().filter(|r| r.name == name) {
+        r.stopped = true;
+        let _ = r.child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+        found = true;
+    }
+    found
 }
 
 /// Like `run_job`, but in a child process when `use_child_process` was
-/// called. A killed child is recorded as stopped.
+/// called. A stopped job is recorded as stopped.
 pub fn run_job_isolated(store: &Store, job: &Job, progress: Progress) -> RunRecord {
     let Some(exe) = CHILD_EXE.get() else {
         return run_job(store, job, progress);
@@ -84,6 +115,15 @@ pub fn run_job_isolated(store: &Store, job: &Job, progress: Progress) -> RunReco
         let _ = store.record(&job.name, rec.clone());
         rec
     };
+    if is_running(&job.name) {
+        return RunRecord {
+            started,
+            finished: now(),
+            ok: false,
+            summary: "already running".into(),
+            ..Default::default()
+        };
+    }
     let child = Command::new(exe)
         .arg("--no-elevate")
         .arg("--config")
@@ -98,24 +138,49 @@ pub fn run_job_isolated(store: &Store, job: &Job, progress: Progress) -> RunReco
         Ok(c) => c,
         Err(e) => return fail(format!("could not start the job process: {e}")),
     };
-    CHILDREN.fetch_add(1, Ordering::Relaxed);
+    let out = child.stdout.take();
+    let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    running_list().push(Running {
+        id,
+        name: job.name.clone(),
+        status: String::new(),
+        started: Instant::now(),
+        child: child.clone(),
+        stopped: false,
+    });
     let mut rec: Option<RunRecord> = None;
-    if let Some(out) = child.stdout.take() {
+    if let Some(out) = out {
         for line in std::io::BufReader::new(out).lines() {
             let Ok(line) = line else { break };
             if let Some(m) = line.strip_prefix("P ") {
+                if let Some(r) = running_list().iter_mut().find(|r| r.id == id) {
+                    r.status = m.to_string();
+                }
                 progress(m);
             } else if let Some(j) = line.strip_prefix("R ") {
                 rec = serde_json::from_str(j).ok();
             }
         }
     }
-    let status = child.wait();
-    CHILDREN.fetch_sub(1, Ordering::Relaxed);
-    let code = status.ok().and_then(|s| s.code());
+    // Poll rather than wait with the lock held, so Stop never blocks.
+    let code = loop {
+        match child.lock().unwrap_or_else(|e| e.into_inner()).try_wait() {
+            Ok(Some(s)) => break s.code(),
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stopped = {
+        let mut l = running_list();
+        let stopped = l.iter().any(|r| r.id == id && r.stopped);
+        l.retain(|r| r.id != id);
+        stopped
+    };
     match rec {
         Some(r) => r,
-        None if code == Some(STOPPED_CODE as i32) => fail("Stopped".into()),
+        None if stopped => fail("Stopped".into()),
         None => fail(format!(
             "the job process ended without a result (exit code {})",
             code.map_or("none".into(), |c| c.to_string())

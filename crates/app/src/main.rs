@@ -4,7 +4,6 @@
 mod applog;
 mod elevate;
 mod gui;
-mod kill;
 mod service;
 mod settings;
 

@@ -109,6 +109,8 @@ pub struct Task {
     pub cancel: Arc<AtomicBool>,
     pub scan: Option<Arc<ScanProgress>>,
     started: Instant,
+    /// Runs jobs: each job shows in the Running window with its own Stop.
+    jobs: bool,
 }
 
 type Agent = (Arc<AtomicBool>, Arc<Mutex<Vec<String>>>);
@@ -287,6 +289,7 @@ impl App {
             cancel,
             scan,
             started: Instant::now(),
+            jobs: false,
         });
     }
 
@@ -343,11 +346,6 @@ impl App {
                 }
                 let rec =
                     runner::run_job_isolated(&store, j, &mut |m| set(format!("{}: {m}", j.name)));
-                if cancel.load(Ordering::Relaxed) {
-                    lines.push(format!("STOPPED '{}'", j.name));
-                    all_ok = false;
-                    break;
-                }
                 // Missing files are worth a red toast even though the run
                 // itself counts as ok.
                 all_ok &= rec.ok && rec.unreadable == 0;
@@ -367,35 +365,126 @@ impl App {
             let text = lines.join("\n");
             Done::Message(if all_ok { Ok(text) } else { Err(text) })
         });
+        if let Some(t) = self.task.as_mut() {
+            t.jobs = true;
+        }
     }
 }
 
-/// Run jobs in their own processes from now on, so Stop can kill them.
-fn use_child_jobs() {
-    if let Ok(exe) = std::env::current_exe() {
-        runner::use_child_process(exe);
-    }
+/// A red "Stop job" button, always the same size.
+fn stop_button(ui: &mut egui::Ui) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new("■ Stop job").strong().color(Color32::WHITE))
+            .fill(RED)
+            .min_size(egui::vec2(104.0, 28.0)),
+    )
 }
 
 impl App {
-    /// Stop everything now: cancel the task and kill every other btu process.
-    pub fn stop_all(&mut self) -> String {
-        if let Some(t) = &self.task {
-            t.cancel.store(true, Ordering::Relaxed);
-            if let Some(sp) = &t.scan {
-                sp.cancel.store(true, Ordering::Relaxed);
-            }
+    /// Floating window listing every running job, each with its own Stop,
+    /// plus any other background task with its Cancel.
+    fn running_window(&mut self, ctx: &egui::Context) {
+        let jobs = runner::running();
+        let other = self.task.as_ref().filter(|t| !t.jobs);
+        if jobs.is_empty() && other.is_none() {
+            return;
         }
-        let (killed, failed) = crate::kill::all_others();
-        let msg = if failed > 0 {
-            format!("Stopped: {killed} killed, {failed} could not be killed (run as administrator)")
-        } else {
-            format!("Stopped: {killed} killed")
-        };
-        if self.task.is_none() {
-            self.toast(msg.clone(), failed == 0);
+        egui::Window::new("Running")
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
+            .resizable(false)
+            .collapsible(false)
+            .movable(false)
+            .default_width(620.0)
+            .show(ctx, |ui| {
+                ui.set_width(620.0);
+                egui::Grid::new("running_jobs")
+                    .num_columns(4)
+                    .spacing(egui::vec2(12.0, 8.0))
+                    .show(ui, |ui| {
+                        for (name, status, el) in &jobs {
+                            if stop_button(ui).clicked() {
+                                runner::stop_job(name);
+                            }
+                            ui.label(RichText::new(name).family(style::semibold()));
+                            ui.label(RichText::new(fmt_elapsed(*el)).color(MUTED));
+                            ui.add_sized(
+                                egui::vec2(360.0, 18.0),
+                                egui::Label::new(RichText::new(status).size(11.5).color(MUTED)).truncate(),
+                            );
+                            ui.end_row();
+                        }
+                        if let Some(t) = other {
+                            let cancel = ui.add(
+                                egui::Button::new("Cancel").min_size(egui::vec2(104.0, 28.0)),
+                            );
+                            if cancel.clicked() {
+                                t.cancel.store(true, Ordering::Relaxed);
+                                if let Some(sp) = &t.scan {
+                                    sp.cancel.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            ui.label(RichText::new(&t.title).family(style::semibold()));
+                            ui.label(RichText::new(fmt_elapsed(t.started.elapsed())).color(MUTED));
+                            let st = t.status.lock().expect("status lock").clone();
+                            ui.add_sized(
+                                egui::vec2(360.0, 18.0),
+                                egui::Label::new(RichText::new(st).size(11.5).color(MUTED)).truncate(),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    /// The last result, bottom left, for a minute.
+    fn toast_area(&mut self, ctx: &egui::Context) {
+        let Some((msg, ok, at)) = &self.toast else { return };
+        if at.elapsed() > Duration::from_secs(60) {
+            self.toast = None;
+            return;
         }
-        msg
+        let color = if *ok { GREEN } else { RED };
+        let (msg, mut close) = (msg.clone(), false);
+        egui::Area::new(egui::Id::unique("toast"))
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(192.0, -16.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1.0, color))
+                    .corner_radius(8)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let first = msg.lines().next().unwrap_or_default().to_string();
+                            let r = ui.colored_label(color, first);
+                            if msg.lines().count() > 1 {
+                                r.on_hover_text(msg.clone());
+                            }
+                            if ui.small_button("✕").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+        if close {
+            self.toast = None;
+        }
+    }
+}
+
+fn fmt_elapsed(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// Run jobs in their own processes from now on, so one can be stopped.
+fn use_child_jobs() {
+    if let Ok(exe) = std::env::current_exe() {
+        runner::use_child_process(exe);
     }
 }
 
@@ -506,7 +595,13 @@ impl App {
             self.reload();
         }
         // Keep "x minutes ago" and the agent fresh.
-        ctx.request_repaint_after(Duration::from_secs(if self.task.is_some() { 1 } else { 5 }));
+        ctx.request_repaint_after(if !runner::running().is_empty() {
+            Duration::from_millis(250)
+        } else if self.task.is_some() {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(5)
+        });
 
         let dropped: Vec<String> = ctx.input(|i| {
             i.raw
@@ -522,46 +617,6 @@ impl App {
         self.nav(ui);
         prefs::banner(self, ui, &ctx);
 
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let children = runner::children_running();
-                if self.task.is_some() || children > 0 {
-                    // Fixed at the left edge, before any text that changes.
-                    let stop = egui::Button::new(RichText::new("■ STOP").strong().color(Color32::WHITE))
-                        .fill(RED)
-                        .min_size(egui::vec2(110.0, 26.0));
-                    if ui.add(stop).clicked() {
-                        self.stop_all();
-                    }
-                }
-                if let Some(t) = &self.task {
-                    busy_marker(ui);
-                    let s = t.status.lock().expect("status lock").clone();
-                    ui.label(format!("{} ({}s)", t.title, t.started.elapsed().as_secs()));
-                    ui.add(egui::Label::new(RichText::new(s).weak()).truncate());
-                } else if children > 0 {
-                    busy_marker(ui);
-                    ui.label(format!("Running {children} job(s)"));
-                } else if let Some((msg, ok, at)) = &self.toast {
-                    let color = if *ok {
-                        Color32::from_rgb(70, 170, 90)
-                    } else {
-                        Color32::from_rgb(220, 70, 60)
-                    };
-                    let first = msg.lines().next().unwrap_or_default().to_string();
-                    let r = ui.colored_label(color, first);
-                    if msg.lines().count() > 1 {
-                        r.on_hover_text(msg.clone());
-                    }
-                    if at.elapsed() > Duration::from_secs(60) {
-                        self.toast = None;
-                    }
-                } else {
-                    ui.weak(format!("Jobs: {}", self.store.config_path.display()));
-                }
-            });
-        });
-
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Dashboard => self.dashboard(ui, &ctx),
             Tab::Commander => commander::show(self, ui, &ctx),
@@ -574,6 +629,8 @@ impl App {
             Tab::Log => self.log_tab(ui, &ctx),
             Tab::Settings => prefs::show(self, ui, &ctx),
         });
+        self.running_window(&ctx);
+        self.toast_area(&ctx);
         // Drops only count on the tab they were made on.
         self.drops.clear();
         if let Some(r) = menu::take(&ctx) {
@@ -818,7 +875,11 @@ impl App {
                             style::badge(ui, &style::label(icon::EYE, "On change"), MUTED, style::SURFACE2);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if style::primary(ui, self.task.is_none(), icon::PLAY, "Run now").clicked() {
+                            if runner::is_running(&job.name) {
+                                if stop_button(ui).clicked() {
+                                    runner::stop_job(&job.name);
+                                }
+                            } else if style::primary(ui, self.task.is_none(), icon::PLAY, "Run now").clicked() {
                                 run = Some(i);
                             }
                             if style::button(ui, icon::EDIT, "Edit").clicked() {

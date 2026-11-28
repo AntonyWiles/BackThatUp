@@ -221,7 +221,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "commander_open [path=]", "commander_rows", "commander_select paths=[...]",
             "commander_key key=up|down|pageup|pagedown|home|end|enter|backspace|back|all|escape|f5 [shift=]",
             "commander_act action=backup|new_job|add_to|exclude|include|run|edit|restore [job=] [paths=[...]]",
-            "cancel", "wait [timeout_ms=]", "screenshot path=", "quit",
+            "cancel", "stop_job name=", "wait [timeout_ms=]", "screenshot path=", "quit",
             "pointer_click x= y= [button=left|right] [double=]", "pointer_drag x= y= x2= y2= [steps=]",
             "picker_open [path=]", "picker_close", "bench_frames [n=60]",
         ])),
@@ -581,7 +581,20 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             app.set_agent(on);
             Ok(json!({ "agent": on }))
         }
-        "cancel" | "stop" => Ok(json!(app.stop_all())),
+        "cancel" => match &app.task {
+            Some(t) => {
+                t.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(sp) = &t.scan {
+                    sp.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(json!("cancel requested"))
+            }
+            None => Ok(json!("nothing running")),
+        },
+        "stop_job" => {
+            let name = arg_str(body, "name")?;
+            Ok(json!(btu_jobs::runner::stop_job(&name)))
+        }
         "pointer_click" => {
             // A real click, in points, through egui's input: for checking
             // menus and other things only the mouse reaches.

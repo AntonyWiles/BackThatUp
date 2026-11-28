@@ -1,0 +1,964 @@
+//! Partition backup archive: one `.btu` file holds every backup of a
+//! partition, full and incremental.
+//!
+//! A backup streams straight into the file as it runs. Each backup keeps a
+//! complete block map of the partition, so any version restores on its own
+//! and any version can be dropped; an incremental backup only adds the
+//! blocks that changed since the version before it.
+//!
+//! ```text
+//! offset   size   field
+//! 0        4096   header slot A ┐ magic "BTUARCH1", sequence u64, catalog
+//! 4096     4096   header slot B ┘ position u64, catalog length u64, end u64,
+//!                                 first 16 bytes of BLAKE3 of the above
+//! 8192     ...    data: block envelopes (see `object`), block maps, catalogs
+//! ```
+//!
+//! The slot with the higher sequence number and a valid hash is current. It
+//! names the catalog (the list of versions) and where the committed data
+//! ends. A backup appends blocks, then its block map, then a new catalog,
+//! flushes, and only then writes the other header slot. A backup cut off
+//! part way leaves the previous header in charge; its leftovers past the
+//! committed end are cut off by the next backup.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, IoCtx, Result};
+use crate::ignore::Ignore;
+use crate::object::{self, Compression};
+use crate::partition::{
+    BlockSource, ClusterBitmap, ImageOptions, ImageProgress, ImageStats, merge_ranges, scan_blocks,
+};
+use crate::repo::{now_ns, now_secs};
+use crate::snapshot::PartitionInfo;
+
+pub const EXTENSION: &str = "btu";
+
+const MAGIC: &[u8; 8] = b"BTUARCH1";
+const SLOT: u64 = 4096;
+const DATA_START: u64 = 2 * SLOT;
+const ENTRY: usize = 56;
+const IO_BUF: usize = 8 << 20;
+const FILE_SHARE_READ: u32 = 1;
+const FILE_SHARE_WRITE: u32 = 2;
+const FILE_SHARE_DELETE: u32 = 4;
+
+/// One stored block of a version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Block {
+    /// Byte offset within the partition.
+    pub offset: u64,
+    /// Raw length.
+    pub length: u32,
+    /// Bytes it takes in the file.
+    pub stored: u32,
+    /// Position of its envelope in the file.
+    pub pos: u64,
+    /// BLAKE3 of the raw block.
+    pub hash: [u8; 32],
+}
+
+impl Block {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.offset.to_le_bytes());
+        out.extend_from_slice(&self.length.to_le_bytes());
+        out.extend_from_slice(&self.stored.to_le_bytes());
+        out.extend_from_slice(&self.pos.to_le_bytes());
+        out.extend_from_slice(&self.hash);
+    }
+
+    fn decode(b: &[u8]) -> Block {
+        let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().expect("8 bytes"));
+        let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().expect("4 bytes"));
+        Block {
+            offset: u64_at(0),
+            length: u32_at(8),
+            stored: u32_at(12),
+            pos: u64_at(16),
+            hash: b[24..56].try_into().expect("32 bytes"),
+        }
+    }
+}
+
+/// One backup in the archive.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Version {
+    /// Numbered from 1 in the order they were made.
+    pub id: u32,
+    /// Every block was written by this backup (no earlier version needed
+    /// to read it back, though it may still share none).
+    pub full: bool,
+    /// Unix seconds when the backup started.
+    pub time: u64,
+    pub time_ns: u64,
+    pub host: String,
+    pub vss: bool,
+    pub partition: PartitionInfo,
+    pub block_size: u32,
+    pub total_bytes: u64,
+    pub used_clusters_only: bool,
+    pub unallocated_bytes: u64,
+    pub excluded_bytes: u64,
+    pub zero_bytes: u64,
+    pub excluded_files: u64,
+    /// Blocks in this version's map.
+    pub blocks: u64,
+    /// Raw bytes in those blocks.
+    pub data_bytes: u64,
+    /// Blocks this backup wrote (the rest it shares with earlier versions).
+    pub new_blocks: u64,
+    /// File bytes this backup added.
+    pub added_bytes: u64,
+    #[serde(default, skip_serializing_if = "Ignore::is_empty")]
+    pub ignore: Ignore,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+    map_pos: u64,
+    map_len: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Catalog {
+    created: u64,
+    next_id: u32,
+    versions: Vec<Version>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Header {
+    seq: u64,
+    catalog_pos: u64,
+    catalog_len: u64,
+    end: u64,
+}
+
+impl Header {
+    fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(SLOT as usize);
+        b.extend_from_slice(MAGIC);
+        for n in [self.seq, self.catalog_pos, self.catalog_len, self.end] {
+            b.extend_from_slice(&n.to_le_bytes());
+        }
+        let h = blake3::hash(&b);
+        b.extend_from_slice(&h.as_bytes()[..16]);
+        b.resize(SLOT as usize, 0);
+        b
+    }
+
+    fn decode(b: &[u8]) -> Option<Header> {
+        if &b[..8] != MAGIC || blake3::hash(&b[..40]).as_bytes()[..16] != b[40..56] {
+            return None;
+        }
+        let u = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().expect("8 bytes"));
+        Some(Header {
+            seq: u(8),
+            catalog_pos: u(16),
+            catalog_len: u(24),
+            end: u(32),
+        })
+    }
+}
+
+/// An open archive. Opened for backup ([`Archive::open_for_backup`]) it
+/// keeps others from writing; opened to read ([`Archive::open`]) it
+/// sees the versions as they were when opened.
+pub struct Archive {
+    path: PathBuf,
+    file: File,
+    header: Header,
+    catalog: Catalog,
+    writable: bool,
+}
+
+fn bad(path: &Path, why: impl std::fmt::Display) -> Error {
+    Error::Corrupt(format!("{}: {why}", path.display()))
+}
+
+fn read_at(f: &File, path: &Path, pos: u64, len: u64) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; len as usize];
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = f.seek_read(&mut buf[done..], pos + done as u64).ctx(path)?;
+        if n == 0 {
+            return Err(bad(path, "the file ends early"));
+        }
+        done += n;
+    }
+    Ok(buf)
+}
+
+fn write_at(f: &File, path: &Path, pos: u64, data: &[u8]) -> Result<()> {
+    let mut done = 0usize;
+    while done < data.len() {
+        done += f.seek_write(&data[done..], pos + done as u64).ctx(path)?;
+    }
+    Ok(())
+}
+
+impl Archive {
+    /// Open an existing archive to read it. Backups may run meanwhile.
+    pub fn open(path: &Path) -> Result<Archive> {
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(path)
+            .ctx(path)?;
+        Self::load(path, file, false)
+    }
+
+    /// Open (or create) an archive to add backups to it. Fails if another
+    /// backup is writing it.
+    pub fn open_for_backup(path: &Path) -> Result<Archive> {
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            fs::create_dir_all(dir).ctx(dir)?;
+        }
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {
+                return Err(Error::Invalid(format!(
+                    "{} is in use by another backup",
+                    path.display()
+                )));
+            }
+            Err(e) => return Err(Error::io(path, e)),
+        };
+        if file.metadata().ctx(path)?.len() == 0 {
+            let header = Header {
+                seq: 1,
+                catalog_pos: 0,
+                catalog_len: 0,
+                end: DATA_START,
+            };
+            let mut head = header.encode();
+            head.extend_from_slice(&[0u8; SLOT as usize]);
+            write_at(&file, path, 0, &head)?;
+            file.sync_all().ctx(path)?;
+            return Ok(Archive {
+                path: path.to_path_buf(),
+                file,
+                header,
+                catalog: Catalog {
+                    created: now_secs(),
+                    next_id: 1,
+                    versions: Vec::new(),
+                },
+                writable: true,
+            });
+        }
+        Self::load(path, file, true)
+    }
+
+    fn load(path: &Path, file: File, writable: bool) -> Result<Archive> {
+        let len = file.metadata().ctx(path)?.len();
+        if len < DATA_START {
+            return Err(bad(path, "not a BackThatUp backup file"));
+        }
+        let head = read_at(&file, path, 0, DATA_START)?;
+        let header = [&head[..SLOT as usize], &head[SLOT as usize..]]
+            .into_iter()
+            .filter_map(Header::decode)
+            .max_by_key(|h| h.seq)
+            .ok_or_else(|| bad(path, "not a BackThatUp backup file"))?;
+        if header.end > len || header.catalog_pos + header.catalog_len > header.end {
+            return Err(bad(path, "the file is shorter than its header says"));
+        }
+        let catalog = if header.catalog_len == 0 {
+            Catalog {
+                created: now_secs(),
+                next_id: 1,
+                versions: Vec::new(),
+            }
+        } else {
+            let obj = read_at(&file, path, header.catalog_pos, header.catalog_len)?;
+            let json = object::decode(&obj).map_err(|e| bad(path, format!("catalog: {e}")))?;
+            serde_json::from_slice(&json).map_err(|e| bad(path, format!("catalog: {e}")))?
+        };
+        Ok(Archive {
+            path: path.to_path_buf(),
+            file,
+            header,
+            catalog,
+            writable,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Versions, oldest first.
+    pub fn versions(&self) -> &[Version] {
+        &self.catalog.versions
+    }
+
+    pub fn version(&self, id: u32) -> Result<&Version> {
+        self.catalog
+            .versions
+            .iter()
+            .find(|v| v.id == id)
+            .ok_or_else(|| Error::Invalid(format!("{} has no version {id}", self.path.display())))
+    }
+
+    pub fn latest(&self) -> Option<&Version> {
+        self.catalog.versions.last()
+    }
+
+    /// Size of the committed file.
+    pub fn file_bytes(&self) -> u64 {
+        self.header.end
+    }
+
+    /// The block map of version `id`, sorted by offset.
+    pub fn blocks(&self, id: u32) -> Result<Vec<Block>> {
+        let v = self.version(id)?;
+        let obj = read_at(&self.file, &self.path, v.map_pos, v.map_len)?;
+        let raw = object::decode(&obj).map_err(|e| bad(&self.path, format!("version {id} map: {e}")))?;
+        if raw.len() % ENTRY != 0 || (raw.len() / ENTRY) as u64 != v.blocks {
+            return Err(bad(&self.path, format!("version {id} map has the wrong size")));
+        }
+        let blocks: Vec<Block> = raw.chunks_exact(ENTRY).map(Block::decode).collect();
+        if blocks
+            .iter()
+            .any(|b| b.pos < DATA_START || b.pos + u64::from(b.stored) > self.header.end)
+        {
+            return Err(bad(&self.path, format!("version {id} map points outside the file")));
+        }
+        Ok(blocks)
+    }
+
+    /// Read version `id` as a partition.
+    pub fn reader(&self, id: u32) -> Result<VersionReader> {
+        let v = self.version(id)?.clone();
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&self.path)
+            .ctx(&self.path)?;
+        Ok(VersionReader {
+            path: self.path.clone(),
+            blocks: self.blocks(id)?,
+            file,
+            version: v,
+            pos: 0,
+            cached: None,
+        })
+    }
+
+    fn need_writable(&self) -> Result<()> {
+        if self.writable {
+            Ok(())
+        } else {
+            Err(Error::Invalid(format!("{} was opened read-only", self.path.display())))
+        }
+    }
+
+    /// Back up a partition read from `reader` as a new version. With
+    /// `full` false, blocks unchanged since the latest version are shared
+    /// with it instead of written again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn backup<R: Read + Seek>(
+        &mut self,
+        reader: &mut R,
+        bitmap: Option<&ClusterBitmap>,
+        excluded: &[(u64, u64)],
+        opts: &ImageOptions,
+        compression: Compression,
+        full: bool,
+        progress: &mut dyn FnMut(&ImageProgress),
+    ) -> Result<(Version, ImageStats)> {
+        self.need_writable()?;
+        let (time, time_ns) = match opts.taken_ns {
+            Some(ns) => (ns / 1_000_000_000, ns),
+            None => (now_secs(), now_ns()),
+        };
+        let block_size = opts.block_size.max(4096);
+        let base = match self.latest() {
+            Some(v) if !full && v.block_size == block_size && v.total_bytes == opts.total_bytes => {
+                Some(self.blocks(v.id)?)
+            }
+            _ => None,
+        };
+        let full = base.is_none();
+        let prev: HashMap<u64, Block> = base
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| (b.offset, b))
+            .collect();
+
+        // Drop whatever an interrupted backup left past the committed end.
+        let start = self.header.end;
+        self.file.set_len(start).ctx(&self.path)?;
+        let mut stats = ImageStats {
+            total_bytes: opts.total_bytes,
+            excluded_files: opts.excluded_files,
+            errors: opts.errors.len() as u64,
+            ..Default::default()
+        };
+        let excluded = merge_ranges(excluded.to_vec());
+        let mut w = Writer::start(&self.file, &self.path, start, compression, prev)?;
+        scan_blocks(reader, bitmap, &excluded, opts, &mut stats, progress, &mut |offset, data| {
+            w.push(offset, data.to_vec())?;
+            Ok(w.written())
+        })?;
+        let (blocks, new_blocks, end) = w.finish()?;
+
+        let mut map = Vec::with_capacity(blocks.len() * ENTRY);
+        for b in &blocks {
+            b.encode(&mut map);
+        }
+        let map = object::encode(&map, Compression::Fast);
+        let version = Version {
+            id: self.catalog.next_id,
+            full,
+            time,
+            time_ns,
+            host: std::env::var("COMPUTERNAME").unwrap_or_default(),
+            vss: opts.vss,
+            partition: opts.partition.clone(),
+            block_size,
+            total_bytes: opts.total_bytes,
+            used_clusters_only: opts.used_clusters_only && bitmap.is_some(),
+            unallocated_bytes: stats.unallocated_bytes,
+            excluded_bytes: stats.excluded_bytes,
+            zero_bytes: stats.zero_bytes,
+            excluded_files: stats.excluded_files,
+            blocks: blocks.len() as u64,
+            data_bytes: blocks.iter().map(|b| u64::from(b.length)).sum(),
+            new_blocks,
+            added_bytes: end - start + map.len() as u64,
+            ignore: opts.ignore.clone(),
+            errors: opts.errors.clone(),
+            map_pos: end,
+            map_len: map.len() as u64,
+        };
+        let mut catalog = self.catalog.clone();
+        catalog.next_id += 1;
+        catalog.versions.push(version.clone());
+        self.commit(end, &map, catalog)?;
+        stats.bytes_stored = self.header.end - start;
+        Ok((version, stats))
+    }
+
+    /// Write `extra` (a block map, or nothing) and `catalog` at `end`, flush,
+    /// then switch the header to them.
+    fn commit(&mut self, end: u64, extra: &[u8], catalog: Catalog) -> Result<()> {
+        let json = serde_json::to_vec(&catalog).expect("catalog serializes");
+        let cat = object::encode(&json, Compression::Fast);
+        let mut tail = Vec::with_capacity(extra.len() + cat.len());
+        tail.extend_from_slice(extra);
+        tail.extend_from_slice(&cat);
+        write_at(&self.file, &self.path, end, &tail)?;
+        self.file.sync_all().ctx(&self.path)?;
+        let header = Header {
+            seq: self.header.seq + 1,
+            catalog_pos: end + extra.len() as u64,
+            catalog_len: cat.len() as u64,
+            end: end + tail.len() as u64,
+        };
+        let slot = (header.seq % 2) * SLOT;
+        write_at(&self.file, &self.path, slot, &header.encode())?;
+        self.file.sync_all().ctx(&self.path)?;
+        self.header = header;
+        self.catalog = catalog;
+        Ok(())
+    }
+
+    fn commit_catalog(&mut self, catalog: Catalog) -> Result<()> {
+        let end = self.header.end;
+        self.file.set_len(end).ctx(&self.path)?;
+        self.commit(end, &[], catalog)
+    }
+
+    /// Drop versions. Their space is reused only after [`Archive::compact`].
+    pub fn forget(&mut self, ids: &[u32]) -> Result<usize> {
+        self.need_writable()?;
+        let mut catalog = self.catalog.clone();
+        catalog.versions.retain(|v| !ids.contains(&v.id));
+        let n = self.catalog.versions.len() - catalog.versions.len();
+        if n > 0 {
+            self.commit_catalog(catalog)?;
+        }
+        Ok(n)
+    }
+
+    /// Bytes in the file that no version uses any more.
+    pub fn unused_bytes(&self) -> Result<u64> {
+        let mut used: HashSet<u64> = HashSet::new();
+        let mut live = 0u64;
+        for v in &self.catalog.versions {
+            live += v.map_len;
+            for b in self.blocks(v.id)? {
+                if used.insert(b.pos) {
+                    live += u64::from(b.stored);
+                }
+            }
+        }
+        live += self.header.catalog_len;
+        Ok((self.header.end - DATA_START).saturating_sub(live))
+    }
+
+    /// Rewrite the file without the space dropped versions left. Writes a
+    /// new file next to it, then swaps them. Returns the bytes freed.
+    pub fn compact(&mut self, progress: &mut dyn FnMut(u64, u64)) -> Result<u64> {
+        self.need_writable()?;
+        let old_size = self.header.end;
+        let tmp = self.path.with_extension("btu-compacting");
+        let _ = fs::remove_file(&tmp);
+        let out_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&tmp)
+            .ctx(&tmp)?;
+        let maps: Vec<Vec<Block>> = self
+            .catalog
+            .versions
+            .iter()
+            .map(|v| self.blocks(v.id))
+            .collect::<Result<_>>()?;
+        let total: u64 = maps.iter().map(|m| m.len() as u64).sum();
+        let res = (|| -> Result<Catalog> {
+            let mut w = BufWriter::with_capacity(IO_BUF, &out_file);
+            w.write_all(&[0u8; DATA_START as usize]).ctx(&tmp)?;
+            let mut pos = DATA_START;
+            let mut moved: HashMap<u64, u64> = HashMap::new();
+            let mut catalog = self.catalog.clone();
+            let mut done = 0u64;
+            for (v, map) in catalog.versions.iter_mut().zip(&maps) {
+                let mut new_map = Vec::with_capacity(map.len() * ENTRY);
+                for b in map {
+                    let at = match moved.get(&b.pos) {
+                        Some(&p) => p,
+                        None => {
+                            let obj = read_at(&self.file, &self.path, b.pos, u64::from(b.stored))?;
+                            w.write_all(&obj).ctx(&tmp)?;
+                            moved.insert(b.pos, pos);
+                            pos += obj.len() as u64;
+                            pos - obj.len() as u64
+                        }
+                    };
+                    Block { pos: at, ..*b }.encode(&mut new_map);
+                    done += 1;
+                    progress(done, total);
+                }
+                let enc = object::encode(&new_map, Compression::Fast);
+                w.write_all(&enc).ctx(&tmp)?;
+                v.map_pos = pos;
+                v.map_len = enc.len() as u64;
+                pos += enc.len() as u64;
+            }
+            let json = serde_json::to_vec(&catalog).expect("catalog serializes");
+            let cat = object::encode(&json, Compression::Fast);
+            w.write_all(&cat).ctx(&tmp)?;
+            w.flush().ctx(&tmp)?;
+            drop(w);
+            let header = Header {
+                seq: 1,
+                catalog_pos: pos,
+                catalog_len: cat.len() as u64,
+                end: pos + cat.len() as u64,
+            };
+            write_at(&out_file, &tmp, 0, &header.encode())?;
+            out_file.sync_all().ctx(&tmp)?;
+            Ok(catalog)
+        })();
+        drop(out_file);
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        // Swap: the open handle must go first.
+        let placeholder = File::open(&tmp).ctx(&tmp)?;
+        let old = std::mem::replace(&mut self.file, placeholder);
+        drop(old);
+        if let Err(e) = fs::rename(&tmp, &self.path) {
+            let e = Error::io(&self.path, e);
+            let _ = fs::remove_file(&tmp);
+            *self = Archive::open_for_backup(&self.path)?;
+            return Err(e);
+        }
+        *self = Archive::open_for_backup(&self.path)?;
+        Ok(old_size.saturating_sub(self.header.end))
+    }
+
+    /// Check the archive. Quick: every version's map reads and points
+    /// inside the file. Full: also read and re-hash every block.
+    pub fn verify(&self, full: bool, progress: &mut dyn FnMut(u64, u64)) -> Result<VerifyReport> {
+        let mut r = VerifyReport {
+            versions: self.catalog.versions.len(),
+            full,
+            ..Default::default()
+        };
+        let mut unique: HashMap<u64, Block> = HashMap::new();
+        for v in &self.catalog.versions {
+            match self.blocks(v.id) {
+                Ok(m) => {
+                    for b in m {
+                        unique.entry(b.pos).or_insert(b);
+                    }
+                }
+                Err(e) => r.problems.push(format!("version {}: {e}", v.id)),
+            }
+        }
+        r.blocks = unique.len() as u64;
+        if full {
+            let mut list: Vec<Block> = unique.into_values().collect();
+            list.sort_by_key(|b| b.pos);
+            let total = list.len() as u64;
+            let mut file = std::io::BufReader::with_capacity(IO_BUF, &self.file);
+            let mut at = u64::MAX;
+            for (i, b) in list.iter().enumerate() {
+                if at != b.pos {
+                    file.seek(SeekFrom::Start(b.pos)).ctx(&self.path)?;
+                }
+                let mut obj = vec![0u8; b.stored as usize];
+                let ok = file.read_exact(&mut obj).is_ok();
+                at = if ok { b.pos + u64::from(b.stored) } else { u64::MAX };
+                if let Err(e) = check_block(ok, &obj, b) {
+                    r.damaged += 1;
+                    if r.problems.len() < 20 {
+                        r.problems.push(format!("block at partition offset {:#x}: {e}", b.offset));
+                    }
+                }
+                progress(i as u64 + 1, total);
+            }
+        }
+        Ok(r)
+    }
+}
+
+fn check_block(read_ok: bool, obj: &[u8], b: &Block) -> std::result::Result<Vec<u8>, String> {
+    if !read_ok {
+        return Err("could not be read".into());
+    }
+    let data = object::decode(obj).map_err(|e| e.to_string())?;
+    if data.len() != b.length as usize {
+        return Err(format!("{} bytes, expected {}", data.len(), b.length));
+    }
+    if blake3::hash(&data).as_bytes() != &b.hash {
+        return Err("content does not match its hash".into());
+    }
+    Ok(data)
+}
+
+/// What [`Archive::verify`] found.
+#[derive(Debug, Default, Clone)]
+pub struct VerifyReport {
+    pub versions: usize,
+    /// Distinct stored blocks.
+    pub blocks: u64,
+    pub damaged: u64,
+    pub full: bool,
+    pub problems: Vec<String>,
+}
+
+impl VerifyReport {
+    pub fn ok(&self) -> bool {
+        self.damaged == 0 && self.problems.is_empty()
+    }
+}
+
+/// A version of the partition, readable like a disk: unstored ranges read
+/// as zeroes.
+pub struct VersionReader {
+    path: PathBuf,
+    file: File,
+    pub version: Version,
+    blocks: Vec<Block>,
+    pos: u64,
+    cached: Option<(usize, Vec<u8>)>,
+}
+
+impl VersionReader {
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+
+    fn load(&mut self, i: usize) -> Result<&[u8]> {
+        if self.cached.as_ref().is_none_or(|(c, _)| *c != i) {
+            let b = self.blocks[i];
+            let obj = read_at(&self.file, &self.path, b.pos, u64::from(b.stored))?;
+            let data = check_block(true, &obj, &b).map_err(|e| {
+                bad(&self.path, format!("block at partition offset {:#x}: {e}", b.offset))
+            })?;
+            self.cached = Some((i, data));
+        }
+        Ok(&self.cached.as_ref().expect("just loaded").1)
+    }
+}
+
+impl Read for VersionReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let total = self.version.total_bytes;
+        if self.pos >= total || out.is_empty() {
+            return Ok(0);
+        }
+        let want = (out.len() as u64).min(total - self.pos) as usize;
+        // First block that ends after pos.
+        let i = self
+            .blocks
+            .partition_point(|b| b.offset + u64::from(b.length) <= self.pos);
+        let n = match self.blocks.get(i) {
+            Some(b) if b.offset <= self.pos => {
+                let skip = (self.pos - b.offset) as usize;
+                let pos = self.pos;
+                let data = self
+                    .load(i)
+                    .map_err(|e| std::io::Error::other(format!("{e} (at {pos:#x})")))?;
+                let n = want.min(data.len() - skip);
+                out[..n].copy_from_slice(&data[skip..skip + n]);
+                n
+            }
+            next => {
+                let gap_end = next.map_or(total, |b| b.offset);
+                let n = want.min((gap_end - self.pos) as usize);
+                out[..n].fill(0);
+                n
+            }
+        };
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for VersionReader {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let total = self.version.total_bytes as i128;
+        let p = match to {
+            SeekFrom::Start(p) => p as i128,
+            SeekFrom::End(d) => total + d as i128,
+            SeekFrom::Current(d) => self.pos as i128 + d as i128,
+        };
+        if p < 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before start"));
+        }
+        self.pos = p as u64;
+        Ok(self.pos)
+    }
+}
+
+impl BlockSource for VersionReader {
+    fn total_bytes(&self) -> u64 {
+        self.version.total_bytes
+    }
+    fn block_size(&self) -> u32 {
+        self.version.block_size
+    }
+    fn len(&self) -> usize {
+        self.blocks.len()
+    }
+    fn block(&self, i: usize) -> (u64, u32) {
+        (self.blocks[i].offset, self.blocks[i].length)
+    }
+    fn read(&mut self, i: usize) -> Result<Vec<u8>> {
+        self.load(i).map(<[u8]>::to_vec)
+    }
+}
+
+struct Work {
+    seq: u64,
+    offset: u64,
+    data: Vec<u8>,
+}
+
+enum Packed {
+    New { seq: u64, offset: u64, length: u32, hash: [u8; 32], obj: Vec<u8> },
+    Same { seq: u64, block: Block },
+}
+
+impl Packed {
+    fn seq(&self) -> u64 {
+        match self {
+            Packed::New { seq, .. } | Packed::Same { seq, .. } => *seq,
+        }
+    }
+}
+
+type Written = Result<(Vec<Block>, u64, u64)>;
+
+/// Hashes blocks on every core, compresses the ones that changed, and
+/// appends them in order.
+struct Writer {
+    tx: Option<SyncSender<Work>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    io: Option<std::thread::JoinHandle<Written>>,
+    written: Arc<AtomicU64>,
+    seq: u64,
+}
+
+impl Writer {
+    fn start(
+        file: &File,
+        path: &Path,
+        start: u64,
+        compression: Compression,
+        prev: HashMap<u64, Block>,
+    ) -> Result<Writer> {
+        let mut own = file.try_clone().ctx(path)?;
+        own.seek(SeekFrom::Start(start)).ctx(path)?;
+        let out = BufWriter::with_capacity(IO_BUF, own);
+        let n = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .saturating_sub(1)
+            .clamp(1, 16);
+        let (tx, rx) = sync_channel::<Work>(n * 2);
+        let (done_tx, done_rx) = sync_channel::<Packed>(n * 4);
+        let rx = Arc::new(Mutex::new(rx));
+        let prev = Arc::new(prev);
+        let workers = (0..n)
+            .map(|_| {
+                let rx = Arc::clone(&rx);
+                let done_tx = done_tx.clone();
+                let prev = Arc::clone(&prev);
+                std::thread::spawn(move || pack(&rx, &done_tx, &prev, compression))
+            })
+            .collect();
+        drop(done_tx);
+        let written = Arc::new(AtomicU64::new(0));
+        let io = {
+            let written = Arc::clone(&written);
+            let path = path.to_path_buf();
+            std::thread::spawn(move || write_in_order(out, &path, start, done_rx, &written))
+        };
+        Ok(Writer {
+            tx: Some(tx),
+            workers,
+            io: Some(io),
+            written,
+            seq: 0,
+        })
+    }
+
+    fn written(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
+    }
+
+    fn push(&mut self, offset: u64, data: Vec<u8>) -> Result<()> {
+        let work = Work { seq: self.seq, offset, data };
+        self.seq += 1;
+        if self.tx.as_ref().expect("open").send(work).is_err() {
+            return Err(match self.stop() {
+                Err(e) => e,
+                Ok(_) => Error::Invalid("the backup writer stopped".into()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Wait for every block: the block map, how many blocks were new, and
+    /// where the written data ends. Everything is flushed to the file.
+    fn stop(&mut self) -> Written {
+        self.tx = None;
+        let mut crashed = false;
+        for t in self.workers.drain(..) {
+            crashed |= t.join().is_err();
+        }
+        let r = self
+            .io
+            .take()
+            .ok_or_else(|| Error::Invalid("the backup writer already stopped".into()))?
+            .join()
+            .map_err(|_| Error::Invalid("the backup writer crashed".into()))??;
+        if crashed {
+            return Err(Error::Invalid("a compression thread crashed".into()));
+        }
+        Ok(r)
+    }
+
+    fn finish(mut self) -> Written {
+        self.stop()
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if self.io.is_some() {
+            let _ = self.stop();
+        }
+    }
+}
+
+fn pack(rx: &Mutex<Receiver<Work>>, done: &SyncSender<Packed>, prev: &HashMap<u64, Block>, c: Compression) {
+    loop {
+        let work = rx.lock().expect("backup queue").recv();
+        let Ok(w) = work else { break };
+        let hash = *blake3::hash(&w.data).as_bytes();
+        let packed = match prev.get(&w.offset) {
+            Some(b) if b.hash == hash && b.length as usize == w.data.len() => Packed::Same {
+                seq: w.seq,
+                block: *b,
+            },
+            _ => Packed::New {
+                seq: w.seq,
+                offset: w.offset,
+                length: w.data.len() as u32,
+                hash,
+                obj: object::encode(&w.data, c),
+            },
+        };
+        if done.send(packed).is_err() {
+            break;
+        }
+    }
+}
+
+fn write_in_order(
+    mut out: BufWriter<File>,
+    path: &Path,
+    start: u64,
+    rx: Receiver<Packed>,
+    written: &AtomicU64,
+) -> Written {
+    let mut pending: std::collections::BTreeMap<u64, Packed> = Default::default();
+    let mut next = 0u64;
+    let mut pos = start;
+    let mut blocks = Vec::new();
+    let mut new_blocks = 0u64;
+    for p in rx {
+        pending.insert(p.seq(), p);
+        while let Some(p) = pending.remove(&next) {
+            match p {
+                Packed::Same { block, .. } => blocks.push(block),
+                Packed::New { offset, length, hash, obj, .. } => {
+                    out.write_all(&obj).ctx(path)?;
+                    blocks.push(Block {
+                        offset,
+                        length,
+                        stored: obj.len() as u32,
+                        pos,
+                        hash,
+                    });
+                    pos += obj.len() as u64;
+                    new_blocks += 1;
+                    written.store(pos - start, Ordering::Relaxed);
+                }
+            }
+            next += 1;
+        }
+    }
+    if !pending.is_empty() {
+        return Err(Error::Invalid("blocks went missing while writing the backup".into()));
+    }
+    out.flush().ctx(path)?;
+    Ok((blocks, new_blocks, pos))
+}

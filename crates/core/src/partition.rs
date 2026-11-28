@@ -261,56 +261,10 @@ fn run_image<R: Read + Seek>(
     let path = repo.image_path(&name)?;
     let mut out = ContainerWriter::create(&path, repo.config.compression, block_size as u32, total)?;
 
-    let mut need_seek = true;
-    let mut offset = 0u64;
-    let mut buf = vec![0u8; block_size as usize];
-
-    while offset < total {
-        let len = (total - offset).min(block_size) as usize;
-
-        if opts.used_clusters_only
-            && let Some(bm) = bitmap
-            && !bm.any_allocated(offset, len as u64)
-        {
-            stats.unallocated_bytes += len as u64;
-            need_seek = true;
-            offset += len as u64;
-            progress(&ImageProgress { offset, total, stats });
-            continue;
-        }
-
-        if need_seek {
-            reader
-                .seek(SeekFrom::Start(offset))
-                .map_err(|e| Error::io(Path::new(&opts.partition.mount), e))?;
-            need_seek = false;
-        }
-
-        let slice = &mut buf[..len];
-        read_full(reader, slice).map_err(|e| Error::io(Path::new(&opts.partition.mount), e))?;
-        stats.bytes_read += len as u64;
-
-        if opts.used_clusters_only
-            && let Some(bm) = bitmap
-        {
-            stats.unallocated_bytes += bm.zero_unallocated(offset, slice);
-        }
-
-        if !excluded.is_empty() {
-            stats.excluded_bytes += zero_excluded_ranges(offset, slice, &excluded);
-        }
-
-        if is_all_zero(slice) {
-            stats.zero_bytes += len as u64;
-        } else {
-            out.push(offset, slice.to_vec())?;
-            stats.blocks_stored += 1;
-        }
-
-        stats.bytes_stored = out.written();
-        offset += len as u64;
-        progress(&ImageProgress { offset, total, stats });
-    }
+    scan_blocks(reader, bitmap, &excluded, opts, stats, progress, &mut |offset, data| {
+        out.push(offset, data.to_vec())?;
+        Ok(out.written())
+    })?;
 
     let image = PartitionImage {
         block_size: block_size as u32,
@@ -391,6 +345,8 @@ fn image_file_name(repo: &Repo, mount: &str, time: u64) -> Result<String> {
 pub struct ImageData<'a> {
     repo: &'a Repo,
     src: ImageSrc<'a>,
+    total_bytes: u64,
+    block_size: u32,
 }
 
 enum ImageSrc<'a> {
@@ -416,22 +372,34 @@ impl<'a> ImageData<'a> {
             }
             ImageSrc::Container(r)
         };
-        Ok(ImageData { repo, src })
+        Ok(ImageData {
+            repo,
+            src,
+            total_bytes: img.total_bytes,
+            block_size: img.block_size,
+        })
+    }
+}
+
+impl BlockSource for ImageData<'_> {
+    fn total_bytes(&self) -> u64 {
+        self.total_bytes
     }
 
-    pub fn len(&self) -> usize {
+    fn block_size(&self) -> u32 {
+        self.block_size
+    }
+
+    fn len(&self) -> usize {
         match &self.src {
             ImageSrc::Chunks(b) => b.len(),
             ImageSrc::Container(r) => r.index.len(),
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 
     /// Partition offset and length of block `i`.
-    pub fn block(&self, i: usize) -> (u64, u32) {
+    fn block(&self, i: usize) -> (u64, u32) {
         match &self.src {
             ImageSrc::Chunks(b) => (b[i].offset, b[i].length),
             ImageSrc::Container(r) => (r.index[i].offset, r.index[i].length),
@@ -439,7 +407,7 @@ impl<'a> ImageData<'a> {
     }
 
     /// Read block `i`, checking its length and hash.
-    pub fn read(&mut self, i: usize) -> Result<Vec<u8>> {
+    fn read(&mut self, i: usize) -> Result<Vec<u8>> {
         match &mut self.src {
             ImageSrc::Chunks(b) => {
                 let b = &b[i];
@@ -457,6 +425,73 @@ impl<'a> ImageData<'a> {
             ImageSrc::Container(r) => r.read_block(i),
         }
     }
+}
+
+/// Read the partition block by block: skip unallocated blocks, zero free
+/// clusters and excluded ranges, skip blocks that end up all zero, and hand
+/// every other block to `store`, which returns the bytes written so far.
+/// `excluded` must be merged (see [`merge_ranges`]).
+pub(crate) fn scan_blocks<R: Read + Seek>(
+    reader: &mut R,
+    bitmap: Option<&ClusterBitmap>,
+    excluded: &[(u64, u64)],
+    opts: &ImageOptions,
+    stats: &mut ImageStats,
+    progress: &mut dyn FnMut(&ImageProgress),
+    store: &mut dyn FnMut(u64, &[u8]) -> Result<u64>,
+) -> Result<()> {
+    let block_size = opts.block_size.max(4096) as u64;
+    let total = opts.total_bytes;
+    let mut need_seek = true;
+    let mut offset = 0u64;
+    let mut buf = vec![0u8; block_size as usize];
+
+    while offset < total {
+        let len = (total - offset).min(block_size) as usize;
+
+        if opts.used_clusters_only
+            && let Some(bm) = bitmap
+            && !bm.any_allocated(offset, len as u64)
+        {
+            stats.unallocated_bytes += len as u64;
+            need_seek = true;
+            offset += len as u64;
+            progress(&ImageProgress { offset, total, stats });
+            continue;
+        }
+
+        if need_seek {
+            reader
+                .seek(SeekFrom::Start(offset))
+                .map_err(|e| Error::io(Path::new(&opts.partition.mount), e))?;
+            need_seek = false;
+        }
+
+        let slice = &mut buf[..len];
+        read_full(reader, slice).map_err(|e| Error::io(Path::new(&opts.partition.mount), e))?;
+        stats.bytes_read += len as u64;
+
+        if opts.used_clusters_only
+            && let Some(bm) = bitmap
+        {
+            stats.unallocated_bytes += bm.zero_unallocated(offset, slice);
+        }
+
+        if !excluded.is_empty() {
+            stats.excluded_bytes += zero_excluded_ranges(offset, slice, excluded);
+        }
+
+        if is_all_zero(slice) {
+            stats.zero_bytes += len as u64;
+        } else {
+            stats.bytes_stored = store(offset, slice)?;
+            stats.blocks_stored += 1;
+        }
+
+        offset += len as u64;
+        progress(&ImageProgress { offset, total, stats });
+    }
+    Ok(())
 }
 
 fn read_full<R: Read>(r: &mut R, mut buf: &mut [u8]) -> std::io::Result<()> {
@@ -503,25 +538,34 @@ fn image_summary(id: &str, snap: &Snapshot, s: &ImageStats) -> String {
     )
 }
 
-/// Image a Windows Volume Shadow Copy device directly into `repo`.
+/// A partition opened for imaging: the device, which clusters are in use,
+/// and which byte ranges belong to excluded files.
+pub struct VolumeSource {
+    pub file: File,
+    pub bitmap: Option<ClusterBitmap>,
+    /// Merged byte ranges to zero.
+    pub excluded: Vec<(u64, u64)>,
+    pub opts: ImageOptions,
+}
+
+/// Open a partition for imaging.
 ///
-/// - `shadow_device`: `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN` (no trailing `\`)
-/// - `shadow_root`: `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN\` (for walking exclusions)
+/// - `device`: `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN` or a live
+///   volume (no trailing `\`)
+/// - `root`: the same, as a folder (for walking exclusions)
 /// - `all_sectors`: if `false`, queries `FSCTL_GET_VOLUME_BITMAP` to skip unallocated clusters.
-/// - `vss`: whether `shadow_device` is a shadow copy (`false` for a live volume).
+/// - `vss`: whether `device` is a shadow copy (`false` for a live volume).
 #[allow(clippy::too_many_arguments)]
-pub fn image_volume(
-    repo: &mut Repo,
-    shadow_device: &str,
-    shadow_root: &Path,
+pub fn open_volume_source(
+    device: &str,
+    root: &Path,
     mut partition: PartitionInfo,
     ignore: &Ignore,
     all_sectors: bool,
     vss: bool,
     taken_ns: Option<u64>,
-    progress: &mut dyn FnMut(&ImageProgress),
-) -> Result<(String, Snapshot, ImageStats)> {
-    let device_clean = shadow_device.trim_end_matches('\\');
+) -> Result<VolumeSource> {
+    let device_clean = device.trim_end_matches('\\');
     let handle = open_volume_read(device_clean)?;
 
     let mut errors = Vec::new();
@@ -555,17 +599,17 @@ pub fn image_volume(
         }
     };
 
-    let (excluded_ranges, excluded_files) = if ignore.is_empty() {
+    let (excluded, excluded_files) = if ignore.is_empty() {
         (Vec::new(), 0)
     } else {
         let (ranges, files, mut walk_errs) =
-            collect_excluded_ranges(shadow_root, ignore, cluster_size, file_area_offset);
+            collect_excluded_ranges(root, ignore, cluster_size, file_area_offset);
         errors.append(&mut walk_errs);
-        (ranges, files)
+        (merge_ranges(ranges), files)
     };
 
     // SAFETY: `handle` is an open, owned Win32 HANDLE; `File::from_raw_handle` takes ownership and closes it on drop.
-    let mut file = unsafe { File::from_raw_handle(handle as RawHandle) };
+    let file = unsafe { File::from_raw_handle(handle as RawHandle) };
     let opts = ImageOptions {
         partition,
         total_bytes,
@@ -577,7 +621,24 @@ pub fn image_volume(
         excluded_files,
         errors,
     };
-    image_reader(repo, &mut file, bitmap.as_ref(), &excluded_ranges, &opts, progress)
+    Ok(VolumeSource { file, bitmap, excluded, opts })
+}
+
+/// Image a Windows Volume Shadow Copy device directly into `repo`.
+#[allow(clippy::too_many_arguments)]
+pub fn image_volume(
+    repo: &mut Repo,
+    shadow_device: &str,
+    shadow_root: &Path,
+    partition: PartitionInfo,
+    ignore: &Ignore,
+    all_sectors: bool,
+    vss: bool,
+    taken_ns: Option<u64>,
+    progress: &mut dyn FnMut(&ImageProgress),
+) -> Result<(String, Snapshot, ImageStats)> {
+    let mut src = open_volume_source(shadow_device, shadow_root, partition, ignore, all_sectors, vss, taken_ns)?;
+    image_reader(repo, &mut src.file, src.bitmap.as_ref(), &src.excluded, &src.opts, progress)
 }
 
 /// Statistics from restoring a raw partition image.
@@ -586,6 +647,20 @@ pub struct RestoreImageStats {
     pub blocks: u64,
     pub bytes_written: u64,
     pub total_bytes: u64,
+}
+
+/// Stored blocks of a partition backup, in offset order.
+pub trait BlockSource {
+    fn total_bytes(&self) -> u64;
+    fn block_size(&self) -> u32;
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Partition offset and length of block `i`.
+    fn block(&self, i: usize) -> (u64, u32);
+    /// Read block `i`, checking its length and hash.
+    fn read(&mut self, i: usize) -> Result<Vec<u8>>;
 }
 
 /// Restore a raw partition image snapshot to a `.img` file.
@@ -598,10 +673,6 @@ pub fn restore_image_to_file(
     target: &Path,
     progress: &mut dyn FnMut(&RestoreImageStats),
 ) -> Result<(PathBuf, RestoreImageStats)> {
-    let img = snap.image.as_ref().ok_or_else(|| {
-        Error::Invalid("this snapshot is not a raw partition image".into())
-    })?;
-
     let out_path = if target.is_dir() {
         let letter = snap
             .source
@@ -613,6 +684,17 @@ pub fn restore_image_to_file(
     } else {
         target.to_path_buf()
     };
+    let mut src = ImageData::open(repo, snap)?;
+    let st = write_blocks_to_file(&mut src, &out_path, progress)?;
+    Ok((out_path, st))
+}
+
+/// Write a whole partition to a new file `out_path` (refuses an existing one).
+pub fn write_blocks_to_file(
+    src: &mut dyn BlockSource,
+    out_path: &Path,
+    progress: &mut dyn FnMut(&RestoreImageStats),
+) -> Result<RestoreImageStats> {
     if out_path.exists() {
         return Err(Error::Invalid(format!(
             "{} already exists; choose a new file or folder",
@@ -632,22 +714,21 @@ pub fn restore_image_to_file(
             .create_new(true)
             .open(&tmp)
             .ctx(&tmp)?;
-        // Pre-size to exact logical partition length (sparse/zero-filled gaps).
-        f.set_len(img.total_bytes).ctx(&tmp)?;
+        // Pre-size to exact logical partition length (zero-filled gaps).
+        f.set_len(src.total_bytes()).ctx(&tmp)?;
 
         let mut stats = RestoreImageStats {
             blocks: 0,
             bytes_written: 0,
-            total_bytes: img.total_bytes,
+            total_bytes: src.total_bytes(),
         };
-        let mut data_src = ImageData::open(repo, snap)?;
         // Gaps are already zero; blocks are in offset order, so this writes
         // front to back.
         let mut f = BufWriter::with_capacity(8 << 20, f);
         let mut at = 0u64;
-        for i in 0..data_src.len() {
-            let (offset, _) = data_src.block(i);
-            let data = data_src.read(i)?;
+        for i in 0..src.len() {
+            let (offset, _) = src.block(i);
+            let data = src.read(i)?;
             if offset != at {
                 f.seek(SeekFrom::Start(offset)).ctx(&tmp)?;
             }
@@ -664,8 +745,8 @@ pub fn restore_image_to_file(
 
     match res {
         Ok(stats) => {
-            fs::rename(&tmp, &out_path).ctx(&out_path)?;
-            Ok((out_path, stats))
+            fs::rename(&tmp, out_path).ctx(out_path)?;
+            Ok(stats)
         }
         Err(e) => {
             let _ = fs::remove_file(&tmp);
@@ -674,13 +755,7 @@ pub fn restore_image_to_file(
     }
 }
 
-/// Restore a raw partition image directly onto a target mounted/unmounted partition volume (e.g. `F:\`).
-///
-/// Safety guards:
-/// - `force` must be `true`.
-/// - Refuses to overwrite the Windows system drive (`SystemDrive`, typically `C:\`).
-/// - Refuses if the target partition is smaller than `img.total_bytes`.
-/// - Locks and dismounts the target volume before writing sector-aligned blocks.
+/// Restore a raw partition image snapshot onto a partition (e.g. `F:\`).
 pub fn restore_image_to_volume(
     repo: &Repo,
     snap: &Snapshot,
@@ -688,36 +763,55 @@ pub fn restore_image_to_volume(
     force: bool,
     progress: &mut dyn FnMut(&RestoreImageStats),
 ) -> Result<RestoreImageStats> {
+    let mut src = ImageData::open(repo, snap)?;
+    write_blocks_to_volume(&mut src, target_root, force, progress)
+}
+
+/// Write a whole partition onto the partition at `target_root` (e.g. `F:\`
+/// or `\\?\Volume{...}\`), overwriting everything on it.
+///
+/// Safety guards:
+/// - `force` must be `true`.
+/// - Refuses to overwrite the Windows system drive (`SystemDrive`, typically `C:\`).
+/// - Refuses if the target partition is smaller than the backup.
+/// - Locks and dismounts the target volume before writing.
+pub fn write_blocks_to_volume(
+    src: &mut dyn BlockSource,
+    target_root: &str,
+    force: bool,
+    progress: &mut dyn FnMut(&RestoreImageStats),
+) -> Result<RestoreImageStats> {
     if !force {
         return Err(Error::Invalid(
-            "writing a raw image directly to a partition overwrites everything on it; pass --force to confirm".into(),
+            "writing a backup directly to a partition overwrites everything on it; pass --force to confirm".into(),
         ));
     }
-    let img = snap.image.as_ref().ok_or_else(|| {
-        Error::Invalid("this snapshot is not a raw partition image".into())
-    })?;
-
-    let drive = target_root
-        .trim()
-        .trim_end_matches(['\\', '/'])
-        .to_ascii_uppercase();
-    if drive.len() != 2 || !drive.as_bytes()[0].is_ascii_alphabetic() || drive.as_bytes()[1] != b':' {
+    let total = src.total_bytes();
+    let trimmed = target_root.trim().trim_end_matches(['\\', '/']);
+    let (dev, shown) = if trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        let drive = trimmed.to_ascii_uppercase();
+        let sys_drive = std::env::var("SystemDrive")
+            .unwrap_or_else(|_| "C:".into())
+            .trim()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_uppercase();
+        if drive == sys_drive {
+            return Err(Error::Invalid(format!(
+                "refusing to overwrite the running Windows system partition ({drive}\\)"
+            )));
+        }
+        (format!(r"\\.\{drive}"), format!("{drive}\\"))
+    } else if trimmed.starts_with(r"\\?\Volume{") {
+        (trimmed.to_string(), trimmed.to_string())
+    } else {
         return Err(Error::Invalid(format!(
             "'{target_root}' is not a drive letter like F:\\"
         )));
-    }
-    let sys_drive = std::env::var("SystemDrive")
-        .unwrap_or_else(|_| "C:".into())
-        .trim()
-        .trim_end_matches(['\\', '/'])
-        .to_ascii_uppercase();
-    if drive == sys_drive {
-        return Err(Error::Invalid(format!(
-            "refusing to overwrite the running Windows system partition ({drive}\\)"
-        )));
-    }
+    };
 
-    let dev = format!(r"\\.\{drive}");
     let w = wide(&dev);
     let h = unsafe {
         CreateFileW(
@@ -739,20 +833,12 @@ pub fn restore_image_to_volume(
         DeviceIoControl(h, FSCTL_ALLOW_EXTENDED_DASD_IO, null(), 0, null_mut(), 0, &mut returned, null_mut());
     }
 
-    let mut data_src = match ImageData::open(repo, snap) {
-        Ok(d) => d,
-        Err(e) => {
-            unsafe { CloseHandle(h) };
-            return Err(e);
-        }
-    };
-
     let target_len = query_volume_length(h).unwrap_or(0);
-    if target_len < img.total_bytes {
+    if target_len < total {
         unsafe { CloseHandle(h) };
         return Err(Error::Invalid(format!(
-            "target partition {drive}\\ is {} bytes, smaller than the image ({} bytes)",
-            target_len, img.total_bytes
+            "target partition {shown} is {} bytes, smaller than the backup ({total} bytes)",
+            target_len
         )));
     }
 
@@ -763,7 +849,7 @@ pub fn restore_image_to_volume(
         let e = std::io::Error::last_os_error();
         unsafe { CloseHandle(h) };
         return Err(Error::Invalid(format!(
-            "could not lock {drive}\\ (close any open files or Explorer windows on it): {e}"
+            "could not lock {shown} (close any open files or Explorer windows on it): {e}"
         )));
     }
 
@@ -776,40 +862,43 @@ pub fn restore_image_to_volume(
             DeviceIoControl(h, FSCTL_UNLOCK_VOLUME, null(), 0, null_mut(), 0, &mut returned, null_mut());
             CloseHandle(h);
         }
-        return Err(Error::Invalid(format!("could not dismount {drive}\\: {e}")));
+        return Err(Error::Invalid(format!("could not dismount {shown}: {e}")));
     }
 
-    // Write every block sequentially, zero-filling gaps so old sectors don't bleed through.
+    // Write every block in order, zero-filling gaps so old sectors don't
+    // bleed through. Unbuffered writes need sector-aligned memory.
     let mut file = unsafe { File::from_raw_handle(h as RawHandle) };
-    let block_size = img.block_size.max(4096) as u64;
-    let zero_buf = vec![0u8; block_size as usize];
+    let block_size = u64::from(src.block_size().max(4096));
+    let mut raw = vec![0u8; block_size as usize + 4096];
+    let shift = raw.as_ptr().align_offset(4096);
     let mut block_idx = 0usize;
     let mut offset = 0u64;
     let mut stats = RestoreImageStats {
         blocks: 0,
         bytes_written: 0,
-        total_bytes: img.total_bytes,
+        total_bytes: total,
     };
 
     let write_res = (|| -> Result<()> {
-        while offset < img.total_bytes {
-            let len = (img.total_bytes - offset).min(block_size) as usize;
-            if block_idx < data_src.len() && data_src.block(block_idx).0 == offset {
-                let data = data_src.read(block_idx)?;
+        while offset < total {
+            let len = (total - offset).min(block_size) as usize;
+            let buf = &mut raw[shift..shift + len];
+            if block_idx < src.len() && src.block(block_idx).0 == offset {
+                let data = src.read(block_idx)?;
                 if data.len() != len {
                     return Err(Error::Corrupt(format!(
-                        "image block at offset {offset:#x} is {} bytes, expected {len}",
+                        "block at offset {offset:#x} is {} bytes, expected {len}",
                         data.len()
                     )));
                 }
-                file.write_all(&data).ctx(Path::new(&dev))?;
+                buf.copy_from_slice(&data);
                 block_idx += 1;
                 stats.blocks += 1;
-                stats.bytes_written += data.len() as u64;
             } else {
-                file.write_all(&zero_buf[..len]).ctx(Path::new(&dev))?;
-                stats.bytes_written += len as u64;
+                buf.fill(0);
             }
+            file.write_all(buf).ctx(Path::new(&dev))?;
+            stats.bytes_written += len as u64;
             offset += len as u64;
             progress(&stats);
         }

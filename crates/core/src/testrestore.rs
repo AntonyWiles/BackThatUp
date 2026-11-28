@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, IoCtx, Result};
 use crate::repo::{Repo, now_secs};
+use crate::partition::BlockSource;
 use crate::restore::restore_file;
 use crate::snapshot::{Entry, Kind, Snapshot};
 
