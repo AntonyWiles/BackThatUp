@@ -674,7 +674,7 @@ fn full_verify_runs_when_due_and_finds_damage() {
     assert!(!rec.ok, "{}", rec.summary);
     assert!(rec.summary.contains("verify FAILED: 1 chunks damaged"), "{}", rec.summary);
     assert!(lines.iter().any(|l| l == "full verify"), "{lines:?}");
-    assert!(lines.iter().any(|l| l.starts_with("full verify: ") && l.contains(" chunks")));
+    assert!(lines.iter().any(|l| l.starts_with("full verify: ") && l.contains(" blocks")));
     // A failed check isn't recorded, so the next run checks again.
     assert_eq!(store.load_state().last_full_verify["full"], first - 8 * 86_400);
     let rec = runner::run_job(&store, &job, &mut |_| {});

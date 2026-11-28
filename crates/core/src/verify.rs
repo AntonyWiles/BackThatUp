@@ -1,7 +1,8 @@
 //! Check a repository is complete and undamaged.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
+use crate::container::ContainerReader;
 use crate::error::Result;
 use crate::repo::Repo;
 use crate::snapshot::ChunkId;
@@ -23,16 +24,30 @@ pub struct Report {
     pub bad_snapshots: Vec<String>,
     /// Whether chunk contents were read and re-hashed.
     pub full: bool,
+    /// Partition image files referenced by a snapshot.
+    pub images: usize,
+    /// Image files on disk that no snapshot uses.
+    pub unreferenced_images: usize,
+    /// Referenced image files that are not on disk.
+    pub missing_images: Vec<String>,
+    /// Image files whose index can't be read, or (full check) with a block
+    /// that doesn't read back or match its hash.
+    pub damaged_images: Vec<(String, String)>,
 }
 
 impl Report {
     pub fn ok(&self) -> bool {
-        self.missing.is_empty() && self.damaged.is_empty() && self.bad_snapshots.is_empty()
+        self.missing.is_empty()
+            && self.damaged.is_empty()
+            && self.bad_snapshots.is_empty()
+            && self.missing_images.is_empty()
+            && self.damaged_images.is_empty()
     }
 }
 
-/// Quick check: every chunk a snapshot needs exists. With `full`, every
-/// stored chunk is also read back, decompressed and re-hashed.
+/// Quick check: every chunk a snapshot needs exists, and every image file it
+/// needs exists with a readable index. With `full`, every stored chunk and
+/// every image block is also read back, decompressed and re-hashed.
 pub fn verify(
     repo: &mut Repo,
     full: bool,
@@ -44,11 +59,16 @@ pub fn verify(
     };
 
     let mut referenced: HashSet<ChunkId> = HashSet::new();
+    // Image file name -> blocks its snapshot says it holds.
+    let mut images: BTreeMap<String, u64> = BTreeMap::new();
     match repo.snapshots() {
         Ok(snaps) => {
             report.snapshots = snaps.len();
             for (_, s) in &snaps {
                 referenced.extend(s.referenced_chunks());
+                if let (Some(name), Some(img)) = (s.container(), &s.image) {
+                    images.insert(name.to_owned(), img.stored_blocks);
+                }
             }
         }
         Err(e) => report.bad_snapshots.push(e.to_string()),
@@ -61,15 +81,52 @@ pub fn verify(
     report.missing = referenced.difference(&stored).copied().collect();
     report.missing.sort();
 
+    let on_disk: HashSet<String> = repo.image_names()?.into_iter().collect();
+    report.images = images.len();
+    report.unreferenced_images = on_disk.iter().filter(|n| !images.contains_key(*n)).count();
+    let mut readers = Vec::new();
+    for (name, blocks) in &images {
+        if !on_disk.contains(name) {
+            report.missing_images.push(name.clone());
+            continue;
+        }
+        match repo.image_path(name).and_then(|p| ContainerReader::open(&p)) {
+            Ok(r) if r.index.len() as u64 != *blocks => report.damaged_images.push((
+                name.clone(),
+                format!("holds {} blocks, its snapshot expects {blocks}", r.index.len()),
+            )),
+            Ok(r) => readers.push((name.clone(), r)),
+            Err(e) => report.damaged_images.push((name.clone(), e.to_string())),
+        }
+    }
+
     if full {
         let mut ids: Vec<_> = stored.into_iter().collect();
         ids.sort();
-        let total = ids.len();
-        for (i, id) in ids.iter().enumerate() {
+        let total = ids.len() + readers.iter().map(|(_, r)| r.index.len()).sum::<usize>();
+        let mut done = 0;
+        for id in &ids {
             if let Err(e) = repo.get_chunk(id) {
                 report.damaged.push((*id, e.to_string()));
             }
-            progress(i + 1, total);
+            done += 1;
+            progress(done, total);
+        }
+        for (name, r) in &mut readers {
+            let mut bad = 0usize;
+            let mut first = None;
+            for i in 0..r.index.len() {
+                if let Err(e) = r.read_block(i) {
+                    bad += 1;
+                    first.get_or_insert(e.to_string());
+                }
+                done += 1;
+                progress(done, total);
+            }
+            if let Some(e) = first {
+                let more = if bad > 1 { format!(" ({bad} bad blocks)") } else { String::new() };
+                report.damaged_images.push((name.clone(), format!("{e}{more}")));
+            }
         }
     }
     Ok(report)

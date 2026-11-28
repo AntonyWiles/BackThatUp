@@ -272,7 +272,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             let detail = match &s.image {
                                 Some(img) => format!(
                                     "{} blocks · {}",
-                                    img.blocks.len(),
+                                    img.block_count(),
                                     human_bytes(img.total_bytes)
                                 ),
                                 None => format!("{} files · {}", s.files, human_bytes(s.bytes)),
@@ -520,14 +520,19 @@ fn image_card(ui: &mut egui::Ui, snap: &Snapshot, img: &btu_core::snapshot::Part
             for (k, val) in [
                 ("Partition size", human_bytes(img.total_bytes)),
                 ("Block size", human_bytes(u64::from(img.block_size))),
-                ("Stored blocks", img.blocks.len().to_string()),
+                ("Stored blocks", img.block_count().to_string()),
                 ("Unallocated, skipped", human_bytes(img.unallocated_bytes)),
                 (
                     "Excluded, zeroed",
                     format!("{} ({} files)", human_bytes(img.excluded_bytes), img.excluded_files),
                 ),
                 ("Zero blocks, skipped", human_bytes(img.zero_bytes)),
+                ("Image file", img.container.clone()),
+                ("Image file size", human_bytes(img.stored_bytes)),
             ] {
+                if val.is_empty() || (k == "Image file size" && img.container.is_empty()) {
+                    continue;
+                }
                 ui.label(RichText::new(k).color(MUTED));
                 ui.label(val);
                 ui.end_row();
@@ -815,21 +820,24 @@ pub fn verify_repo(app: &mut App, ctx: &egui::Context, repo: PathBuf, full: bool
             let mut repo = Repo::open(&repo).map_err(|e| e.to_string())?;
             let r = verify::verify(&mut repo, full, &mut |d, n| {
                 if !cancel.load(Ordering::Relaxed) {
-                    set(format!("chunk {d} of {n}"))
+                    set(format!("{d} of {n}"))
                 }
             })
             .map_err(|e| e.to_string())?;
-            let msg = format!(
+            let mut msg = format!(
                 "{} snapshots, {} chunks referenced, {} stored, {} unused",
                 r.snapshots, r.referenced, r.stored, r.unreferenced
             );
+            if r.images > 0 {
+                msg.push_str(&format!(", {} image files", r.images));
+            }
             if r.ok() {
                 Ok(format!("Check OK: {msg}"))
             } else {
                 Err(format!(
-                    "Check FAILED: {} missing, {} damaged chunks, {} unreadable snapshots ({msg})",
-                    r.missing.len(),
-                    r.damaged.len(),
+                    "Check FAILED: {} missing, {} damaged, {} unreadable snapshots ({msg})",
+                    r.missing.len() + r.missing_images.len(),
+                    r.damaged.len() + r.damaged_images.len(),
                     r.bad_snapshots.len()
                 ))
             }

@@ -680,13 +680,15 @@ fn cmd_partition_backup(a: &Args) -> Result<(), String> {
                 snap.source
             );
             println!(
-                "  {} total, {} read, {} blocks stored, {} new chunks, {} written",
+                "  {} total, {} read, {} blocks stored, {} written",
                 human_bytes(s.total_bytes),
                 human_bytes(s.bytes_read),
                 s.blocks_stored,
-                s.new_chunks,
                 human_bytes(s.bytes_stored)
             );
+            if let Some(name) = snap.container() {
+                println!("  file: {}", repo.image_path(name).map_err(|e| e.to_string())?.display());
+            }
             println!(
                 "  {} unallocated skipped, {} excluded ({} files), {} zero skipped  ({:.1}s)",
                 human_bytes(s.unallocated_bytes),
@@ -785,7 +787,7 @@ fn cmd_snapshots(a: &Args) -> Result<(), String> {
             ""
         };
         let count = match &s.image {
-            Some(img) => format!("{} blk", img.blocks.len()),
+            Some(img) => format!("{} blk", img.block_count()),
             None => s.files.to_string(),
         };
         println!(
@@ -849,11 +851,18 @@ fn cmd_ls(a: &Args) -> Result<(), String> {
         println!(
             "  Size:      {} ({} stored blocks, {} unallocated skipped, {} excluded, {} zero skipped)",
             human_bytes(img.total_bytes),
-            img.blocks.len(),
+            img.block_count(),
             human_bytes(img.unallocated_bytes),
             human_bytes(img.excluded_bytes),
             human_bytes(img.zero_bytes)
         );
+        if !img.container.is_empty() {
+            println!(
+                "  File:      {} ({})",
+                repo.image_path(&img.container).map_err(|e| e.to_string())?.display(),
+                human_bytes(img.stored_bytes)
+            );
+        }
         return Ok(());
     }
     let prefix = p
@@ -984,7 +993,7 @@ fn cmd_verify(a: &Args) -> Result<(), String> {
     let t0 = Instant::now();
     let mut status = Status::new();
     let r = verify::verify(&mut repo, full, &mut |done, total| {
-        status.show(|| format!("checking chunk {done} of {total}"))
+        status.show(|| format!("checking {done} of {total}"))
     })
     .map_err(|e| e.to_string())?;
     status.clear();
@@ -1001,6 +1010,15 @@ fn cmd_verify(a: &Args) -> Result<(), String> {
     }
     for (id, why) in r.damaged.iter().take(20) {
         println!("  damaged chunk {}: {why}", &id.to_hex()[..12]);
+    }
+    if r.images > 0 || r.unreferenced_images > 0 {
+        println!("{} image files referenced, {} unused", r.images, r.unreferenced_images);
+    }
+    for name in &r.missing_images {
+        println!("  missing image file: {name}");
+    }
+    for (name, why) in &r.damaged_images {
+        println!("  damaged image file {name}: {why}");
     }
     let kind = if full {
         "Full check (all data re-read)"
@@ -1021,8 +1039,8 @@ fn cmd_verify(a: &Args) -> Result<(), String> {
     } else {
         Err(format!(
             "{kind}: FAILED - {} missing, {} damaged, {} unreadable snapshots",
-            r.missing.len(),
-            r.damaged.len(),
+            r.missing.len() + r.missing_images.len(),
+            r.damaged.len() + r.damaged_images.len(),
             r.bad_snapshots.len()
         ))
     }
@@ -1398,6 +1416,13 @@ fn run_prune(repo: &mut Repo, dry: bool) -> Result<(), String> {
         r.chunks_kept,
         r.snapshots
     );
+    if r.images_removed > 0 {
+        println!(
+            "{} {} unused image files",
+            if dry { "Would remove" } else { "Removed" },
+            r.images_removed
+        );
+    }
     if r.stray_temp_files > 0 {
         println!(
             "Cleaned up {} temporary files from interrupted backups",

@@ -191,6 +191,8 @@ pub struct PruneReport {
     pub chunks_removed: usize,
     pub bytes_freed: u64,
     pub stray_temp_files: usize,
+    /// Partition image files no snapshot used any more.
+    pub images_removed: usize,
 }
 
 /// Delete every chunk no snapshot refers to, and leftover temporary files.
@@ -214,8 +216,26 @@ pub fn prune(
     })?;
     report.snapshots = snaps.len();
     let mut used: HashSet<ChunkId> = HashSet::new();
+    let mut used_images: HashSet<&str> = HashSet::new();
     for (_, s) in &snaps {
         used.extend(s.referenced_chunks());
+        used_images.extend(s.container());
+    }
+
+    for name in repo.image_names()? {
+        if used_images.contains(name.as_str()) {
+            continue;
+        }
+        let p = repo.image_path(&name)?;
+        report.bytes_freed += std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        if !dry_run {
+            match std::fs::remove_file(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::io(&p, e)),
+            }
+        }
+        report.images_removed += 1;
     }
 
     let mut unused: Vec<ChunkId> = repo
@@ -239,8 +259,12 @@ pub fn prune(
     }
     if !dry_run {
         repo.log(&format!(
-            "prune: removed {} unused chunks ({} bytes), kept {}, cleaned {} temporary files",
-            report.chunks_removed, report.bytes_freed, report.chunks_kept, report.stray_temp_files
+            "prune: removed {} unused chunks and {} image files ({} bytes), kept {} chunks, cleaned {} temporary files",
+            report.chunks_removed,
+            report.images_removed,
+            report.bytes_freed,
+            report.chunks_kept,
+            report.stray_temp_files
         ));
     }
     Ok(report)

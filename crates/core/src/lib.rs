@@ -7,6 +7,7 @@
 //! config              JSON: format version, compression, chunker sizes
 //! chunks/ab/abcd...   content-addressed objects, named by BLAKE3 of their plaintext
 //! snapshots/<id>      one object per backup run: the file tree + chunk references
+//! images/*.btuimg     partition images, one self-contained file per run (see container)
 //! logs/YYYY-MM.log    what each backup, forget and prune did
 //! lock                held open by the process that is changing the repository
 //! ```
@@ -16,6 +17,7 @@
 //! which is not implemented yet.
 
 pub mod backup;
+pub mod container;
 pub mod error;
 pub mod forget;
 pub mod ignore;

@@ -472,12 +472,15 @@ fn run_partition(
                 Ok((id, snap, s)) => {
                     unreadable.extend(snap.errors.iter().cloned());
                     let mut desc = format!(
-                        "{name}: partition image {} ({read_from}), {}, {} blocks, {} new data",
+                        "{name}: partition image {} ({read_from}), {}, {} blocks, {} written",
                         &id[..12],
                         btu_core_human(s.total_bytes),
                         s.blocks_stored,
                         btu_core_human(s.bytes_stored)
                     );
+                    if let Some(file) = snap.container() {
+                        desc.push_str(&format!(", file {file}"));
+                    }
                     if s.unallocated_bytes > 0 {
                         desc.push_str(&format!(", {} free skipped", btu_core_human(s.unallocated_bytes)));
                     }
@@ -645,7 +648,7 @@ fn verify_after_run(
     progress(if full { "full verify" } else { "verifying" });
     let r = verify::verify(repo, full, &mut |done, total| {
         if done % 256 == 0 || done == total {
-            progress(&format!("full verify: {done} of {total} chunks"));
+            progress(&format!("full verify: {done} of {total} blocks"));
         }
     })
     .map_err(|e| format!("verify: {e}"))?;
@@ -656,6 +659,12 @@ fn verify_after_run(
         }
         if !r.damaged.is_empty() {
             bad.push(format!("{} chunks damaged", r.damaged.len()));
+        }
+        if !r.missing_images.is_empty() {
+            bad.push(format!("image files missing: {}", r.missing_images.join(", ")));
+        }
+        for (name, why) in &r.damaged_images {
+            bad.push(format!("image file {name} damaged: {why}"));
         }
         if !r.bad_snapshots.is_empty() {
             bad.push(format!("{} snapshots unreadable", r.bad_snapshots.len()));

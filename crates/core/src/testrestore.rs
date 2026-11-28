@@ -46,8 +46,8 @@ pub fn test_restore(
     keep: bool,
     progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Result<Report> {
-    if let Some(img) = &snap.image {
-        return test_restore_image(repo, snap, img, sample, progress);
+    if snap.image.is_some() {
+        return test_restore_image(repo, snap, sample, progress);
     }
 
     let mut files: Vec<&Entry> = snap
@@ -150,40 +150,29 @@ pub fn test_restore(
 fn test_restore_image(
     repo: &Repo,
     snap: &Snapshot,
-    img: &crate::snapshot::PartitionImage,
     sample: Option<usize>,
     progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Result<Report> {
-    let mut blocks: Vec<&crate::snapshot::ImageBlock> = img.blocks.iter().collect();
+    let mut data = crate::partition::ImageData::open(repo, snap)?;
+    let mut picks: Vec<usize> = (0..data.len()).collect();
     if let Some(n) = sample
-        && n < blocks.len()
+        && n < picks.len()
     {
-        shuffle(&mut blocks, now_secs() ^ u64::from(std::process::id()) << 32);
-        blocks.truncate(n);
-        blocks.sort_by_key(|b| b.offset);
+        shuffle(&mut picks, now_secs() ^ u64::from(std::process::id()) << 32);
+        picks.truncate(n);
+        picks.sort_unstable();
     }
     let mut r = Report::default();
-    let total = blocks.len();
-    for (i, b) in blocks.iter().enumerate() {
-        let label = format!("offset {:#x}", b.offset);
+    let total = picks.len();
+    for (i, &b) in picks.iter().enumerate() {
+        let (offset, length) = data.block(b);
+        let label = format!("offset {offset:#x}");
         progress(i + 1, total, &label);
         r.checked += 1;
-        r.bytes += u64::from(b.length);
-        match repo.get_chunk(&b.chunk) {
-            Ok(data) => {
-                if data.len() as u32 != b.length {
-                    r.failures.push(format!(
-                        "{label}: restored {} bytes, expected {}",
-                        data.len(),
-                        b.length
-                    ));
-                } else {
-                    r.identical += 1;
-                }
-            }
-            Err(err) => {
-                r.failures.push(format!("{label}: restore failed: {err}"));
-            }
+        r.bytes += u64::from(length);
+        match data.read(b) {
+            Ok(_) => r.identical += 1,
+            Err(err) => r.failures.push(format!("{label}: restore failed: {err}")),
         }
     }
     repo.log(&format!(

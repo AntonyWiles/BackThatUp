@@ -4,12 +4,14 @@
 //! in fixed-size blocks (1 MiB), skips unallocated clusters via
 //! `FSCTL_GET_VOLUME_BITMAP` (unless all sectors are requested), zeroes out
 //! clusters belonging to excluded files/folders via `FSCTL_GET_RETRIEVAL_POINTERS`,
-//! elides all-zero blocks, and stores non-zero blocks as content-addressed,
-//! compressed, deduplicated chunks in a BackThatUp [`Repo`].
+//! elides all-zero blocks, and writes the non-zero blocks, compressed, into one
+//! image file per run (see [`crate::container`]) in the repository's `images/`
+//! folder. The repository's snapshot records which file it is. Images made by
+//! earlier versions, stored as chunks, still restore.
 
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
@@ -29,10 +31,11 @@ use windows_sys::Win32::System::Ioctl::{
     VOLUME_BITMAP_BUFFER,
 };
 
+use crate::container::{ContainerReader, ContainerWriter};
 use crate::error::{Error, IoCtx, Result};
 use crate::ignore::Ignore;
 use crate::repo::{Repo, now_ns, now_secs};
-use crate::snapshot::{ChunkId, ImageBlock, PartitionImage, PartitionInfo, Snapshot};
+use crate::snapshot::{ImageBlock, PartitionImage, PartitionInfo, Snapshot};
 
 /// Default raw image block size: 1 MiB (sector-aligned for both 512B and 4KiB).
 pub const DEFAULT_BLOCK_SIZE: u32 = 1 << 20;
@@ -126,7 +129,7 @@ pub struct ImageStats {
     pub total_bytes: u64,
     pub bytes_read: u64,
     pub blocks_stored: u64,
-    pub new_chunks: u64,
+    /// Size of the image file (so far, while it is being written).
     pub bytes_stored: u64,
     pub unallocated_bytes: u64,
     pub excluded_bytes: u64,
@@ -229,7 +232,6 @@ pub fn image_reader<R: Read + Seek>(
             Ok((id, snap, stats))
         }
         Err(e) => {
-            let _ = repo.flush();
             repo.log(&format!("partition image of {} FAILED: {e}", opts.partition.mount));
             Err(e)
         }
@@ -248,7 +250,17 @@ fn run_image<R: Read + Seek>(
     let block_size = opts.block_size.max(4096) as u64;
     let total = opts.total_bytes;
     let excluded = merge_ranges(excluded_ranges.to_vec());
-    let mut blocks: Vec<ImageBlock> = Vec::new();
+    let (time, time_ns) = match opts.taken_ns {
+        Some(ns) => (ns / 1_000_000_000, ns),
+        None => (now_secs(), now_ns()),
+    };
+
+    let dir = repo.images_dir();
+    fs::create_dir_all(&dir).ctx(&dir)?;
+    let name = image_file_name(repo, &opts.partition.mount, time)?;
+    let path = repo.image_path(&name)?;
+    let mut out = ContainerWriter::create(&path, repo.config.compression, block_size as u32, total)?;
+
     let mut need_seek = true;
     let mut offset = 0u64;
     let mut buf = vec![0u8; block_size as usize];
@@ -291,29 +303,15 @@ fn run_image<R: Read + Seek>(
         if is_all_zero(slice) {
             stats.zero_bytes += len as u64;
         } else {
-            let chunk = ChunkId::of(slice);
-            if repo.queue_chunk(chunk, slice.to_vec())? {
-                stats.new_chunks += 1;
-            }
+            out.push(offset, slice.to_vec())?;
             stats.blocks_stored += 1;
-            blocks.push(ImageBlock {
-                offset,
-                length: len as u32,
-                chunk,
-            });
         }
 
-        stats.bytes_stored = repo.written_in_background();
+        stats.bytes_stored = out.written();
         offset += len as u64;
         progress(&ImageProgress { offset, total, stats });
     }
 
-    stats.bytes_stored = repo.flush()?;
-
-    let (time, time_ns) = match opts.taken_ns {
-        Some(ns) => (ns / 1_000_000_000, ns),
-        None => (now_secs(), now_ns()),
-    };
     let image = PartitionImage {
         block_size: block_size as u32,
         total_bytes: total,
@@ -322,9 +320,12 @@ fn run_image<R: Read + Seek>(
         excluded_bytes: stats.excluded_bytes,
         zero_bytes: stats.zero_bytes,
         excluded_files: stats.excluded_files,
-        blocks,
+        blocks: Vec::new(),
+        container: name,
+        stored_blocks: stats.blocks_stored,
+        stored_bytes: 0,
     };
-    let snap = Snapshot {
+    let mut snap = Snapshot {
         time,
         time_ns,
         host: std::env::var("COMPUTERNAME").unwrap_or_default(),
@@ -341,8 +342,121 @@ fn run_image<R: Read + Seek>(
         restored: Vec::new(),
         entries: Vec::new(),
     };
-    let id = repo.save_snapshot(&snap)?;
-    Ok((id, snap))
+    // The file carries its own description, so it can be restored alone.
+    let meta = serde_json::to_vec(&snap).expect("snapshot serializes");
+    let size = out.finish(&meta)?;
+    stats.bytes_stored = size;
+    if let Some(img) = snap.image.as_mut() {
+        img.stored_bytes = size;
+    }
+    match repo.save_snapshot(&snap) {
+        Ok(id) => Ok((id, snap)),
+        Err(e) => {
+            let _ = fs::remove_file(&path);
+            Err(e)
+        }
+    }
+}
+
+/// `C-20261129-153012.btuimg`: the drive and when the image was taken.
+fn image_file_name(repo: &Repo, mount: &str, time: u64) -> Result<String> {
+    let mut chars = mount.chars();
+    let drive = match (chars.next(), chars.next()) {
+        (Some(c), Some(':')) if c.is_ascii_alphabetic() => c.to_ascii_uppercase().to_string(),
+        _ => "volume".to_string(),
+    };
+    let stamp = match crate::time::Local::of(time) {
+        Some(l) => format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+            l.year, l.month, l.day, l.hour, l.minute, l.second
+        ),
+        None => time.to_string(),
+    };
+    let ext = crate::container::EXTENSION;
+    for n in 1..1000 {
+        let name = if n == 1 {
+            format!("{drive}-{stamp}.{ext}")
+        } else {
+            format!("{drive}-{stamp}-{n}.{ext}")
+        };
+        let p = repo.image_path(&name)?;
+        if !p.exists() && !p.with_extension("tmp").exists() {
+            return Ok(name);
+        }
+    }
+    Err(Error::Invalid("could not choose a file name for the image".into()))
+}
+
+/// The stored blocks of an image snapshot, wherever they are kept.
+pub struct ImageData<'a> {
+    repo: &'a Repo,
+    src: ImageSrc<'a>,
+}
+
+enum ImageSrc<'a> {
+    Chunks(&'a [ImageBlock]),
+    Container(ContainerReader),
+}
+
+impl<'a> ImageData<'a> {
+    pub fn open(repo: &'a Repo, snap: &'a Snapshot) -> Result<ImageData<'a>> {
+        let img = snap
+            .image
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("this snapshot is not a raw partition image".into()))?;
+        let src = if img.container.is_empty() {
+            ImageSrc::Chunks(&img.blocks)
+        } else {
+            let r = ContainerReader::open(&repo.image_path(&img.container)?)?;
+            if r.total_bytes != img.total_bytes || r.index.len() as u64 != img.stored_blocks {
+                return Err(Error::Corrupt(format!(
+                    "{}: does not match its snapshot",
+                    r.path().display()
+                )));
+            }
+            ImageSrc::Container(r)
+        };
+        Ok(ImageData { repo, src })
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.src {
+            ImageSrc::Chunks(b) => b.len(),
+            ImageSrc::Container(r) => r.index.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Partition offset and length of block `i`.
+    pub fn block(&self, i: usize) -> (u64, u32) {
+        match &self.src {
+            ImageSrc::Chunks(b) => (b[i].offset, b[i].length),
+            ImageSrc::Container(r) => (r.index[i].offset, r.index[i].length),
+        }
+    }
+
+    /// Read block `i`, checking its length and hash.
+    pub fn read(&mut self, i: usize) -> Result<Vec<u8>> {
+        match &mut self.src {
+            ImageSrc::Chunks(b) => {
+                let b = &b[i];
+                let data = self.repo.get_chunk(&b.chunk)?;
+                if data.len() as u32 != b.length {
+                    return Err(Error::Corrupt(format!(
+                        "image block at offset {:#x}: decoded {} bytes, expected {}",
+                        b.offset,
+                        data.len(),
+                        b.length
+                    )));
+                }
+                Ok(data)
+            }
+            ImageSrc::Container(r) => r.read_block(i),
+        }
+    }
 }
 
 fn read_full<R: Read>(r: &mut R, mut buf: &mut [u8]) -> std::io::Result<()> {
@@ -372,14 +486,14 @@ fn is_all_zero(buf: &[u8]) -> bool {
 
 fn image_summary(id: &str, snap: &Snapshot, s: &ImageStats) -> String {
     format!(
-        "partition image {} of {}{}: {} bytes total, {} read, {} blocks stored, {} new chunks, {} bytes written, {} unallocated skipped, {} excluded ({} files), {} zero skipped, {} errors",
+        "partition image {} of {}{} in {}: {} bytes total, {} read, {} blocks stored, {} bytes written, {} unallocated skipped, {} excluded ({} files), {} zero skipped, {} errors",
         &id[..12],
         snap.source,
         if snap.vss { " (shadow copy)" } else { "" },
+        snap.container().unwrap_or("chunks"),
         s.total_bytes,
         s.bytes_read,
         s.blocks_stored,
-        s.new_chunks,
         s.bytes_stored,
         s.unallocated_bytes,
         s.excluded_bytes,
@@ -513,7 +627,7 @@ pub fn restore_image_to_file(
 
     let tmp = out_path.with_extension("btu-img-tmp");
     let res = (|| -> Result<RestoreImageStats> {
-        let mut f = OpenOptions::new()
+        let f = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)
@@ -526,22 +640,24 @@ pub fn restore_image_to_file(
             bytes_written: 0,
             total_bytes: img.total_bytes,
         };
-        for b in &img.blocks {
-            let data = repo.get_chunk(&b.chunk)?;
-            if data.len() as u32 != b.length {
-                return Err(Error::Corrupt(format!(
-                    "image block at offset {:#x}: decoded {} bytes, expected {}",
-                    b.offset,
-                    data.len(),
-                    b.length
-                )));
+        let mut data_src = ImageData::open(repo, snap)?;
+        // Gaps are already zero; blocks are in offset order, so this writes
+        // front to back.
+        let mut f = BufWriter::with_capacity(8 << 20, f);
+        let mut at = 0u64;
+        for i in 0..data_src.len() {
+            let (offset, _) = data_src.block(i);
+            let data = data_src.read(i)?;
+            if offset != at {
+                f.seek(SeekFrom::Start(offset)).ctx(&tmp)?;
             }
-            f.seek(SeekFrom::Start(b.offset)).ctx(&tmp)?;
             f.write_all(&data).ctx(&tmp)?;
+            at = offset + data.len() as u64;
             stats.blocks += 1;
             stats.bytes_written += data.len() as u64;
             progress(&stats);
         }
+        let f = f.into_inner().map_err(|e| Error::io(&tmp, e.into_error()))?;
         f.sync_all().ctx(&tmp)?;
         Ok(stats)
     })();
@@ -623,6 +739,14 @@ pub fn restore_image_to_volume(
         DeviceIoControl(h, FSCTL_ALLOW_EXTENDED_DASD_IO, null(), 0, null_mut(), 0, &mut returned, null_mut());
     }
 
+    let mut data_src = match ImageData::open(repo, snap) {
+        Ok(d) => d,
+        Err(e) => {
+            unsafe { CloseHandle(h) };
+            return Err(e);
+        }
+    };
+
     let target_len = query_volume_length(h).unwrap_or(0);
     if target_len < img.total_bytes {
         unsafe { CloseHandle(h) };
@@ -670,16 +794,12 @@ pub fn restore_image_to_volume(
     let write_res = (|| -> Result<()> {
         while offset < img.total_bytes {
             let len = (img.total_bytes - offset).min(block_size) as usize;
-            if let Some(b) = img.blocks.get(block_idx)
-                && b.offset == offset
-            {
-                let data = repo.get_chunk(&b.chunk)?;
-                if data.len() as u32 != b.length {
+            if block_idx < data_src.len() && data_src.block(block_idx).0 == offset {
+                let data = data_src.read(block_idx)?;
+                if data.len() != len {
                     return Err(Error::Corrupt(format!(
-                        "image block at offset {:#x}: decoded {} bytes, expected {}",
-                        b.offset,
-                        data.len(),
-                        b.length
+                        "image block at offset {offset:#x} is {} bytes, expected {len}",
+                        data.len()
                     )));
                 }
                 file.write_all(&data).ctx(Path::new(&dev))?;
@@ -1071,7 +1191,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_partition_image_dedup_verify_and_restore_roundtrip() {
+    fn synthetic_partition_image_container_verify_and_restore_roundtrip() {
         let dir = TempDir::new("roundtrip");
         let repo_path = dir.0.join("repo");
         let mut repo = Repo::init(&repo_path, Compression::Fast).unwrap();
@@ -1132,28 +1252,41 @@ mod tests {
         let (id1, snap1, st1) =
             image_reader(&mut repo, &mut cursor, Some(&bm), &excluded, &opts, &mut |_| {}).unwrap();
         assert_eq!(st1.blocks_stored, 2); // Block 0 and Block 2
-        assert_eq!(st1.new_chunks, 2);
         assert_eq!(st1.unallocated_bytes, 65536);
         assert_eq!(st1.excluded_bytes, 16384);
         assert_eq!(st1.zero_bytes, 65536);
         assert!(snap1.is_partition() && snap1.is_image());
 
-        // Second run with identical partition deduplicates 100% (0 new chunks!).
+        // One file per run, named after the drive and time, holding only the
+        // two stored blocks; nothing goes into chunks/.
+        let name1 = snap1.container().unwrap().to_string();
+        assert!(name1.starts_with("X-") && name1.ends_with(".btuimg"), "{name1}");
+        let file1 = repo.image_path(&name1).unwrap();
+        assert_eq!(fs::metadata(&file1).unwrap().len(), st1.bytes_stored);
+        assert_eq!(repo.chunk_ids().unwrap().len(), 0);
+        assert_eq!(snap1.image.as_ref().unwrap().block_count(), 2);
+        // The file describes itself, so it can be restored without the repository.
+        let inner = crate::container::ContainerReader::open(&file1).unwrap().snapshot().unwrap();
+        assert_eq!(inner.partition, snap1.partition);
+
+        // A second run writes a second, separate file.
         let mut cursor2 = Cursor::new(&disk);
         let opts2 = ImageOptions {
             taken_ns: Some(1_700_000_060_000_000_000),
             ..opts.clone()
         };
-        let (_id2, _snap2, st2) =
+        let (_id2, snap2, st2) =
             image_reader(&mut repo, &mut cursor2, Some(&bm), &excluded, &opts2, &mut |_| {}).unwrap();
         assert_eq!(st2.blocks_stored, 2);
-        assert_eq!(st2.new_chunks, 0);
+        let name2 = snap2.container().unwrap().to_string();
+        assert_ne!(name1, name2);
+        assert_eq!(repo.image_names().unwrap(), vec![name1.clone(), name2.clone()]);
 
-        // Quick + full verify pass and see all referenced image chunks.
+        // Quick + full verify pass and see both image files.
         let vq = verify::verify(&mut repo, false, &mut |_, _| {}).unwrap();
-        assert!(vq.ok() && vq.referenced == 2 && vq.stored == 2);
+        assert!(vq.ok() && vq.images == 2 && vq.unreferenced_images == 0, "{vq:?}");
         let vf = verify::verify(&mut repo, true, &mut |_, _| {}).unwrap();
-        assert!(vf.ok());
+        assert!(vf.ok(), "{vf:?}");
 
         // Test restore verifies image blocks cleanly.
         let tr = testrestore::test_restore(&repo, &snap1, Some(10), None, false, &mut |_, _, _| {})
@@ -1175,21 +1308,37 @@ mod tests {
         expected[144 * 1024..160 * 1024].fill(0);
         assert_eq!(restored, expected);
 
-        // Forget 1 snapshot + prune keeps both chunks still needed by the kept snapshot.
+        // A damaged block shows in a full verify; a missing file in a quick one.
+        let mut raw = fs::read(&file1).unwrap();
+        raw[100] ^= 0xFF;
+        fs::write(&file1, &raw).unwrap();
+        let vq = verify::verify(&mut repo, false, &mut |_, _| {}).unwrap();
+        assert!(vq.ok(), "the index is intact: {vq:?}");
+        let vf = verify::verify(&mut repo, true, &mut |_, _| {}).unwrap();
+        assert_eq!(vf.damaged_images.len(), 1, "{vf:?}");
+        assert!(restore_image_to_file(&repo, &snap1, &dir.0.join("bad.img"), &mut |_| {}).is_err());
+        raw[100] ^= 0xFF;
+        fs::write(&file1, &raw).unwrap();
+        fs::rename(&file1, file1.with_extension("moved")).unwrap();
+        let vq = verify::verify(&mut repo, false, &mut |_, _| {}).unwrap();
+        assert_eq!(vq.missing_images, vec![name1.clone()]);
+        fs::rename(file1.with_extension("moved"), &file1).unwrap();
+
+        // Forget 1 snapshot + prune deletes its image file only.
         let policy = forget::Policy { last: 1, ..Default::default() };
         let fg = forget::forget(&mut repo, &policy, false).unwrap();
         assert_eq!(fg.forgotten, 1);
         let pr = forget::prune(&mut repo, false, &mut |_, _| {}).unwrap();
-        assert_eq!(pr.chunks_removed, 0);
-        assert_eq!(pr.chunks_kept, 2);
+        assert_eq!(pr.images_removed, 1);
+        assert_eq!(repo.image_names().unwrap(), vec![name2.clone()]);
 
-        // Deleting remaining snapshot and pruning frees both chunks.
+        // Deleting remaining snapshot and pruning frees its file too.
         let snaps = repo.snapshots().unwrap();
         assert_eq!(snaps.len(), 1);
         assert_ne!(snaps[0].0, id1);
         repo.delete_snapshot(&snaps[0].0).unwrap();
         let pr2 = forget::prune(&mut repo, false, &mut |_, _| {}).unwrap();
-        assert_eq!(pr2.chunks_removed, 2);
-        assert_eq!(pr2.chunks_kept, 0);
+        assert_eq!(pr2.images_removed, 1);
+        assert!(repo.image_names().unwrap().is_empty());
     }
 }

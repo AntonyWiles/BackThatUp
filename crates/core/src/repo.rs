@@ -315,6 +315,9 @@ impl Repo {
     pub fn remove_stray_temp_files(&mut self) -> Result<usize> {
         let mut n = 0;
         let mut dirs = vec![self.root.join("snapshots"), self.root.clone()];
+        if self.images_dir().is_dir() {
+            dirs.push(self.images_dir());
+        }
         let chunks = self.root.join("chunks");
         for sub in fs::read_dir(&chunks).ctx(&chunks)? {
             let sub = sub.ctx(&chunks)?.path();
@@ -376,6 +379,44 @@ impl Repo {
             k.remove(id);
         }
         Ok(size)
+    }
+
+    /// Folder holding single-file partition image containers.
+    pub fn images_dir(&self) -> PathBuf {
+        self.root.join("images")
+    }
+
+    /// Path of image container `name`. Refuses names that aren't plain file
+    /// names, so a damaged snapshot can't point outside the repository.
+    pub fn image_path(&self, name: &str) -> Result<PathBuf> {
+        let plain = !name.is_empty()
+            && !name.contains(['/', '\\', ':'])
+            && name != "."
+            && name != ".."
+            && name.ends_with(&format!(".{}", crate::container::EXTENSION));
+        if !plain {
+            return Err(Error::Corrupt(format!("'{name}' is not an image file name")));
+        }
+        Ok(self.images_dir().join(name))
+    }
+
+    /// Names of the image containers on disk.
+    pub fn image_names(&self) -> Result<Vec<String>> {
+        let dir = self.images_dir();
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for f in fs::read_dir(&dir).ctx(&dir)? {
+            let f = f.ctx(&dir)?;
+            if let Some(n) = f.file_name().to_str()
+                && n.ends_with(&format!(".{}", crate::container::EXTENSION))
+            {
+                out.push(n.to_owned());
+            }
+        }
+        out.sort();
+        Ok(out)
     }
 
     pub fn set_compression(&mut self, c: Compression) {

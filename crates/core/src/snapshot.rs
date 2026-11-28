@@ -172,7 +172,30 @@ pub struct PartitionImage {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub excluded_files: u64,
     /// Non-zero stored blocks, sorted by offset. Gaps represent zeroes.
+    /// Empty when the blocks are in a [`container`](Self::container).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<ImageBlock>,
+    /// File name, in the repository's `images/` folder, of the single-file
+    /// container holding the blocks. Empty for images stored as chunks.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub container: String,
+    /// Blocks in the container.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stored_blocks: u64,
+    /// Size of the container file.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stored_bytes: u64,
+}
+
+impl PartitionImage {
+    /// Number of non-zero blocks stored.
+    pub fn block_count(&self) -> u64 {
+        if self.container.is_empty() {
+            self.blocks.len() as u64
+        } else {
+            self.stored_blocks
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,6 +256,14 @@ impl Snapshot {
     /// True if this snapshot stores a raw sector-level partition image.
     pub fn is_image(&self) -> bool {
         self.image.is_some()
+    }
+
+    /// The image container this snapshot keeps its blocks in, if any.
+    pub fn container(&self) -> Option<&str> {
+        self.image
+            .as_ref()
+            .map(|i| i.container.as_str())
+            .filter(|c| !c.is_empty())
     }
 
     /// Every chunk id referenced by this snapshot (file entries and/or raw image blocks).
