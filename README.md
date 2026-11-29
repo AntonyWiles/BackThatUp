@@ -244,6 +244,14 @@ and partitions with no filesystem Windows reads (MSR, unformatted, other
 systems) sector by sector. Gaps over 64 MiB are read only at their ends.
 Each partition is its own part of the backup, incremental against itself.
 
+Exclusions on a partition backup: the excluded files' clusters are stored
+as zeroes, and each volume keeps the rules it was backed up with. After a
+restore (whole disk, over a partition, or to a new one) the restored volume
+is walked with those rules and everything they match is deleted, so the
+excluded files and folders are gone, not left as empty files. A restore
+into a disk image file keeps them. Backups made before this kept no rules
+for a whole disk, so nothing is deleted when they are restored.
+
 Restore disk puts it all back where it was: same partition table, disk GUID
 (or MBR signature), partition GUIDs and offsets, so the boot manager and
 its BCD find their partitions with nothing changed afterwards. The target

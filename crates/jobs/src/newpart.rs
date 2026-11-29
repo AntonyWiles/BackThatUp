@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use btu_core::archive::{Archive, Part};
+use btu_core::archive::{Archive, Part, Version};
 use btu_core::partition::{self, RestoreImageStats};
 use serde::Deserialize;
 
@@ -211,9 +211,9 @@ pub fn restore_to_new_partition(
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
     let a = Archive::open(path).map_err(|e| e.to_string())?;
-    let v = a
-        .version(id)
-        .map_err(|e| e.to_string())?
+    let version = a.version(id).map_err(|e| e.to_string())?;
+    let rules = version.rules(part).clone();
+    let v = version
         .parts
         .get(part)
         .cloned()
@@ -250,6 +250,7 @@ pub fn restore_to_new_partition(
             progress("growing the filesystem to fill the partition");
             partition::extend_filesystem(&vol).map_err(|e| e.to_string())?;
         }
+        let left = remove_excluded(&vol, &rules, progress);
         if size < make {
             progress(&format!("shrinking to {}", btu_scan::human_bytes(size)));
             let shrunk = supported(disk, made.number).and_then(|(min, _)| {
@@ -268,7 +269,7 @@ pub fn restore_to_new_partition(
         }
         progress("assigning a drive letter");
         let letter = assign_letter(disk, made.number).unwrap_or_default();
-        Ok(if letter.is_empty() { vol } else { letter })
+        Ok(with_note(if letter.is_empty() { vol } else { letter }, left))
     })();
     if r.is_err() && !matches!(&r, Err(e) if e.starts_with("restored to ")) {
         // Nothing useful on it: give the space back.
@@ -298,6 +299,7 @@ pub fn restore_over_partition(
         return Err(format!("the backup file is on {root}; it can't be restored over itself"));
     }
     let a = Archive::open(path).map_err(|e| e.to_string())?;
+    let rules = a.version(id).map_err(|e| e.to_string())?.rules(part).clone();
     let mut src = a.part_reader(id, part).map_err(|e| e.to_string())?;
     write_all(&mut src, &root, progress)?;
     let target = btu_scan::partitions::inspect(&root);
@@ -305,7 +307,8 @@ pub fn restore_over_partition(
         progress("growing the filesystem to fill the partition");
         partition::extend_filesystem(&root).map_err(|e| e.to_string())?;
     }
-    Ok(root)
+    let left = remove_excluded(&root, &rules, progress);
+    Ok(with_note(root, left))
 }
 
 /// The disk the file at `path` is on, if it is on a local disk.
@@ -362,7 +365,10 @@ pub fn restore_whole_disk(
     let mut say = disk_progress(progress);
     btu_core::disk::restore_disk(&a, id, disk_id, &mut t, &mut say).map_err(|e| e.to_string())?;
     drop(t);
-    Ok(format!("disk {target}"))
+    drop(say);
+    let v = a.version(id).map_err(|e| e.to_string())?;
+    let left = remove_excluded_on_disk(v, disk_id, target, progress);
+    Ok(with_note(format!("disk {target}"), left))
 }
 
 /// Restore disk `disk_id` of version `id` to a new raw disk image file
@@ -390,6 +396,55 @@ pub fn restore_disk_to_image(
         return Err(e.to_string());
     }
     Ok(out.display().to_string())
+}
+
+/// Delete what the backup left out from the restored volume at `root`:
+/// the backup zeroed their data but kept their entries. Returns what could
+/// not be removed, if anything.
+fn remove_excluded(root: &str, rules: &btu_core::Ignore, progress: &mut dyn FnMut(&str)) -> Option<String> {
+    if rules.is_empty() {
+        return None;
+    }
+    let dir = format!("{}\\", root.trim_end_matches('\\'));
+    progress(&format!("removing excluded files from {dir}"));
+    let r = partition::remove_excluded(Path::new(&dir), rules);
+    let first = r.errors.first()?;
+    Some(format!("{dir}: {} excluded not removed ({first})", r.errors.len()))
+}
+
+/// [`remove_excluded`] on every volume of disk `disk_id` of `v`, just
+/// written to disk `target`: each found at its offset once Windows has
+/// mounted it.
+fn remove_excluded_on_disk(v: &Version, disk_id: &str, target: u32, progress: &mut dyn FnMut(&str)) -> Option<String> {
+    let mut notes = Vec::new();
+    for i in 0..v.parts.len() {
+        let p = &v.parts[i];
+        let rules = v.rules(i);
+        if !p.disk.eq_ignore_ascii_case(disk_id) || rules.is_empty() {
+            continue;
+        }
+        progress(&format!("waiting for {} to mount", p.name()));
+        let found = (0..60).find_map(|n| {
+            if n > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            btu_scan::partitions::list()
+                .into_iter()
+                .find(|q| q.disk_number == Some(target) && q.offset == p.partition.offset && !q.filesystem.is_empty())
+        });
+        match found {
+            Some(q) => notes.extend(remove_excluded(&q.root, rules, progress)),
+            None => notes.push(format!("{}: not mounted, excluded files not removed", p.name())),
+        }
+    }
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+fn with_note(done: String, note: Option<String>) -> String {
+    match note {
+        Some(n) => format!("{done}; {n}"),
+        None => done,
+    }
 }
 
 fn write_all(src: &mut dyn partition::BlockSource, target: &str, progress: &mut dyn FnMut(&str)) -> Result<RestoreImageStats, String> {

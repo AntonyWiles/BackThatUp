@@ -1261,12 +1261,7 @@ fn collect_excluded_ranges(
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            // Never map root NTFS metafiles like `$MFT`, `$LogFile`, `$Bitmap`, `$Extend`.
-            // `$Recycle.Bin` is a regular user directory and IS allowed to be excluded.
-            if rel_dir.is_empty()
-                && name.starts_with('$')
-                && !name.eq_ignore_ascii_case("$Recycle.Bin")
-            {
+            if is_metafile(&rel_dir, name) {
                 continue;
             }
             let rel = if rel_dir.is_empty() {
@@ -1294,6 +1289,134 @@ fn collect_excluded_ranges(
     }
 
     (merge_ranges(ranges), excluded_files, errors)
+}
+
+/// Root NTFS metafiles (`$MFT`, `$LogFile`, `$Extend`, ...) are never
+/// excluded. `$Recycle.Bin` is a regular folder and can be.
+fn is_metafile(rel_dir: &str, name: &str) -> bool {
+    rel_dir.is_empty() && name.starts_with('$') && !name.eq_ignore_ascii_case("$Recycle.Bin")
+}
+
+/// What [`remove_excluded`] did.
+#[derive(Debug, Default, Clone)]
+pub struct Removed {
+    /// Files and folders removed (a folder counts once, with its contents).
+    pub items: u64,
+    pub errors: Vec<String>,
+}
+
+/// Delete from the restored volume at `root` (`F:\`, `\\?\Volume{...}\`)
+/// everything `ignore` left out of its backup. The backup only zeroed
+/// their data; their entries came back with the restore. Walks the volume
+/// as the backup did (same rules, reparse points and metafiles skipped),
+/// so it finds the same files.
+pub fn remove_excluded(root: &Path, ignore: &Ignore) -> Removed {
+    let mut out = Removed::default();
+    if ignore.is_empty() {
+        return out;
+    }
+    // Administrators may delete what only SYSTEM may open (System Volume
+    // Information).
+    enable_privileges(&["SeBackupPrivilege", "SeRestorePrivilege"]);
+    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel_dir)) = stack.pop() {
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                if !rel_dir.is_empty() {
+                    out.errors.push(format!("{rel_dir}: {e}"));
+                }
+                continue;
+            }
+        };
+        for ent in rd.flatten() {
+            let Ok(md) = ent.metadata() else { continue };
+            if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                continue;
+            }
+            let path = ent.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if is_metafile(&rel_dir, name) {
+                continue;
+            }
+            let rel = if rel_dir.is_empty() { name.to_string() } else { format!("{rel_dir}/{name}") };
+            if ignore.excluded(&rel, md.is_dir(), md.len()) {
+                let before = out.errors.len();
+                remove_tree(&path, &rel, &mut out.errors);
+                if out.errors.len() == before {
+                    out.items += 1;
+                }
+            } else if md.is_dir() {
+                stack.push((path, rel));
+            }
+        }
+    }
+    out
+}
+
+/// Turn on privileges this process holds but has off.
+fn enable_privileges(names: &[&str]) {
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) } == 0 {
+        return;
+    }
+    for name in names {
+        let w = wide(name);
+        let mut tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES { Luid: unsafe { std::mem::zeroed() }, Attributes: SE_PRIVILEGE_ENABLED }],
+        };
+        unsafe {
+            if LookupPrivilegeValueW(null(), w.as_ptr(), &mut tp.Privileges[0].Luid) != 0 {
+                AdjustTokenPrivileges(token, 0, &tp, 0, null_mut(), null_mut());
+            }
+        }
+    }
+    unsafe { CloseHandle(token) };
+}
+
+/// Delete `path` and, for a folder, everything in it, read-only or not.
+/// Links inside are removed, never followed.
+fn remove_tree(path: &Path, rel: &str, errors: &mut Vec<String>) {
+    const DIRECTORY: u32 = 0x10;
+    const READONLY: u32 = 0x1;
+    let md = match fs::symlink_metadata(path) {
+        Ok(md) => md,
+        Err(e) => return errors.push(format!("{rel}: {e}")),
+    };
+    let attrs = md.file_attributes();
+    if attrs & READONLY != 0 {
+        let mut perm = md.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        let _ = fs::set_permissions(path, perm);
+    }
+    let r = if attrs & DIRECTORY == 0 {
+        fs::remove_file(path)
+    } else {
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            match fs::read_dir(path) {
+                Ok(rd) => {
+                    for ent in rd.flatten() {
+                        let name = ent.file_name();
+                        remove_tree(&ent.path(), &format!("{rel}/{}", name.to_string_lossy()), errors);
+                    }
+                }
+                Err(e) => return errors.push(format!("{rel}: {e}")),
+            }
+        }
+        fs::remove_dir(path)
+    };
+    if let Err(e) = r {
+        errors.push(format!("{rel}: {e}"));
+    }
 }
 
 /// Query non-resident volume byte ranges `[start, end)` for a single file via `FSCTL_GET_RETRIEVAL_POINTERS`.
@@ -1408,6 +1531,41 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn removes_what_the_backup_left_out() {
+        let t = TempDir::new("prune");
+        let r = &t.0;
+        for d in ["$Recycle.Bin/S-1", "keep/sub", "skip/deep", "System Volume Information"] {
+            fs::create_dir_all(r.join(d)).unwrap();
+        }
+        for f in ["keep/a.txt", "keep/sub/b.iso", "skip/deep/c.txt", "$Recycle.Bin/S-1/x", "pagefile.sys",
+                  "System Volume Information/tracking.log", "$Secret", "keep/big.bin"] {
+            fs::write(r.join(f), vec![1u8; if f.ends_with("big.bin") { 5000 } else { 10 }]).unwrap();
+        }
+        let ro = r.join("skip/deep/c.txt");
+        let mut perm = fs::metadata(&ro).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&ro, perm).unwrap();
+
+        let mut ig = Ignore::new();
+        for l in ["pagefile.sys", "system volume information/", "$recycle.bin/", "/skip/", "$Secret"] {
+            ig.add(l).unwrap();
+        }
+        ig.add_type("iso").unwrap();
+        ig.max_size = Some(4096);
+        let got = remove_excluded(r, &ig);
+        assert!(got.errors.is_empty(), "{:?}", got.errors);
+        assert_eq!(got.items, 6);
+        for gone in ["skip", "pagefile.sys", "System Volume Information", "$Recycle.Bin", "keep/sub/b.iso", "keep/big.bin"] {
+            assert!(!r.join(gone).exists(), "{gone}");
+        }
+        // Kept files, and root `$` names, which are filesystem metafiles.
+        for kept in ["keep/a.txt", "keep/sub", "$Secret"] {
+            assert!(r.join(kept).exists(), "{kept}");
+        }
+        assert_eq!(remove_excluded(r, &Ignore::new()).items, 0);
     }
 
     #[test]

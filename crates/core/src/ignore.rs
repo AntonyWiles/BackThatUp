@@ -45,8 +45,8 @@ pub struct Ignore {
 }
 
 impl Ignore {
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Ignore { rules: Vec::new(), max_size: None, types: Vec::new() }
     }
 
     pub fn is_empty(&self) -> bool {
