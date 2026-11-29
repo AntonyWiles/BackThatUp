@@ -1092,6 +1092,11 @@ pub struct CompareReport {
     /// Blocks that differ or could not be read.
     pub different: u64,
     pub problems: Vec<String>,
+    /// Blocks that differ on a part read live (no shadow copy): the
+    /// source moved after it was read, so they are not failures.
+    pub changed: u64,
+    /// The parts those blocks are on.
+    pub changed_parts: Vec<String>,
 }
 
 impl CompareReport {
@@ -1099,15 +1104,46 @@ impl CompareReport {
         self.different == 0 && self.problems.is_empty()
     }
 
+    /// Count this part's differences as source changes, not failures:
+    /// it was read live and may have been written to since.
+    pub fn as_live(mut self, name: &str) -> CompareReport {
+        if self.different > 0 {
+            self.changed += self.different;
+            self.changed_parts.push(name.to_string());
+        }
+        self.different = 0;
+        self.problems.clear();
+        self
+    }
+
     pub fn add(&mut self, o: CompareReport) {
         self.blocks += o.blocks;
         self.bytes += o.bytes;
         self.different += o.different;
+        self.changed += o.changed;
+        for p in o.changed_parts {
+            if !self.changed_parts.contains(&p) {
+                self.changed_parts.push(p);
+            }
+        }
         for p in o.problems {
             if self.problems.len() < 20 {
                 self.problems.push(p);
             }
         }
+    }
+
+    /// "1 block changed on Partition 1 while live", or empty.
+    pub fn changed_note(&self) -> String {
+        if self.changed == 0 {
+            return String::new();
+        }
+        format!(
+            "{} {} changed on {} (read live, no shadow copy)",
+            self.changed,
+            if self.changed == 1 { "block" } else { "blocks" },
+            self.changed_parts.join(", ")
+        )
     }
 }
 
@@ -1601,6 +1637,24 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[test]
+    fn live_differences_are_changes_not_failures() {
+        let bad = || CompareReport {
+            blocks: 4,
+            different: 1,
+            problems: vec!["x".into()],
+            ..Default::default()
+        };
+        let mut r = CompareReport::default();
+        r.add(bad().as_live("Partition 1"));
+        r.add(CompareReport { blocks: 2, ..Default::default() }.as_live("Partition 4"));
+        assert!(r.ok());
+        assert_eq!((r.blocks, r.changed), (6, 1));
+        assert_eq!(r.changed_note(), "1 block changed on Partition 1 (read live, no shadow copy)");
+        r.add(bad());
+        assert!(!r.ok());
+    }
 
     struct TempDir(PathBuf);
 

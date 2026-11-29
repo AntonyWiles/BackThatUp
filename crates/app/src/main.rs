@@ -734,6 +734,9 @@ fn cmd_partition_backup(a: &Args) -> Result<(), String> {
             return Err(format!("verify FAILED: {} blocks differ: {}", c.different, c.problems.join("; ")));
         }
         println!("  verified against the source ({})", human_bytes(c.bytes));
+        if c.changed > 0 {
+            println!("  note: {}", c.changed_note());
+        }
     }
     Ok(())
 }

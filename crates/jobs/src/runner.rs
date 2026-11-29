@@ -750,7 +750,9 @@ fn compare_with_source(
             })
             .map_err(|e| format!("{}: {e}", o.name))?;
         before += part_total;
-        r.add(c);
+        // Read live (no shadow copy): Windows may write to it meanwhile
+        // (the BCD hive on the EFI partition), so a difference is a change.
+        r.add(if o.opts.vss { c } else { c.as_live(&o.name) });
     }
     let reread = archive
         .reread_version(v.id, &mut |d, t| {
@@ -825,7 +827,12 @@ fn run_partition(
     }
     let mut failed = Vec::new();
     match compared {
-        Some(c) if c.ok() => parts.push(format!("verified against the source ({})", btu_core_human(c.bytes))),
+        Some(c) if c.ok() => {
+            parts.push(format!("verified against the source ({})", btu_core_human(c.bytes)));
+            if c.changed > 0 {
+                parts.push(c.changed_note());
+            }
+        }
         Some(c) => failed.push(format!(
             "verify FAILED: {} blocks differ: {}",
             c.different,
