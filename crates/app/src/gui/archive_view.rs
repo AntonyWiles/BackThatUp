@@ -35,6 +35,8 @@ pub struct ArchiveView {
     pub part: usize,
     /// The "Restore partition" panel, when open.
     pub whole: Option<Whole>,
+    /// Recovery: the disk and partition view was opened once.
+    pub view_set: bool,
     browser: Option<(u32, usize, Browser)>,
     /// Versions of this file mounted as drives, and when that was read.
     pub mounts: Vec<crate::mount::Record>,
@@ -56,6 +58,7 @@ impl ArchiveView {
             pick: String::new(),
             part: 0,
             whole: None,
+            view_set: false,
             browser: None,
             mounts: Vec::new(),
             mounts_read: None,
@@ -174,20 +177,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 style::title(ui, icon::LIBRARY, "Backups");
                 style::badge(ui, &av.versions.len().to_string(), MUTED, style::SURFACE2);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(!busy, egui::Button::new(style::label(icon::SEARCH, "Full check")))
-                        .clicked()
-                    {
-                        check = Some(true);
-                    }
-                    if ui
-                        .add_enabled(!busy, egui::Button::new(style::label(icon::CHECK, "Quick check")))
-                        .clicked()
-                    {
-                        check = Some(false);
-                    }
-                });
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!busy, egui::Button::new(style::label(icon::CHECK, "Quick check")))
+                    .clicked()
+                {
+                    check = Some(false);
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new(style::label(icon::SEARCH, "Full check")))
+                    .clicked()
+                {
+                    check = Some(true);
+                }
             });
             ui.add(
                 egui::Label::new(
@@ -277,21 +280,46 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     };
     let part_ix = av.part.min(v.parts.len().saturating_sub(1));
     let has_disk = v.whole_disks().next().is_some();
+    // Recovery opens on the disk and partition restore: that is what it is for.
+    if recovery && !av.view_set {
+        av.view_set = true;
+        av.whole = Some(if has_disk { Whole::for_disk(ctx, &v) } else { Whole::new(ctx) });
+    }
 
-    // Bottom: where to restore to.
+    // Top: restore files, or restore a whole disk or partition.
+    let (mut to_files, mut to_whole) = (false, false);
+    ui.horizontal(|ui| {
+        if ui
+            .add(egui::Button::new(style::label(icon::FOLDER, "Files and folders")).selected(av.whole.is_none()))
+            .clicked()
+        {
+            to_files = true;
+        }
+        if ui
+            .add(egui::Button::new(style::label(icon::DRIVE, "Disk or partition")).selected(av.whole.is_some()))
+            .clicked()
+        {
+            to_whole = true;
+        }
+    });
+    ui.add_space(4.0);
+    if to_files {
+        av.whole = None;
+    }
+    if to_whole && av.whole.is_none() {
+        av.whole = Some(if has_disk { Whole::for_disk(ctx, &v) } else { Whole::new(ctx) });
+    }
+    let whole_on = av.whole.is_some();
+
+    // Bottom, for files: the folder they go to.
     let mut restore: Option<String> = None;
-    let mut toggle_whole = false;
-    let mut toggle_disk = false;
     let mut drive: Option<DriveAction> = None;
-    egui::Panel::bottom("archive_restore_bar")
-        .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 8)))
-        .show(ui, |ui| {
-            // Wraps on screens narrower than 1080p (the recovery ISO's).
-            ui.horizontal_wrapped(|ui| {
-                // A folder target only for restoring files: a partition or
-                // disk restore goes to the disk or .img chosen above.
-                let mode = app.restore.archive.as_ref().expect("open").whole.as_ref().map(|w| w.mode);
-                if mode.is_none() {
+    if !whole_on {
+        egui::Panel::bottom("archive_restore_bar")
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 8)))
+            .show(ui, |ui| {
+                // Wraps on screens narrower than 1080p (the recovery ISO's).
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Restore files to");
                     ui.add(
                         egui::TextEdit::singleline(&mut app.restore.target)
@@ -316,82 +344,58 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         restore = Some(av.pick.clone());
                     }
                     ui.add_space(12.0);
-                }
-                let av = app.restore.archive.as_ref().expect("open");
-                if ui
-                    .add(
-                        egui::Button::new(style::label(icon::DISC, "Restore partition"))
-                            .selected(mode.is_some_and(|m| m != WholeMode::Disk)),
-                    )
-                    .clicked()
-                {
-                    toggle_whole = true;
-                }
-                if has_disk
-                    && ui
-                        .add(
-                            egui::Button::new(style::label(icon::DRIVE, "Restore disk"))
-                                .selected(mode == Some(WholeMode::Disk)),
-                        )
-                        .clicked()
-                {
-                    toggle_disk = true;
-                }
-                ui.add_space(12.0);
-                // WinPE has no iSCSI initiator service to mount with.
-                if !recovery {
-                match av.mounted(v.id, Some(part_ix)) {
-                    Some(m) => {
-                        if ui.button(style::label(icon::OPEN_FOLDER, &format!("Open {}", m.letter))).clicked() {
-                            drive = Some(DriveAction::Open(m.letter.clone()));
-                        }
-                        if ui
-                            .add_enabled(!busy, egui::Button::new(style::label(icon::CLOSE, &format!("Unmount {}", m.letter))))
-                            .clicked()
-                        {
-                            drive = Some(DriveAction::Unmount(m.clone()));
+                    // WinPE has no iSCSI initiator service to mount with.
+                    if !recovery {
+                        match av.mounted(v.id, Some(part_ix)) {
+                            Some(m) => {
+                                if ui.button(style::label(icon::OPEN_FOLDER, &format!("Open {}", m.letter))).clicked() {
+                                    drive = Some(DriveAction::Open(m.letter.clone()));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(style::label(icon::CLOSE, &format!("Unmount {}", m.letter))),
+                                    )
+                                    .clicked()
+                                {
+                                    drive = Some(DriveAction::Unmount(m.clone()));
+                                }
+                            }
+                            None => {
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new(style::label(icon::DRIVE, "Mount as drive")))
+                                    .clicked()
+                                {
+                                    drive = Some(DriveAction::Mount(v.id, part_ix));
+                                }
+                            }
                         }
                     }
-                    None => {
-                        if ui
-                            .add_enabled(!busy, egui::Button::new(style::label(icon::DRIVE, "Mount as drive")))
-                            .clicked()
-                        {
-                            drive = Some(DriveAction::Mount(v.id, part_ix));
-                        }
-                    }
-                }
+                });
+                if let Some(p) = picker::inline(&mut app.picker, ui, PickTarget::RestoreTarget) {
+                    app.restore.target = p;
                 }
             });
-            if let Some(p) = picker::inline(&mut app.picker, ui, PickTarget::RestoreTarget) {
-                app.restore.target = p;
-            }
-        });
+    }
 
     let elevated = app.prefs.elevated;
     let av = app.restore.archive.as_mut().expect("open");
-    if toggle_whole {
-        av.whole = match &av.whole {
-            Some(w) if w.mode != WholeMode::Disk => None,
-            _ => Some(Whole::new(ctx)),
-        };
-    }
-    if toggle_disk {
-        av.whole = match &av.whole {
-            Some(w) if w.mode == WholeMode::Disk => None,
-            _ => Some(Whole::for_disk(ctx, &v)),
-        };
-    }
-    if let Some(p) = parts_bar(ui, &v, part_ix) {
-        av.select_part(p);
-    }
-    let part_ix = av.part.min(v.parts.len().saturating_sub(1));
-    partition_line(ui, &v.parts[part_ix]);
     let mut whole_job = None;
     if let Some(w) = av.whole.as_mut() {
-        whole_job = whole_panel(w, &v, part_ix, &av.path, elevated, busy, ui);
-    } else if let Some(p) = files(av, &v, ui) {
-        restore = Some(p);
+        let (job, pick) = whole_panel(w, &v, part_ix, &av.path, elevated, busy, &mut app.picker, ui);
+        whole_job = job;
+        if let Some(p) = pick {
+            av.select_part(p);
+        }
+    } else {
+        if let Some(p) = parts_bar(ui, &v, part_ix) {
+            av.select_part(p);
+        }
+        let part_ix = av.part.min(v.parts.len().saturating_sub(1));
+        partition_line(ui, &v.parts[part_ix]);
+        if let Some(p) = files(av, &v, ui) {
+            restore = Some(p);
+        }
     }
     if let Some(job) = whole_job {
         start_whole(app, ctx, job);
@@ -707,33 +711,42 @@ pub fn drive_action(app: &mut App, ctx: &egui::Context, d: DriveAction) {
     }
 }
 
-/// Where a whole-partition restore goes.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What a whole restore restores: one partition, or a whole disk.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WholeMode {
-    NewPartition,
-    Replace,
-    ImageFile,
-    /// The whole disk, onto a disk or into an image file.
+    Partition,
     Disk,
 }
 
-type Disks = std::sync::Arc<std::sync::Mutex<Option<Result<Vec<DiskSpace>, String>>>>;
+/// Where it goes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Sel {
+    /// Over this partition (its root: `F:\` or a volume GUID path).
+    Over(String),
+    /// A new partition in this disk's free space.
+    New(u32),
+    /// Over this whole disk.
+    Disk(u32),
+    /// Into a new .img file.
+    Image,
+}
 
-/// The "Restore partition" panel.
+type Disks = std::sync::Arc<std::sync::Mutex<Option<Result<Vec<DiskSpace>, String>>>>;
+type Parts = std::sync::Arc<std::sync::Mutex<Vec<btu_scan::partitions::Partition>>>;
+
+/// The disk and partition restore view.
 pub struct Whole {
     pub mode: WholeMode,
     disks: Disks,
-    pub disk: Option<u32>,
+    /// Every partition on this machine, lettered or not.
+    parts: Parts,
+    pub sel: Option<Sel>,
     /// New partition size, GiB.
     pub size_gib: f64,
-    /// Partition to replace (`F:\`).
-    pub replace: String,
     pub img: String,
     /// Disk mode: the backed-up disk to restore (its id).
     pub src_disk: String,
-    /// Disk mode: the disk to erase, and set once its button was pressed
-    /// (a second press starts).
-    pub target_disk: Option<u32>,
+    /// Set once an erase button was pressed (a second press starts).
     pub armed: bool,
     ctx: egui::Context,
 }
@@ -741,14 +754,13 @@ pub struct Whole {
 impl Whole {
     pub fn new(ctx: &egui::Context) -> Whole {
         let mut w = Whole {
-            mode: WholeMode::NewPartition,
+            mode: WholeMode::Partition,
             disks: Default::default(),
-            disk: None,
+            parts: Default::default(),
+            sel: None,
             size_gib: 0.0,
-            replace: String::new(),
             img: String::new(),
             src_disk: String::new(),
-            target_disk: None,
             armed: false,
             ctx: ctx.clone(),
         };
@@ -756,7 +768,7 @@ impl Whole {
         w
     }
 
-    /// The panel in disk mode, on the version's first whole disk.
+    /// The view on the version's first whole disk.
     pub fn for_disk(ctx: &egui::Context, v: &Version) -> Whole {
         let mut w = Whole::new(ctx);
         w.mode = WholeMode::Disk;
@@ -764,25 +776,78 @@ impl Whole {
         w
     }
 
-    /// Read the disks (again: a restore changes them).
+    /// Read the disks and partitions (again: a restore changes them).
     pub fn reread(&mut self) {
-        let (d, ctx) = (self.disks.clone(), self.ctx.clone());
+        let (d, p, ctx) = (self.disks.clone(), self.parts.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let r = btu_jobs::newpart::disks();
-            *d.lock().expect("disks") = Some(r);
+            let parts = btu_scan::partitions::list();
+            let disks = btu_jobs::newpart::disks();
+            *p.lock().expect("parts") = parts;
+            *d.lock().expect("disks") = Some(disks);
             ctx.request_repaint();
         });
+    }
+
+    fn choose(&mut self, s: Sel) {
+        if self.sel.as_ref() != Some(&s) {
+            self.sel = Some(s);
+            self.armed = false;
+        }
     }
 }
 
 const GIB: f64 = (1u64 << 30) as f64;
+const MIB: u64 = 1 << 20;
 
 fn gib(n: u64) -> f64 {
     (n as f64 / GIB * 100.0).round() / 100.0
 }
 
-/// The whole-partition (or whole-disk) restore panel. Returns what to
-/// start.
+/// One line of the target list: icon, name, details, and on the right
+/// either why it can't be used or what picking it does. Returns true when
+/// picked.
+fn target_row(ui: &mut egui::Ui, selected: bool, ic: &str, name: &str, meta: &str, right: Result<&str, &str>) -> bool {
+    let usable = right.is_ok();
+    let r = style::select_card(ui, selected, |ui| {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                match right {
+                    Ok(t) => ui.label(RichText::new(t).size(11.5).color(if selected { style::TEXT } else { MUTED })),
+                    Err(t) => ui.label(RichText::new(t).size(11.5).color(AMBER)),
+                };
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(ic).color(if usable { ACCENT } else { MUTED }));
+                    ui.label(RichText::new(name).family(style::semibold()).size(13.0));
+                    ui.add(egui::Label::new(RichText::new(meta).size(11.5).color(MUTED)).truncate());
+                });
+            });
+        });
+    });
+    r.clicked() && usable
+}
+
+fn part_meta(p: &btu_scan::partitions::Partition) -> String {
+    let mut m = Vec::new();
+    if p.lettered() && p.role != btu_scan::partitions::Role::Data {
+        m.push(p.role.label().to_string());
+    }
+    if !p.label.is_empty() {
+        m.push(p.label.clone());
+    }
+    if !p.filesystem.is_empty() {
+        m.push(p.filesystem.clone());
+    }
+    m.push(human_bytes(p.size));
+    if let Some(u) = p.used() {
+        m.push(format!("{} used", human_bytes(u)));
+    }
+    m.join(" · ")
+}
+
+/// The disk and partition restore view: what to restore, every disk and
+/// partition on this machine to restore it to, and an .img file. Returns
+/// what to start, and a backed-up partition picked as the source.
+#[allow(clippy::too_many_arguments)]
 fn whole_panel(
     w: &mut Whole,
     ver: &Version,
@@ -790,287 +855,160 @@ fn whole_panel(
     backup_file: &Path,
     elevated: bool,
     busy: bool,
+    pick: &mut Option<picker::Picker>,
     ui: &mut egui::Ui,
-) -> Option<WholeJob> {
-    if w.mode == WholeMode::Disk {
-        return disk_panel(w, ver, backup_file, elevated, busy, ui);
-    }
-    let v = &ver.parts[part];
+) -> (Option<WholeJob>, Option<usize>) {
+    use btu_scan::partitions::Role;
     let mut start = None;
-    style::card(ui, |ui| {
-        ui.set_width(ui.available_width());
-        style::title(ui, icon::DISC, &format!("Restore partition {} · backup #{}", v.name(), ver.id));
-        style::segmented(
-            ui,
-            &mut w.mode,
-            &[
-                (WholeMode::NewPartition, icon::DRIVE, "New partition"),
-                (WholeMode::Replace, icon::DISC, "Replace a partition"),
-                (WholeMode::ImageFile, icon::FILE, ".img file"),
-            ],
-        );
-        ui.add_space(8.0);
-        if !elevated && w.mode != WholeMode::ImageFile {
-            style::badge(
-                ui,
-                &style::label(icon::WARNING, "Needs administrator rights"),
-                Color32::WHITE,
-                Color32::from_rgb(130, 88, 22),
-            );
-            ui.add_space(6.0);
+    let mut new_part = None;
+
+    // What to restore.
+    let whole: Vec<_> = ver.whole_disks().cloned().collect();
+    if w.mode == WholeMode::Disk && !whole.iter().any(|d| d.id == w.src_disk) {
+        match whole.first() {
+            Some(d) => w.src_disk = d.id.clone(),
+            None => w.mode = WholeMode::Partition,
         }
-        match w.mode {
-            WholeMode::NewPartition => {
-                let disks = w.disks.lock().expect("disks").clone();
-                match disks {
-                    None => {
-                        ui.horizontal(|ui| {
-                            super::busy_marker(ui);
-                            ui.label(RichText::new("Reading disks").color(MUTED));
-                        });
-                    }
-                    Some(Err(e)) => {
-                        ui.colored_label(AMBER, style::label(icon::WARNING, &e));
-                    }
-                    Some(Ok(disks)) => {
-                        for d in &disks {
-                            let range = btu_jobs::newpart::size_range(v, d.free);
-                            let usable = range.is_some() && !d.readonly && !d.offline;
-                            let r = style::select_card(ui, w.disk == Some(d.number), |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(icon::DRIVE).color(if usable { ACCENT } else { MUTED }));
-                                    ui.label(
-                                        RichText::new(format!("Disk {}", d.number))
-                                            .family(style::semibold())
-                                            .size(13.0),
-                                    );
-                                    ui.label(RichText::new(&d.name).color(MUTED));
-                                    ui.label(
-                                        RichText::new(format!("{} · {} · {}", human_bytes(d.size), d.style, d.bus))
-                                            .size(11.5)
-                                            .color(MUTED),
-                                    );
-                                    if d.system {
-                                        style::badge(ui, "Windows", MUTED, style::SURFACE2);
-                                    }
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let c = if usable { style::TEXT } else { AMBER };
-                                        ui.label(RichText::new(format!("{} free", human_bytes(d.free))).color(c));
-                                    });
-                                });
-                            });
-                            if r.clicked() && usable {
-                                w.disk = Some(d.number);
-                                if let Some((min, max)) = range {
-                                    w.size_gib = gib(v.total_bytes).clamp(gib(min), gib(max));
-                                }
-                            }
-                        }
-                        let chosen = w.disk.and_then(|n| disks.iter().find(|d| d.number == n));
-                        if let Some(d) = chosen
-                            && let Some((min, max)) = btu_jobs::newpart::size_range(v, d.free)
-                        {
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Size");
-                                ui.add(
-                                    egui::DragValue::new(&mut w.size_gib)
-                                        .range(gib(min)..=gib(max))
-                                        .speed(0.5)
-                                        .fixed_decimals(2),
-                                );
-                                ui.label(RichText::new(format!("GiB  ({} – {})", human_bytes(min), human_bytes(max))).color(MUTED));
-                                if ui.button("Original size").clicked() {
-                                    w.size_gib = gib(v.total_bytes).clamp(gib(min), gib(max));
-                                }
-                                if ui.button("All free space").clicked() {
-                                    w.size_gib = gib(max);
-                                }
-                            });
-                            ui.add_space(8.0);
-                            // The size box shows GiB to two places: when it still
-                            // says the original size, use the original exactly.
-                            let size = if w.size_gib == gib(v.total_bytes) {
-                                v.total_bytes
-                            } else {
-                                ((w.size_gib * GIB) as u64).clamp(min, max)
-                            };
-                            if style::primary(
-                                ui,
-                                elevated && !busy,
-                                icon::HISTORY,
-                                &format!("Create {} partition on disk {} and restore", human_bytes(size), d.number),
-                            )
-                            .clicked()
-                            {
-                                start = Some(WholeJob::New { disk: d.number, size });
-                            }
-                        }
-                    }
-                }
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Restore").family(style::semibold()));
+        for d in &whole {
+            let on = w.mode == WholeMode::Disk && w.src_disk == d.id;
+            let text = format!("Disk {} · whole disk · {}", d.number, human_bytes(d.size));
+            if ui.add(egui::Button::new(style::label(icon::DRIVE, &text)).selected(on)).clicked() && !on {
+                w.mode = WholeMode::Disk;
+                w.src_disk = d.id.clone();
+                w.sel = None;
+                w.armed = false;
             }
-            WholeMode::Replace => {
-                let file = backup_file.to_string_lossy().to_ascii_uppercase();
-                let parts: Vec<_> = btu_scan::partitions::list()
-                    .into_iter()
-                    .filter(|p| p.lettered() && !p.is_system && !file.starts_with(&p.root.to_ascii_uppercase()))
-                    .collect();
-                for p in &parts {
-                    let fits = p.size >= v.total_bytes;
-                    let r = style::select_card(ui, w.replace.eq_ignore_ascii_case(&p.root), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(icon::DISC).color(if fits { ACCENT } else { MUTED }));
-                            ui.label(RichText::new(p.name()).family(style::semibold()).size(13.0));
-                            ui.label(RichText::new(p.location()).size(11.5).color(MUTED));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let c = if fits { style::TEXT } else { AMBER };
-                                ui.label(RichText::new(human_bytes(p.size)).color(c));
-                            });
-                        });
-                    });
-                    if r.clicked() && fits {
-                        w.replace = p.root.clone();
-                    }
-                }
-                if parts.is_empty() {
-                    ui.label(RichText::new("No partitions").color(MUTED));
-                }
-                if !w.replace.is_empty() {
-                    ui.add_space(8.0);
-                    if style::primary(
-                        ui,
-                        elevated && !busy,
-                        icon::WARNING,
-                        &format!("Erase {} and restore", w.replace),
-                    )
-                    .clicked()
-                    {
-                        start = Some(WholeJob::Replace { root: w.replace.clone() });
-                    }
-                }
+        }
+        for i in ver.volumes() {
+            let p = &ver.parts[i];
+            let on = w.mode == WholeMode::Partition && i == part;
+            let text = format!("{} · {}", p.name(), human_bytes(p.total_bytes));
+            if ui.add(egui::Button::new(style::label(icon::DISC, &text)).selected(on)).clicked() && !on {
+                w.mode = WholeMode::Partition;
+                w.src_disk.clear();
+                w.sel = None;
+                w.armed = false;
+                new_part = Some(i);
             }
-            WholeMode::ImageFile => {
-                ui.horizontal(|ui| {
-                    ui.label("File");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut w.img)
-                            .desired_width((ui.available_width() - 220.0).clamp(160.0, 460.0)),
-                    );
-                });
-                ui.add_space(8.0);
-                if style::primary(ui, !busy && !w.img.trim().is_empty(), icon::HISTORY, "Write .img file")
-                    .clicked()
-                {
-                    start = Some(WholeJob::Image { file: PathBuf::from(w.img.trim()) });
-                }
-            }
-            WholeMode::Disk => {}
         }
     });
-    start
-}
-
-/// The whole-disk restore panel.
-fn disk_panel(
-    w: &mut Whole,
-    v: &Version,
-    backup_file: &Path,
-    elevated: bool,
-    busy: bool,
-    ui: &mut egui::Ui,
-) -> Option<WholeJob> {
-    let mut start = None;
-    style::card(ui, |ui| {
-        ui.set_width(ui.available_width());
-        let whole: Vec<_> = v.whole_disks().cloned().collect();
-        let Some(src) = whole.iter().find(|d| d.id == w.src_disk).or(whole.first()).cloned() else {
-            return;
-        };
-        w.src_disk = src.id.clone();
-        style::title(
+    let part = new_part.unwrap_or(part);
+    let src_part = &ver.parts[part];
+    let src_disk = whole.iter().find(|d| w.mode == WholeMode::Disk && d.id == w.src_disk).cloned();
+    let src_name = match &src_disk {
+        Some(d) => format!("disk {}", d.number),
+        None => src_part.name(),
+    };
+    if !elevated {
+        ui.add_space(4.0);
+        style::badge(
             ui,
-            icon::DRIVE,
-            &format!("Restore disk {} · {} · {} · backup #{}", src.number, src.style, human_bytes(src.size), v.id),
+            &style::label(icon::WARNING, "Needs administrator rights"),
+            Color32::WHITE,
+            Color32::from_rgb(130, 88, 22),
         );
-        if whole.len() > 1 {
-            ui.horizontal(|ui| {
-                for d in &whole {
-                    let text = format!("Disk {}  {}", d.number, human_bytes(d.size));
-                    if ui.add(egui::Button::new(text).selected(d.id == w.src_disk)).clicked() {
-                        w.src_disk = d.id.clone();
-                        w.target_disk = None;
-                        w.armed = false;
-                    }
+    }
+    ui.add_space(6.0);
+
+    let file = backup_file.to_string_lossy().to_string();
+    let file_root = btu_scan::partitions::normalize_root(file.get(..3).unwrap_or(""));
+    let parts = w.parts.lock().expect("parts").clone();
+    let file_disk = file_root
+        .as_ref()
+        .and_then(|r| parts.iter().find(|p| p.root.eq_ignore_ascii_case(r)))
+        .and_then(|p| p.disk_number);
+    let disks = w.disks.lock().expect("disks").clone();
+
+    // Bottom: the chosen target and the button that starts.
+    egui::Panel::bottom("whole_confirm")
+        .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 8)))
+        .show(ui, |ui| {
+            let disk_of = |n: u32| {
+                disks
+                    .as_ref()
+                    .and_then(|d| d.as_ref().ok())
+                    .and_then(|d| d.iter().find(|d| d.number == n))
+                    .cloned()
+            };
+            match w.sel.clone() {
+                None => {
+                    ui.label(RichText::new(format!("Pick where to restore {src_name} to.")).color(MUTED));
                 }
-            });
-        }
-        ui.add_space(6.0);
-        if !elevated {
-            style::badge(
-                ui,
-                &style::label(icon::WARNING, "Needs administrator rights"),
-                Color32::WHITE,
-                Color32::from_rgb(130, 88, 22),
-            );
-            ui.add_space(6.0);
-        }
-        let file_disk = btu_scan::partitions::normalize_root(backup_file.to_string_lossy().get(..3).unwrap_or(""))
-            .and_then(|r| btu_scan::partitions::inspect(&r))
-            .and_then(|p| p.disk_number);
-        let disks = w.disks.lock().expect("disks").clone();
-        match disks {
-            None => {
-                ui.horizontal(|ui| {
-                    super::busy_marker(ui);
-                    ui.label(RichText::new("Reading disks").color(MUTED));
-                });
-            }
-            Some(Err(e)) => {
-                ui.colored_label(AMBER, style::label(icon::WARNING, &e));
-            }
-            Some(Ok(disks)) => {
-                for d in &disks {
-                    let sector = if d.sector == 0 { src.sector_size } else { d.sector };
-                    let why = if d.system {
-                        Some("Windows".to_string())
-                    } else if file_disk == Some(d.number) {
-                        Some("Backup file".to_string())
-                    } else if d.readonly {
-                        Some("Read-only".to_string())
+                Some(Sel::Over(root)) => {
+                    let name = parts.iter().find(|p| p.root.eq_ignore_ascii_case(&root)).map_or(root.clone(), |p| p.name());
+                    let text = if w.armed {
+                        format!("Confirm: erase {name} and restore {src_name}")
                     } else {
-                        btu_core::disk::unfit(&src, d.size, sector).map(|_| "Too small".to_string())
+                        format!("Erase {name} and restore {src_name} to it")
                     };
-                    let r = style::select_card(ui, w.target_disk == Some(d.number), |ui| {
-                        ui.horizontal(|ui| {
-                            let ok = why.is_none();
-                            ui.label(RichText::new(icon::DRIVE).color(if ok { ACCENT } else { MUTED }));
-                            ui.label(RichText::new(format!("Disk {}", d.number)).family(style::semibold()).size(13.0));
-                            ui.label(RichText::new(&d.name).color(MUTED));
-                            ui.label(
-                                RichText::new(format!("{} · {} · {}", human_bytes(d.size), d.style, d.bus))
-                                    .size(11.5)
-                                    .color(MUTED),
+                    ui.horizontal_wrapped(|ui| {
+                        if style::primary(ui, elevated && !busy, icon::WARNING, &text).clicked() {
+                            if w.armed {
+                                start = Some(WholeJob::Replace { root: root.clone() });
+                                w.armed = false;
+                            } else {
+                                w.armed = true;
+                            }
+                        }
+                        if w.armed && ui.button(style::label(icon::CLOSE, "Cancel")).clicked() {
+                            w.armed = false;
+                        }
+                    });
+                }
+                Some(Sel::New(n)) => {
+                    if let Some(d) = disk_of(n)
+                        && let Some((min, max)) = btu_jobs::newpart::size_range(src_part, d.free)
+                    {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Size");
+                            ui.add(
+                                egui::DragValue::new(&mut w.size_gib)
+                                    .range(gib(min)..=gib(max))
+                                    .speed(0.5)
+                                    .fixed_decimals(2),
                             );
-                            if let Some(why) = &why {
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(RichText::new(why).color(AMBER));
-                                });
+                            ui.label(
+                                RichText::new(format!("GiB  ({} – {})", human_bytes(min), human_bytes(max))).color(MUTED),
+                            );
+                            if ui.button("Original size").clicked() {
+                                w.size_gib = gib(src_part.total_bytes).clamp(gib(min), gib(max));
+                            }
+                            if ui.button("All free space").clicked() {
+                                w.size_gib = gib(max);
                             }
                         });
-                    });
-                    if r.clicked() && why.is_none() && w.target_disk != Some(d.number) {
-                        w.target_disk = Some(d.number);
-                        w.armed = false;
+                        ui.add_space(6.0);
+                        // The size box shows GiB to two places: when it still
+                        // says the original size, use the original exactly.
+                        let size = if w.size_gib == gib(src_part.total_bytes) {
+                            src_part.total_bytes
+                        } else {
+                            ((w.size_gib * GIB) as u64).clamp(min, max)
+                        };
+                        if style::primary(
+                            ui,
+                            elevated && !busy,
+                            icon::HISTORY,
+                            &format!("Create a {} partition on disk {n} and restore {src_name}", human_bytes(size)),
+                        )
+                        .clicked()
+                        {
+                            start = Some(WholeJob::New { disk: n, size });
+                        }
                     }
                 }
-                if let Some(n) = w.target_disk {
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let text = if w.armed {
-                            format!("Confirm: erase disk {n} and restore")
-                        } else {
-                            format!("Erase disk {n} and restore")
-                        };
+                Some(Sel::Disk(n)) => {
+                    let what = disk_of(n)
+                        .map_or(format!("disk {n}"), |d| format!("disk {n} ({}, {})", d.name, human_bytes(d.size)));
+                    let text = if w.armed {
+                        format!("Confirm: erase {what} and restore {src_name}")
+                    } else {
+                        format!("Erase {what} and restore {src_name} to it")
+                    };
+                    ui.horizontal_wrapped(|ui| {
                         if style::primary(ui, elevated && !busy, icon::WARNING, &text).clicked() {
                             if w.armed {
                                 start = Some(WholeJob::Disk { disk: w.src_disk.clone(), target: n });
@@ -1084,18 +1022,169 @@ fn disk_panel(
                         }
                     });
                 }
-            }
-        }
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(".img file");
-            ui.add(egui::TextEdit::singleline(&mut w.img).desired_width((ui.available_width() - 220.0).clamp(160.0, 460.0)));
-            if style::primary(ui, !busy && !w.img.trim().is_empty(), icon::FILE, "Write disk image").clicked() {
-                start = Some(WholeJob::DiskImage { disk: w.src_disk.clone(), file: PathBuf::from(w.img.trim()) });
+                Some(Sel::Image) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(".img file");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut w.img)
+                                .desired_width((ui.available_width() - 100.0).clamp(160.0, 460.0)),
+                        );
+                        picker::button(pick, ui, PickTarget::RestoreImage, &w.img);
+                    });
+                    if let Some(dir) = picker::inline(pick, ui, PickTarget::RestoreImage) {
+                        let name = match &src_disk {
+                            Some(d) => format!("disk{}.img", d.number),
+                            None => format!("{}.img", src_part.name().replace([':', '\\', ',', ' '], "")),
+                        };
+                        w.img = PathBuf::from(dir).join(name).to_string_lossy().into_owned();
+                    }
+                    ui.add_space(6.0);
+                    if style::primary(
+                        ui,
+                        !busy && !w.img.trim().is_empty(),
+                        icon::FILE,
+                        &format!("Write {src_name} to the .img file"),
+                    )
+                    .clicked()
+                    {
+                        let file = PathBuf::from(w.img.trim());
+                        start = Some(match &src_disk {
+                            Some(_) => WholeJob::DiskImage { disk: w.src_disk.clone(), file },
+                            None => WholeJob::Image { file },
+                        });
+                    }
+                }
             }
         });
-    });
-    start
+
+    // Where to: every disk with its partitions and free space, then .img.
+    ui.label(RichText::new("To").family(style::semibold()));
+    egui::ScrollArea::vertical()
+        .id_salt("whole_targets")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            match &disks {
+                None => {
+                    ui.horizontal(|ui| {
+                        super::busy_marker(ui);
+                        ui.label(RichText::new("Reading disks").color(MUTED));
+                    });
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(AMBER, style::label(icon::WARNING, e));
+                }
+                Some(Ok(disks)) => {
+                    for d in disks {
+                        let mut facts = vec![human_bytes(d.size), d.style.clone(), d.bus.clone()];
+                        facts.retain(|b| !b.is_empty());
+                        let meta = format!("{} · {}", d.name, facts.join(" · "));
+                        let disk_why = if d.offline {
+                            Some("Offline")
+                        } else if d.readonly {
+                            Some("Read-only")
+                        } else if d.system {
+                            Some("Windows")
+                        } else if file_disk == Some(d.number) {
+                            Some("Backup file is here")
+                        } else {
+                            None
+                        };
+                        // The disk itself: a target only when restoring a disk.
+                        let right = match &src_disk {
+                            Some(src) => {
+                                let sector = if d.sector == 0 { src.sector_size } else { d.sector };
+                                match disk_why {
+                                    Some(why) => Err(why),
+                                    None if btu_core::disk::unfit(src, d.size, sector).is_some() => Err("Too small"),
+                                    None => Ok("Erase and restore the disk here"),
+                                }
+                            }
+                            None => Ok(""),
+                        };
+                        let picked = target_row(
+                            ui,
+                            w.sel == Some(Sel::Disk(d.number)),
+                            icon::DRIVE,
+                            &format!("Disk {}", d.number),
+                            &meta,
+                            right,
+                        );
+                        if picked && src_disk.is_some() {
+                            w.choose(Sel::Disk(d.number));
+                        }
+                        // Its partitions, and its free space.
+                        ui.indent(("disk_parts", d.number), |ui| {
+                            for p in parts.iter().filter(|p| p.disk_number == Some(d.number)) {
+                                let right = if src_disk.is_some() {
+                                    Ok("")
+                                } else if d.offline {
+                                    Err("Offline")
+                                } else if d.readonly {
+                                    Err("Read-only")
+                                } else if p.is_system {
+                                    Err("Windows")
+                                } else if d.system && p.role != Role::Data {
+                                    Err("Windows boot")
+                                } else if file_root.as_ref().is_some_and(|r| p.root.eq_ignore_ascii_case(r)) {
+                                    Err("Backup file is here")
+                                } else if p.size < src_part.total_bytes {
+                                    Err("Too small")
+                                } else {
+                                    Ok("Erase and restore here")
+                                };
+                                let picked = target_row(
+                                    ui,
+                                    w.sel.as_ref() == Some(&Sel::Over(p.root.clone())),
+                                    icon::DISC,
+                                    &p.name(),
+                                    &part_meta(p),
+                                    right,
+                                );
+                                if picked && src_disk.is_none() {
+                                    w.choose(Sel::Over(p.root.clone()));
+                                }
+                            }
+                            if d.free >= MIB {
+                                let range = btu_jobs::newpart::size_range(src_part, d.free);
+                                let right = if src_disk.is_some() {
+                                    Ok("")
+                                } else if d.offline {
+                                    Err("Offline")
+                                } else if d.readonly {
+                                    Err("Read-only")
+                                } else if range.is_none() {
+                                    Err("Too small")
+                                } else {
+                                    Ok("New partition here")
+                                };
+                                let picked = target_row(
+                                    ui,
+                                    w.sel == Some(Sel::New(d.number)),
+                                    icon::ADD,
+                                    "Unallocated",
+                                    &human_bytes(d.free),
+                                    right,
+                                );
+                                if picked && src_disk.is_none() {
+                                    w.choose(Sel::New(d.number));
+                                    if let Some((min, max)) = range {
+                                        w.size_gib = gib(src_part.total_bytes).clamp(gib(min), gib(max));
+                                    }
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                    if disks.is_empty() {
+                        ui.label(RichText::new("No disks found. Load a storage driver on the Drives page.").color(MUTED));
+                    }
+                }
+            }
+            if target_row(ui, w.sel == Some(Sel::Image), icon::FILE, "Image file", ".img", Ok("Write to a file")) {
+                w.choose(Sel::Image);
+            }
+        });
+    (start, new_part)
 }
 
 /// A whole-partition or whole-disk restore to start.

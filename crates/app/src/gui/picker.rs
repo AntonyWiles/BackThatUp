@@ -18,6 +18,8 @@ pub enum Target {
     EditorDest,
     RestoreRepo,
     RestoreTarget,
+    /// The folder a restore's .img file goes in.
+    RestoreImage,
     MapRoot,
     LogRepo,
     /// A folder the open job leaves out.

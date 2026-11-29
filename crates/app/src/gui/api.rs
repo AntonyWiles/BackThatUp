@@ -867,7 +867,7 @@ fn state(app: &App) -> Value {
             "selected": a.selected,
             "part": a.part,
             "whole": a.whole.as_ref().map(|w| json!({
-                "disk_mode": w.mode == archive_view::WholeMode::Disk, "target_disk": w.target_disk, "armed": w.armed,
+                "disk_mode": w.mode == archive_view::WholeMode::Disk, "target": w.sel.as_ref().map(|t| format!("{t:?}")), "armed": w.armed,
             })),
             "cwd": a.cwd,
             "listing": a.entries.as_ref().ok().map(|es| es.iter().map(|e| json!({

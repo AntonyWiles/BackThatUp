@@ -106,13 +106,25 @@ struct Mount {
     done: bool,
 }
 
+/// DISM in `mount`'s work folder: its log and scratch files go next to
+/// the mount, not to C:\Windows\Logs and %TEMP%.
+fn dism(mount: &Path, args: &[&str]) -> Result<String, String> {
+    let base = mount.parent().unwrap_or(mount);
+    let scratch = base.join("scratch");
+    let _ = std::fs::create_dir_all(&scratch);
+    let log = format!("/LogPath:{}", base.join("dism.log").display());
+    let scratch = format!("/ScratchDir:{}", scratch.display());
+    let mut all: Vec<&str> = vec!["/English", &log, &scratch];
+    all.extend_from_slice(args);
+    run("dism.exe", &all)
+}
+
 impl Mount {
     fn new(wim: &Path, dir: &Path) -> Result<Mount, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        run(
-            "dism.exe",
+        dism(
+            dir,
             &[
-                "/English",
                 "/Mount-Image",
                 &format!("/ImageFile:{}", wim.display()),
                 "/Index:1",
@@ -127,10 +139,9 @@ impl Mount {
 
     fn commit(mut self) -> Result<(), String> {
         self.done = true;
-        run(
-            "dism.exe",
+        dism(
+            &self.dir,
             &[
-                "/English",
                 "/Unmount-Image",
                 &format!("/MountDir:{}", self.dir.display()),
                 "/Commit",
@@ -143,10 +154,9 @@ impl Mount {
 impl Drop for Mount {
     fn drop(&mut self) {
         if !self.done {
-            let _ = run(
-                "dism.exe",
+            let _ = dism(
+                &self.dir,
                 &[
-                    "/English",
                     "/Unmount-Image",
                     &format!("/MountDir:{}", self.dir.display()),
                     "/Discard",
