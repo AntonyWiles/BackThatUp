@@ -197,8 +197,33 @@ fn customize(wim: &Path, mnt: &Path, exe: &Path, say: &mut dyn FnMut(&str)) -> R
             std::fs::copy(&from, fonts.join(f)).map_err(|e| format!("copying {f}: {e}"))?;
         }
     }
+    set_time_zone(mnt, say);
     say("saving the image");
     m.commit()
+}
+
+/// WinPE starts in Pacific Standard Time, whatever the PC's zone. Backup
+/// times are UTC and shown in local time, and the clock chip holds local
+/// time, so with the wrong zone both the shown times and "how long ago"
+/// are off by the difference. Give the image this PC's zone.
+fn set_time_zone(mnt: &Path, say: &mut dyn FnMut(&str)) {
+    let zone = match run("tzutil.exe", &["/g"]) {
+        Ok(z) => z.trim().trim_end_matches("_dstoff").to_string(),
+        Err(e) => return say(&format!("time zone left as Pacific: {e}")),
+    };
+    if zone.is_empty() {
+        return say("time zone left as Pacific: tzutil gave none");
+    }
+    say(&format!("time zone: {zone}"));
+    if let Err(e) = dism(
+        mnt,
+        &[
+            &format!("/Image:{}", mnt.display()),
+            &format!("/Set-TimeZone:{zone}"),
+        ],
+    ) {
+        say(&format!("time zone left as Pacific: {e}"));
+    }
 }
 
 /// Every file under `dir`, as (path below it with `/`, full path).
