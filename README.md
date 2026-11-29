@@ -546,7 +546,7 @@ restored, and compared file by file with SHA-256: no differences.
 - **Old host-to-VM scripts**: `tools\vm.ps1`, `vm-test.ps1`, `vm-gui.ps1`,
   `vm-run.ps1`, `vm-log.ps1` and the `vmlink-*` / `vmrepo-setup.ps1` setup
   scripts are from when the code lived on the host and drove the `test-vm` VM
-  over SSH (release build copied to `C:\btu`, logs written back into
+  over SSH (release build copied to `C:\backthatup\.work`, logs written back into
   `vmlink\test-vm\` through a hidden share, the checkout shared to the VM as
   `btu-repo$`). They are not needed when working inside the VM.
 - **Recovery ISO in QEMU**: there is no nested virtualisation here, so

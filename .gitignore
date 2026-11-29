@@ -4,6 +4,12 @@
 # Build output
 /target/
 
+# Everything else local to this PC: test scratch, elevated-test runner, VM link
+/.work/
+
+# Release build and recovery ISO
+/dist/
+
 # Test scratch areas
 /scratch/
 /test-output/

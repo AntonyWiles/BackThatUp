@@ -3,7 +3,7 @@
 # VM link share), ending with an '=== exit N' line.
 #
 #     .\tools\vm-run.ps1 -Name preview clean --top 3      # btu command (copies the release build)
-#     .\tools\vm-run.ps1 -Name tests -Shell 'C:\btu\tests\clean-*.exe'
+#     .\tools\vm-run.ps1 -Name tests -Shell 'C:\backthatup\.work\tests\clean-*.exe'
 #     .\tools\vm-run.ps1 -Name preview -Wait clean        # ...and follow the log until it ends
 #     .\tools\vm-log.ps1 preview                          # follow a run's log
 [CmdletBinding(PositionalBinding = $false)]
@@ -33,10 +33,10 @@ if ($Shell) {
     if (-not $BtuArgs) { throw 'Give a btu command or -Shell.' }
     $exe = Join-Path $root 'target\release\btu.exe'
     if (-not (Test-Path $exe)) { throw 'Build first: cargo build --release' }
-    scp -q @opts $exe "${target}:/C:/btu/btu.exe"
+    scp -q @opts $exe "${target}:/C:/backthatup/.work/btu.exe"
     if ($LASTEXITCODE -ne 0) { throw "scp failed ($LASTEXITCODE)" }
     $quoted = ($BtuArgs | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ' '
-    $command = "& 'C:\btu\btu.exe' $quoted"
+    $command = "& 'C:\backthatup\.work\btu.exe' $quoted"
 }
 
 Remove-Item $log -ErrorAction SilentlyContinue
@@ -45,7 +45,7 @@ $cmdB64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
 # on after ssh returns.
 $launch = "`$ProgressPreference = 'SilentlyContinue'; " +
     "`$r = Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = " +
-    "'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\btu\run.ps1 -Name $Name -Command $cmdB64' }; " +
+    "'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\backthatup\.work\run.ps1 -Name $Name -Command $cmdB64' }; " +
     "if (`$r.ReturnValue -ne 0) { Write-Error ('start failed: ' + `$r.ReturnValue); exit 1 }; 'started pid ' + `$r.ProcessId"
 $b64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($launch))
 ssh @opts $target "powershell -NoProfile -NonInteractive -EncodedCommand $b64"

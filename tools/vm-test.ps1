@@ -34,7 +34,7 @@ $opts = @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
           '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh")
 . (Join-Path $PSScriptRoot 'vm-host.ps1')
 $target = "$User@$(Resolve-VmHost $VmHost)"
-$remote = 'C:\btu\tests'
+$remote = 'C:\backthatup\.work\tests'
 
 ssh @opts $target "Remove-Item -Recurse -Force $remote -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force $remote | Out-Null"
 foreach ($e in $exes) {

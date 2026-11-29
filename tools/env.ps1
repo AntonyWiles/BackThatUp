@@ -3,9 +3,7 @@
 # Everything (toolchain, crate cache, temp files) stays under .tools\ in this repo.
 
 $root  = Split-Path $PSScriptRoot -Parent
-# BTU_TOOLS puts the toolchain somewhere else. The test-vm VM, which works on
-# this folder over the network share (vmrepo-setup.ps1), keeps its own in
-# C:\btu\.tools, and its build output in CARGO_TARGET_DIR on its own disk.
+# BTU_TOOLS puts the toolchain somewhere else (default: .tools here).
 $tools = if ($env:BTU_TOOLS) { $env:BTU_TOOLS } else { Join-Path $root '.tools' }
 
 $env:RUSTUP_HOME = Join-Path $tools 'rustup'

@@ -15,7 +15,7 @@
 param(
     [switch]$Start,
     [string[]]$Ctl,
-    [string]$Config = 'C:\btu\cfg\config.json',
+    [string]$Config = 'C:\backthatup\.work\cfg\config.json',
     [int[]]$Click,
     [string]$Type,
     [string]$Keys,
@@ -67,7 +67,7 @@ public class W {
 }
 "@
 $p = Get-Process btu -ErrorAction SilentlyContinue | Where-Object MainWindowTitle -eq 'BackThatUp' | Select-Object -First 1
-if (-not $p) { 'no window' | Set-Content C:\btu\gui-error.txt; exit 1 }
+if (-not $p) { 'no window' | Set-Content C:\backthatup\.work\gui-error.txt; exit 1 }
 [W]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
 Start-Sleep -Milliseconds 300
 $r = New-Object W+RECT; [W]::GetWindowRect($p.MainWindowHandle, [ref]$r) | Out-Null
@@ -77,18 +77,18 @@ if ($Start) {
     # A running window locks btu.exe; close it before copying the new build.
     Invoke-Vm 'Get-Process btu -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 500'
     & (Join-Path $PSScriptRoot 'vm.ps1') version | Out-Null
-    Invoke-Desktop "Get-Process btu -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Process C:\btu\btu.exe -ArgumentList 'gui','--api','--config','$Config'" 10
+    Invoke-Desktop "Get-Process btu -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Process C:\backthatup\.work\btu.exe -ArgumentList 'gui','--api','--config','$Config'" 10
     Start-Sleep 3
 }
 
 if ($Ctl) {
     $a = ($Ctl | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ' '
-    if ($Ctl[0] -eq 'screenshot') { $a += " 'path=C:\btu\shot.png'" }
-    Invoke-Vm "& C:\btu\btu.exe --config '$Config' ctl $a; exit `$LASTEXITCODE"
+    if ($Ctl[0] -eq 'screenshot') { $a += " 'path=C:\backthatup\.work\shot.png'" }
+    Invoke-Vm "& C:\backthatup\.work\btu.exe --config '$Config' ctl $a; exit `$LASTEXITCODE"
     if ($Ctl[0] -eq 'screenshot') {
         $name = if ($Shot) { $Shot } else { 'api' }
         $out = Join-Path $root "scratch\vm-$name.png"
-        scp -q @opts "${target}:/C:/btu/shot.png" $out
+        scp -q @opts "${target}:/C:/backthatup/.work/shot.png" $out
         if ($LASTEXITCODE -ne 0) { throw 'could not fetch the screenshot' }
         Write-Output $out
     }
@@ -106,12 +106,12 @@ if ($Ctl) {
         $ps += "`nAdd-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('$($Keys -replace "'", "''")'); Start-Sleep -Milliseconds 500"
     }
     if ($Shot) {
-        $ps += "`n`$w = `$r.R - `$r.L; `$h = `$r.B - `$r.T; `$bmp = New-Object System.Drawing.Bitmap `$w, `$h; `$g = [System.Drawing.Graphics]::FromImage(`$bmp); `$g.CopyFromScreen(`$r.L, `$r.T, 0, 0, `$bmp.Size); `$bmp.Save('C:\btu\shot.png')"
+        $ps += "`n`$w = `$r.R - `$r.L; `$h = `$r.B - `$r.T; `$bmp = New-Object System.Drawing.Bitmap `$w, `$h; `$g = [System.Drawing.Graphics]::FromImage(`$bmp); `$g.CopyFromScreen(`$r.L, `$r.T, 0, 0, `$bmp.Size); `$bmp.Save('C:\backthatup\.work\shot.png')"
     }
     Invoke-Desktop $ps 20
     if ($Shot) {
         $out = Join-Path $root "scratch\vm-$Shot.png"
-        scp -q @opts "${target}:/C:/btu/shot.png" $out
+        scp -q @opts "${target}:/C:/backthatup/.work/shot.png" $out
         if ($LASTEXITCODE -ne 0) { throw 'could not fetch the screenshot' }
         Write-Output $out
     }

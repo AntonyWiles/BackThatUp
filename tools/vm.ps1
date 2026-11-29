@@ -22,7 +22,7 @@ $opts = @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
           '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh")
 . (Join-Path $PSScriptRoot 'vm-host.ps1')
 $target = "$User@$(Resolve-VmHost $VmHost)"
-$remoteDir = 'C:\btu'
+$remoteDir = 'C:\backthatup\.work'
 
 if ($Shell) {
     # Send as -EncodedCommand: quotes in the command survive intact, which

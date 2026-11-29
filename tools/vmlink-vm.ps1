@@ -1,5 +1,5 @@
 # Set up the VM end of the VM link (after vmlink-setup.ps1 has run on the host).
-# Puts the share password and the runner (C:\btu\run.ps1) on test-vm, then
+# Puts the share password and the runner (C:\backthatup\.work\run.ps1) on test-vm, then
 # checks the VM can write to the share.
 #
 #     .\tools\vmlink-vm.ps1
@@ -25,7 +25,7 @@ $runner = @'
 param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Command)
 $ProgressPreference = 'SilentlyContinue'
 $share = '__SHARE__'
-$pass = (Get-Content 'C:\btu\vmlink\pass' -Raw).Trim()
+$pass = (Get-Content 'C:\backthatup\.work\vmlink\pass' -Raw).Trim()
 net use $share /user:__ACCOUNT__ $pass 2>&1 | Out-Null
 $log = Join-Path $share "logs\$Name.log"
 function Write-Log([string]$line) { Add-Content -Path $log -Value $line -Encoding UTF8 }
@@ -53,16 +53,16 @@ $target = "$User@$(Resolve-VmHost $VmHost)"
 
 $setup = @"
 `$ProgressPreference = 'SilentlyContinue'
-New-Item -ItemType Directory -Force C:\btu\vmlink | Out-Null
-Set-Content -Path C:\btu\vmlink\pass -Value '$pass' -NoNewline -Encoding ascii
+New-Item -ItemType Directory -Force C:\backthatup\.work\vmlink | Out-Null
+Set-Content -Path C:\backthatup\.work\vmlink\pass -Value '$pass' -NoNewline -Encoding ascii
 `$acl = New-Object Security.AccessControl.FileSecurity
 `$acl.SetAccessRuleProtection(`$true, `$false)
 foreach (`$sid in @([Security.Principal.WindowsIdentity]::GetCurrent().User, 'S-1-5-18', 'S-1-5-32-544')) {
     `$id = New-Object Security.Principal.SecurityIdentifier(`$sid)
     `$acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(`$id, 'FullControl', 'Allow')))
 }
-Set-Acl C:\btu\vmlink\pass `$acl
-[IO.File]::WriteAllText('C:\btu\run.ps1', [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($runner)))')))
+Set-Acl C:\backthatup\.work\vmlink\pass `$acl
+[IO.File]::WriteAllText('C:\backthatup\.work\run.ps1', [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($runner)))')))
 net use $share /user:$account '$pass' | Out-Null
 Set-Content -Path '$share\logs\link-check.txt' -Value "written by `$env:COMPUTERNAME at `$(Get-Date -Format s)"
 Get-Content '$share\logs\link-check.txt'
