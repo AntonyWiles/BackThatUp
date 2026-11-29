@@ -194,6 +194,13 @@ CLEAN UP:
                                     on, it first asks Windows to restart it as
                                     administrator
     --no-elevate                    Never ask to restart as administrator
+    recovery-iso <out.iso> [--wim FILE] [--exe FILE] [--work DIR]
+                                    Make a bootable recovery ISO (UEFI and BIOS): this
+                                    PC's Windows RE with btu in it, opening on Restore.
+                                    Needs administrator rights. --wim: another WinPE/WinRE
+                                    image; --exe: the btu.exe to put on it; --work: where
+                                    to change the image (about 4 GB, local NTFS)
+    recovery [--api]                The recovery window (what the ISO starts)
     ctl <command> [key=value...]    Send a command to a window started with --api,
                                     e.g. 'ctl state', 'ctl tab tab=restore',
                                     'ctl run_job name=Docs', 'ctl wait'. 'ctl help'
@@ -273,6 +280,12 @@ fn main() -> ExitCode {
             mount::serve(Path::new(rec), Path::new(&p[0]), v, a.opt("--trace").map(Path::new))
         }),
         "unmount" => Args::parse(rest, &[], &[]).and_then(|a| cmd_unmount(&store, &a)),
+        "recovery-iso" => Args::parse(rest, &["--wim", "--exe", "--work"], &[]).and_then(|a| cmd_recovery_iso(&a)),
+        "recovery" => Args::parse(rest, &[], &["--api"]).and_then(|a| {
+            hide_own_console();
+            applog::log(&format!("recovery window starting: btu {}", env!("CARGO_PKG_VERSION")));
+            gui::run_recovery(store.clone(), a.flag("--api"))
+        }),
         "mounts" => Args::parse(rest, &[], &[]).map(|_| {
             let all = mount::list(&store);
             if all.is_empty() {
@@ -849,6 +862,40 @@ fn cmd_ls(a: &Args) -> Result<(), String> {
     if shown == 0 {
         return Err(format!("nothing at '{prefix}' in this snapshot"));
     }
+    Ok(())
+}
+
+fn cmd_recovery_iso(a: &Args) -> Result<(), String> {
+    let p = a.positional(1, 0, "recovery-iso <out.iso> [--wim FILE] [--exe FILE] [--work DIR]")?;
+    if !elevate::is_elevated() {
+        return Err("making a recovery ISO needs administrator rights (DISM changes a copy of the recovery image)".into());
+    }
+    let exe = match a.opt("--exe") {
+        Some(e) => PathBuf::from(e),
+        None => std::env::current_exe().map_err(|e| e.to_string())?,
+    };
+    let o = btu_recovery::Options {
+        out: PathBuf::from(&p[0]),
+        exe,
+        wim: a.opt("--wim").map(PathBuf::from),
+        work: a.opt("--work").map(PathBuf::from),
+    };
+    let started = std::time::Instant::now();
+    let mut last = String::new();
+    btu_recovery::build(&o, &mut |m| {
+        // One line per step; percentages overwrite each other.
+        let step = m.split(':').next().unwrap_or(m).to_string();
+        if step != last {
+            if !last.is_empty() {
+                println!();
+            }
+            last = step;
+        }
+        print!("\r{m}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    })?;
+    let size = std::fs::metadata(&o.out).map(|m| m.len()).unwrap_or(0);
+    println!("\nWrote {} ({}) in {:.0?}", o.out.display(), btu_scan::human_bytes(size), started.elapsed());
     Ok(())
 }
 

@@ -129,7 +129,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut folders: Option<btu_jobs::Job> = None;
     let mut open_file: Option<PathBuf> = None;
     egui::Panel::left("restore_jobs")
-        .default_size(300.0)
+        .default_size(if app.recovery { 250.0 } else { 300.0 })
         .min_size(240.0)
         .resizable(true)
         .show(ui, |ui| {

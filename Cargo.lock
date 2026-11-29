@@ -173,6 +173,7 @@ dependencies = [
  "btu-core",
  "btu-jobs",
  "btu-mount",
+ "btu-recovery",
  "btu-scan",
  "btu-vss",
  "egui",
@@ -226,6 +227,10 @@ dependencies = [
  "btu-core",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "btu-recovery"
+version = "0.1.0"
 
 [[package]]
 name = "btu-scan"

@@ -11,6 +11,9 @@ use btu_core::archive::{Archive, Version};
 use btu_core::partition::{self, RestoreImageStats};
 use serde::Deserialize;
 
+#[path = "newpart_pe.rs"]
+mod pe;
+
 /// A disk and the largest free stretch on it.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct DiskSpace {
@@ -51,6 +54,9 @@ fn powershell(script: &str) -> Result<String, String> {
 
 /// Every disk, with its largest free extent.
 pub fn disks() -> Result<Vec<DiskSpace>, String> {
+    if !pe::cmdlets() {
+        return pe::disks();
+    }
     let json = powershell(
         "ConvertTo-Json -Compress -InputObject @(Get-Disk | Sort-Object Number | ForEach-Object { \
            [pscustomobject]@{ number = [uint32]$_.Number; name = [string]$_.FriendlyName; \
@@ -83,6 +89,9 @@ impl Made {
 }
 
 fn create(disk: u32, size: u64, gpt_type: &str) -> Result<Made, String> {
+    if !pe::cmdlets() {
+        return pe::create(disk, size, gpt_type).map(|m| Made { number: m.number, size: m.size, paths: m.paths });
+    }
     let ty = if gpt_type.is_empty() {
         String::new()
     } else {
@@ -99,6 +108,9 @@ fn create(disk: u32, size: u64, gpt_type: &str) -> Result<Made, String> {
 
 /// Smallest and largest size Windows can resize the partition to.
 fn supported(disk: u32, part: u32) -> Result<(u64, u64), String> {
+    if !pe::cmdlets() {
+        return pe::supported(disk, part);
+    }
     let out = powershell(&format!(
         "$s = Get-PartitionSupportedSize -DiskNumber {disk} -PartitionNumber {part}; \"$($s.SizeMin) $($s.SizeMax)\""
     ))?;
@@ -110,10 +122,16 @@ fn supported(disk: u32, part: u32) -> Result<(u64, u64), String> {
 }
 
 fn resize(disk: u32, part: u32, size: u64) -> Result<(), String> {
+    if !pe::cmdlets() {
+        return pe::resize(disk, part, size);
+    }
     powershell(&format!("Resize-Partition -DiskNumber {disk} -PartitionNumber {part} -Size {size}")).map(|_| ())
 }
 
 fn assign_letter(disk: u32, part: u32) -> Result<String, String> {
+    if !pe::cmdlets() {
+        return pe::assign_letter(disk, part);
+    }
     let out = powershell(&format!(
         "Add-PartitionAccessPath -DiskNumber {disk} -PartitionNumber {part} -AssignDriveLetter; \
          (Get-Partition -DiskNumber {disk} -PartitionNumber {part}).DriveLetter"
@@ -122,6 +140,9 @@ fn assign_letter(disk: u32, part: u32) -> Result<String, String> {
 }
 
 fn remove(disk: u32, part: u32) {
+    if !pe::cmdlets() {
+        return pe::remove(disk, part);
+    }
     let _ = powershell(&format!(
         "Remove-Partition -DiskNumber {disk} -PartitionNumber {part} -Confirm:$false"
     ));
@@ -175,7 +196,10 @@ pub fn restore_to_new_partition(
             btu_scan::human_bytes(make)
         ));
     }
-    let gpt_type = if d.style.eq_ignore_ascii_case("GPT") { v.partition.partition_type.as_str() } else { "" };
+    // An uninitialized disk (RAW, only offered without the Storage
+    // cmdlets) is made GPT.
+    let gpt = d.style.eq_ignore_ascii_case("GPT") || d.style.eq_ignore_ascii_case("RAW");
+    let gpt_type = if gpt { v.partition.partition_type.as_str() } else { "" };
 
     progress(&format!("creating a {} partition on disk {disk}", btu_scan::human_bytes(make)));
     let made = create(disk, make, gpt_type)?;

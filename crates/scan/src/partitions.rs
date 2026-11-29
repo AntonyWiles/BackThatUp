@@ -580,6 +580,126 @@ pub fn disk(number: u32) -> Option<Disk> {
     Some(out)
 }
 
+/// A disk's partition table and state (needs administrator rights).
+#[derive(Debug, Clone, Default)]
+pub struct DiskLayout {
+    pub style: String,
+    /// (partition number, offset, length) of each partition.
+    pub parts: Vec<(u32, u64, u64)>,
+    pub size: u64,
+    /// Where partitions may go: the GPT usable range, or after the first
+    /// MiB for MBR and uninitialized disks.
+    pub usable_start: u64,
+    pub usable_end: u64,
+    pub writable: bool,
+    pub offline: bool,
+}
+
+const MIB: u64 = 1 << 20;
+
+impl DiskLayout {
+    /// The largest unallocated stretch, aligned to 1 MiB: (offset, length).
+    pub fn largest_free(&self) -> (u64, u64) {
+        let mut parts: Vec<(u64, u64)> = self.parts.iter().map(|&(_, o, l)| (o, o + l)).collect();
+        parts.sort();
+        let mut best = (0, 0);
+        let mut at = self.usable_start;
+        let mut gap = |from: u64, to: u64| {
+            let a = from.div_ceil(MIB) * MIB;
+            let b = to / MIB * MIB;
+            if b > a && b - a > best.1 {
+                best = (a, b - a);
+            }
+        };
+        for (s, e) in parts {
+            if s > at {
+                gap(at, s.min(self.usable_end));
+            }
+            at = at.max(e);
+        }
+        if self.usable_end > at {
+            gap(at, self.usable_end);
+        }
+        best
+    }
+}
+
+/// Read disk `number`'s partition table with IOCTL_DISK_GET_DRIVE_LAYOUT_EX.
+pub fn layout(number: u32) -> Option<DiskLayout> {
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::System::Ioctl::{
+        DRIVE_LAYOUT_INFORMATION_EX, GET_DISK_ATTRIBUTES, IOCTL_DISK_GET_DISK_ATTRIBUTES,
+        IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_IS_WRITABLE,
+    };
+    let w = wide(&format!(r"\\.\PhysicalDrive{number}"));
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let ioctl = |code: u32, out: &mut [u8]| -> Option<u32> {
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(h, code, null(), 0, out.as_mut_ptr().cast::<c_void>(), out.len() as u32, &mut returned, null_mut())
+        };
+        (ok != 0).then_some(returned)
+    };
+    let mut geo = vec![0u8; std::mem::size_of::<DISK_GEOMETRY_EX>()];
+    let size = ioctl(IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &mut geo)
+        .map(|_| unsafe { std::ptr::read_unaligned(geo.as_ptr().cast::<DISK_GEOMETRY_EX>()) }.DiskSize as u64)
+        .unwrap_or(0);
+    let mut buf = vec![0u8; 64 * 1024];
+    let got = ioctl(IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &mut buf);
+    let writable = ioctl(IOCTL_DISK_IS_WRITABLE, &mut []).is_some();
+    let mut attrs = vec![0u8; std::mem::size_of::<GET_DISK_ATTRIBUTES>()];
+    let offline = ioctl(IOCTL_DISK_GET_DISK_ATTRIBUTES, &mut attrs)
+        .map(|_| unsafe { std::ptr::read_unaligned(attrs.as_ptr().cast::<GET_DISK_ATTRIBUTES>()) }.Attributes & 1 != 0)
+        .unwrap_or(false);
+    unsafe {
+        CloseHandle(h);
+    }
+    got?;
+    let head = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<DRIVE_LAYOUT_INFORMATION_EX>()) };
+    let entries = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
+    let mut out = DiskLayout { size, writable, offline, usable_start: MIB, usable_end: size, ..Default::default() };
+    let one = std::mem::size_of::<PARTITION_INFORMATION_EX>();
+    for i in 0..head.PartitionCount as usize {
+        let at = entries + i * one;
+        if at + one > buf.len() {
+            break;
+        }
+        let p = unsafe { std::ptr::read_unaligned(buf[at..].as_ptr().cast::<PARTITION_INFORMATION_EX>()) };
+        // Extended MBR containers (number 0) take space too.
+        if p.PartitionLength > 0 {
+            out.parts.push((p.PartitionNumber, p.StartingOffset as u64, p.PartitionLength as u64));
+        }
+    }
+    let style = head.PartitionStyle as i32;
+    if style == PARTITION_STYLE_GPT {
+        out.style = "GPT".into();
+        let g = unsafe { head.Anonymous.Gpt };
+        out.usable_start = g.StartingUsableOffset as u64;
+        out.usable_end = (g.StartingUsableOffset + g.UsableLength) as u64;
+    } else if style == PARTITION_STYLE_MBR && (unsafe { head.Anonymous.Mbr.Signature } != 0 || !out.parts.is_empty()) {
+        out.style = "MBR".into();
+    } else {
+        // Uninitialized (it reads as MBR with no signature and nothing on
+        // it): room for a GPT at both ends once it is made one.
+        out.style = "RAW".into();
+        out.usable_end = size.saturating_sub(MIB);
+    }
+    Some(out)
+}
+
 fn bus_label(bus: i32) -> &'static str {
     match bus {
         1 => "SCSI",

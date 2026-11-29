@@ -27,8 +27,9 @@ type SavePlace = Box<dyn FnOnce(WindowPlace)>;
 
 /// Run the window with the software renderer until it is closed. It opens
 /// where `place` says (when that is still on a screen) and hands its place
-/// to `save` when it closes.
-pub fn run(make_app: MakeApp, place: Option<WindowPlace>, save: SavePlace) -> Result<(), String> {
+/// to `save` when it closes. With `fill` (the recovery window) it is
+/// maximized on the whole screen, however small.
+pub fn run(fill: bool, make_app: MakeApp, place: Option<WindowPlace>, save: SavePlace) -> Result<(), String> {
     let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .map_err(|e| e.to_string())?;
@@ -48,6 +49,7 @@ pub fn run(make_app: MakeApp, place: Option<WindowPlace>, save: SavePlace) -> Re
         place,
         normal: None,
         save: Some(save),
+        fill,
     };
     event_loop.run_app(&mut soft).map_err(|e| e.to_string())?;
     soft.error.map_or(Ok(()), Err)
@@ -86,6 +88,8 @@ struct Soft {
     /// size, to remember when it closes.
     normal: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
     save: Option<SavePlace>,
+    /// Maximized on the whole screen (recovery window).
+    fill: bool,
 }
 
 /// Does the middle of `p` lie on one of the screens there are now?
@@ -119,10 +123,14 @@ fn first_place(el: &ActiveEventLoop) -> Option<(PhysicalPosition<i32>, PhysicalS
 
 impl Soft {
     fn open(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
-        let mut attrs = Window::default_attributes()
-            .with_title("BackThatUp")
-            .with_min_inner_size(LogicalSize::new(super::MIN_SIZE[0], super::MIN_SIZE[1]));
+        let mut attrs = Window::default_attributes().with_title("BackThatUp");
+        if self.fill {
+            attrs = attrs.with_maximized(true);
+        } else {
+            attrs = attrs.with_min_inner_size(LogicalSize::new(super::MIN_SIZE[0], super::MIN_SIZE[1]));
+        }
         let place = match self.place.filter(|p| on_screen(el, p)) {
+            _ if self.fill => None,
             Some(p) => Some((
                 PhysicalPosition::new(p.x, p.y),
                 PhysicalSize::new(p.width, p.height),
@@ -135,6 +143,7 @@ impl Soft {
                 attrs = attrs.with_position(pos).with_inner_size(size).with_maximized(max);
                 self.normal = Some((pos, size));
             }
+            None if self.fill => {}
             None => {
                 attrs = attrs.with_inner_size(LogicalSize::new(
                     super::DEFAULT_SIZE[0],

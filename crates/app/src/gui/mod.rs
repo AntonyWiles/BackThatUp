@@ -15,6 +15,7 @@ mod menu;
 mod picker;
 mod prefs;
 mod raster;
+mod recovery;
 mod restore;
 mod schedule;
 mod sizer;
@@ -54,8 +55,9 @@ pub fn run(store: Store, api: bool) -> Result<(), String> {
     let place = crate::settings::Settings::load(&store).window;
     let keep = store.clone();
     soft::run(
+        false,
         Box::new(move |ctx| {
-            let mut app = App::new(store, ctx, api);
+            let mut app = App::new(store, ctx, api, false);
             app.perf.renderer = "software".into();
             app
         }),
@@ -67,6 +69,22 @@ pub fn run(store: Store, api: bool) -> Result<(), String> {
                 let _ = s.save(&keep);
             }
         }),
+    )
+}
+
+/// The recovery window (`btu recovery`, what the recovery ISO starts):
+/// full screen, Restore and Drives only.
+pub fn run_recovery(store: Store, api: bool) -> Result<(), String> {
+    recovery::largest_screen_mode();
+    soft::run(
+        true,
+        Box::new(move |ctx| {
+            let mut app = App::new(store, ctx, api, true);
+            app.perf.renderer = "software".into();
+            app
+        }),
+        None,
+        Box::new(|_| {}),
     )
 }
 
@@ -82,6 +100,8 @@ enum Tab {
     Clean,
     Log,
     Settings,
+    /// Recovery window only: drives, network shares, drivers.
+    Drives,
 }
 
 /// Result of a background operation, handed back to the UI thread.
@@ -151,6 +171,11 @@ pub struct App {
     commander: commander::View,
     /// Pointer events from the control API, one batch per frame.
     injected: std::collections::VecDeque<Vec<egui::Event>>,
+    /// The recovery window (WinPE): Restore and Drives only.
+    recovery: bool,
+    rec: recovery::View,
+    /// Restart (true) or shut down (false) waiting to be confirmed.
+    rec_confirm: Option<bool>,
 }
 
 /// How expensive drawing is, for the control API.
@@ -185,12 +210,12 @@ impl Perf {
 }
 
 impl App {
-    fn new(store: Store, ctx: &egui::Context, api: bool) -> App {
+    fn new(store: Store, ctx: &egui::Context, api: bool, recovery: bool) -> App {
         ctx.set_pixels_per_point(ctx.pixels_per_point().max(1.0));
         style::install(ctx);
         let mut app = App {
             store,
-            tab: Tab::Dashboard,
+            tab: if recovery { Tab::Restore } else { Tab::Dashboard },
             cfg: Config::default(),
             state: State::default(),
             cfg_error: None,
@@ -214,6 +239,9 @@ impl App {
             prefs: prefs::View::default(),
             commander: commander::View::default(),
             injected: Default::default(),
+            recovery,
+            rec: recovery::View::default(),
+            rec_confirm: None,
         };
         app.reload();
         if api {
@@ -323,6 +351,13 @@ impl App {
                 }
             }
             Done::Types(TypesFor::Shared, found) => self.shared.found = Some(found),
+        }
+        if self.recovery {
+            // Shares, drivers and restores add drives.
+            self.drives = drives::list();
+        }
+        if let Some(w) = self.restore.archive.as_mut().and_then(|a| a.whole.as_mut()) {
+            w.reread();
         }
         self.reload();
     }
@@ -615,8 +650,12 @@ impl App {
         self.drops.extend(dropped);
 
         menu::set_shared(&ctx, &self.cfg.skip.paths);
-        self.nav(ui);
-        prefs::banner(self, ui, &ctx);
+        if self.recovery {
+            recovery::nav(self, ui);
+        } else {
+            self.nav(ui);
+            prefs::banner(self, ui, &ctx);
+        }
 
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Dashboard => self.dashboard(ui, &ctx),
@@ -629,6 +668,7 @@ impl App {
             Tab::Clean => clean::show(self, ui, &ctx),
             Tab::Log => self.log_tab(ui, &ctx),
             Tab::Settings => prefs::show(self, ui, &ctx),
+            Tab::Drives => recovery::show(self, ui, &ctx),
         });
         self.running_window(&ctx);
         self.toast_area(&ctx);

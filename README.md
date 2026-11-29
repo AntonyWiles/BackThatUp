@@ -97,6 +97,8 @@ crates/
   vss/       Volume Shadow Copy snapshots (done)
   image/     full-volume imaging and bare-metal restore
   clean/     disk cleanup rules (done)
+  mount/     a partition backup as a read-only drive (done)
+  recovery/  the recovery ISO: WinRE with btu in it, ISO 9660/UDF writer (done)
   app/       the executable: GUI, CLI, service
 ```
 
@@ -154,7 +156,8 @@ edit in the middle of a large file stores roughly one new chunk.
    running as administrator, so open and locked files are included and every
    file is from the same moment.
 9. **Full OS image and bare-metal restore**, tested only on throwaway VMs.
-   *(On hold until there is a plan for TPM and Secure Boot.)*
+   *(On hold until there is a plan for TPM and Secure Boot.)* A recovery
+   ISO that boots on UEFI and BIOS and restores a partition backup is done.
 10. **Compression tuning** *(done)*: chunks are compressed and written in
     parallel; `balanced` (zstd 3) is the default for new repositories.
 11. **Encryption.** The storage format already reserves a flag for it.
@@ -220,6 +223,36 @@ btu mount E:\Backups\pc.btu [--version N]   a partition backup as a read-only dr
 btu mounts                              mounted backups and their drive letters
 btu unmount F: | E:\Backups\pc.btu | all
 ```
+
+**Recovery ISO**: a disc to boot a PC whose Windows won't start, and put a
+partition backup back.
+
+```
+btu recovery-iso D:\btu-recovery.iso   (as administrator; about a minute)
+```
+
+or Settings, Recovery ISO, Make ISO. It is this PC's own Windows Recovery
+Environment (`Winre.wim`, so its storage and network drivers come along)
+with `btu.exe` added and started in place of the recovery menu, plus the
+Microsoft-signed boot files from `C:\Windows\Boot`: it boots on UEFI and
+on BIOS (tried in QEMU; Secure Boot on is not tried yet, though everything
+the firmware loads is signed by Microsoft). The image is changed with DISM in a
+copy under `%TEMP%` (`--work DIR` elsewhere; about 4 GB, local NTFS), so
+nothing on the PC changes. `--wim` uses another WinPE or WinRE image,
+`--exe` another `btu.exe`. The ISO itself is written by btu (ISO 9660 and
+Joliet with a UDF bridge, El Torito for BIOS and UEFI), so no ADK is needed.
+Attach it to a VM, burn it, or write it to USB.
+
+Booted, it opens the recovery window, full screen: Restore (open a `.btu`,
+pick a backup, Restore partition: into free space as a new partition of any
+size, over a partition, or to an `.img`), and Drives (every drive, connect a
+network share with a user and password, load a storage driver from an
+`.inf` for disks WinPE can't see), Command prompt, Restart and Shut down.
+WinPE has no PowerShell, so there disks are read with IOCTLs and changed
+with diskpart; a blank disk is made GPT first (`BTU_DISKPART=1` uses the
+same path on a full Windows, to test it). A restored Windows partition on a
+new disk still needs its boot files (`bcdboot E:\Windows`, with its letter,
+from the Command prompt); restoring over the old partition keeps them.
 
 Mounting needs no driver: `btu` serves the backup as a read-only disk from a
 small iSCSI target on 127.0.0.1 (crates/mount), and the iSCSI initiator built
@@ -459,6 +492,10 @@ restored, and compared file by file with SHA-256: no differences.
   over SSH (release build copied to `C:\btu`, logs written back into
   `vmlink\test-vm\` through a hidden share, the checkout shared to the VM as
   `btu-repo$`). They are not needed when working inside the VM.
+- **Recovery ISO in QEMU**: there is no nested virtualisation here, so
+  `tools\recovery-vm.ps1 -Iso X.iso [-Bios] [-Backups B.vhd]` boots it in
+  QEMU's software emulation (WinPE takes 2-3 minutes), and `tools\qmp.py`
+  takes screenshots, clicks and types into it.
 - **Then a real machine**, once a feature has passed in the VM and the owner
   says so.
 - Destructive tests (cleanup, mirror deletions, image restore) refuse to run

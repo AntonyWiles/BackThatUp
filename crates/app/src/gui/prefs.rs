@@ -1,12 +1,12 @@
-//! The Settings tab: administrator rights, the background service, and
-//! where BackThatUp keeps its files. Also the banner shown when the window
-//! runs without administrator rights.
+//! The Settings tab: administrator rights, the background service, the
+//! recovery ISO and where BackThatUp keeps its files. Also the banner shown
+//! when the window runs without administrator rights.
 
 use std::time::{Duration, Instant};
 
 use egui::{self, Color32, Margin, RichText};
 
-use super::App;
+use super::{App, Done};
 use super::style::{self, AMBER, GREEN, MUTED, icon};
 use crate::service::{self, State};
 use crate::settings::Settings;
@@ -18,6 +18,8 @@ pub struct View {
     /// The banner was closed for this session.
     pub banner_closed: bool,
     pub elevated: bool,
+    /// Where the recovery ISO goes.
+    pub iso: String,
 }
 
 impl Default for View {
@@ -27,6 +29,7 @@ impl Default for View {
             service: None,
             banner_closed: false,
             elevated: crate::elevate::is_elevated(),
+            iso: String::new(),
         }
     }
 }
@@ -162,6 +165,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut act: Option<&str> = None;
     let mut restart = false;
     let mut always_changed = false;
+    let mut make_iso = false;
 
     style::page_header(ui, icon::SETTINGS, "Settings", |_| {});
     egui::ScrollArea::vertical().id_salt("settings_scroll").show(ui, |ui| {
@@ -235,6 +239,31 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 
         style::card(ui, |ui| {
             ui.set_width(ui.available_width());
+            style::title(ui, icon::DISC, "Recovery ISO");
+            if app.prefs.iso.is_empty() {
+                app.prefs.iso = default_iso_path();
+            }
+            ui.horizontal(|ui| {
+                ui.label("File");
+                ui.add(egui::TextEdit::singleline(&mut app.prefs.iso).desired_width(520.0));
+                let ok = elevated && !app.busy() && app.prefs.iso.trim().to_ascii_lowercase().ends_with(".iso");
+                if style::primary(ui, ok, icon::DISC, "Make ISO").clicked() {
+                    make_iso = true;
+                }
+                if !elevated {
+                    style::badge(
+                        ui,
+                        &style::label(icon::WARNING, "Needs administrator rights"),
+                        Color32::WHITE,
+                        Color32::from_rgb(130, 88, 22),
+                    );
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        style::card(ui, |ui| {
+            ui.set_width(ui.available_width());
             style::title(ui, icon::FOLDER, "Where BackThatUp keeps its files");
             let dir = app.store.dir();
             egui::Grid::new("settings_paths").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
@@ -270,12 +299,36 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if restart {
         restart_as_admin(app, ctx);
     }
+    if make_iso {
+        start_iso(app, ctx);
+    }
     if let Some(a) = act {
         match service_action(app, a) {
             Ok(m) => app.toast(m, true),
             Err(e) => app.toast(e, false),
         }
     }
+}
+
+fn default_iso_path() -> String {
+    let home = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Public".into());
+    format!(r"{home}\Downloads\BackThatUp Recovery.iso")
+}
+
+/// Build the recovery ISO in the background (`btu recovery-iso`).
+fn start_iso(app: &mut App, ctx: &egui::Context) {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return app.toast(e.to_string(), false),
+    };
+    let out = std::path::PathBuf::from(app.prefs.iso.trim());
+    app.spawn(ctx, "Making the recovery ISO", None, move |set, _| {
+        let o = btu_recovery::Options { out: out.clone(), exe, wim: None, work: None };
+        Done::Message(btu_recovery::build(&o, &mut |m| set(m.to_string())).map(|()| {
+            let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+            format!("Wrote {} ({})", out.display(), btu_scan::human_bytes(size))
+        }))
+    });
 }
 
 fn capital(s: &str) -> String {

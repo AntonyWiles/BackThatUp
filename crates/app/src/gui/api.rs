@@ -213,7 +213,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "editor_save", "editor_cancel", "editor_delete",
             "tree_tick path= on=", "tree_open path= [open=] [files=]",
             "restore_open repo= (a folder, or a .btu backup file)", "restore_select index= (or id= in a .btu)", "restore_cd path=", "restore_pick path=",
-            "restore_target path=", "restore_start", "restore_image file= (a .btu backup to a .img file)", "restore_partition_panel on=", "restore_mount", "restore_unmount", "test_restore", "verify full=",
+            "restore_target path=", "restore_start", "restore_image file= (a .btu backup to a .img file)", "restore_disks", "restore_new_partition disk= size=", "restore_over root=", "restore_partition_panel on=", "restore_mount", "restore_unmount", "test_restore", "verify full=",
             "map_scan path=", "map_zoom path=[names...]", "map_tab tab=all|largest",
             "menu path= action=open|reveal|copy|map|skip|unskip", "menu job= action=run|edit|toggle|open_dest", "menu_items path=",
             "clean_scan", "clean_select id= on=", "clean_delete confirm=true",
@@ -259,6 +259,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
                 "clean" => Tab::Clean,
                 "log" => Tab::Log,
                 "settings" => Tab::Settings,
+                "drives" => Tab::Drives,
                 other => return Err(format!("unknown tab '{other}'")),
             };
             Ok(json!(arg_str(body, "tab")?))
@@ -466,6 +467,27 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             Ok(json!("writing (use wait)"))
         }
         "restore_image" => Err("open a .btu backup file first".into()),
+        "restore_disks" => btu_jobs::newpart::disks().map(|d| {
+            json!(d.iter().map(|d| json!({
+                "number": d.number, "name": d.name, "size": d.size, "free": d.free, "style": d.style,
+                "bus": d.bus, "system": d.system, "readonly": d.readonly, "offline": d.offline,
+            })).collect::<Vec<_>>())
+        }),
+        "restore_new_partition" if app.restore.archive.is_some() => {
+            let disk = arg(body, "disk")?.as_u64().ok_or("'disk' must be a number")? as u32;
+            let size = match body.get("size") {
+                Some(Value::Number(n)) => n.as_u64().ok_or("'size' must be bytes")?,
+                Some(Value::String(s)) => btu_core::ignore::parse_size(s).ok_or("bad size")?,
+                _ => return Err("'size' is required (bytes or 20GiB)".into()),
+            };
+            archive_view::start_new_partition(app, ctx, disk, size);
+            Ok(json!("restoring (use wait)"))
+        }
+        "restore_over" if app.restore.archive.is_some() => {
+            archive_view::start_over(app, ctx, arg_str(body, "root")?.to_string());
+            Ok(json!("restoring (use wait)"))
+        }
+        "restore_new_partition" | "restore_over" => Err("open a .btu backup file first".into()),
         "restore_mount" | "restore_unmount" => {
             let av = app.restore.archive.as_mut().ok_or("open a .btu backup file first")?;
             let id = av.selected.ok_or("select a backup first")?;
@@ -720,6 +742,7 @@ fn state(app: &App) -> Value {
         Tab::Clean => "clean",
         Tab::Log => "log",
         Tab::Settings => "settings",
+        Tab::Drives => "drives",
     };
     let c = &app.clean;
     let clean = json!({

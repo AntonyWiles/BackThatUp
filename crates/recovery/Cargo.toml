@@ -1,0 +1,8 @@
+[package]
+name = "btu-recovery"
+description = "Build a bootable recovery ISO: this PC's WinRE with btu in it"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

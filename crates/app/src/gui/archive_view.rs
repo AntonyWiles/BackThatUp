@@ -138,6 +138,7 @@ pub fn is_backup_file(p: &str) -> bool {
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let recovery = app.recovery;
     let busy = app.busy();
     let now = now_secs();
     let Some(av) = app.restore.archive.as_mut() else {
@@ -265,7 +266,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     egui::Panel::bottom("archive_restore_bar")
         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 8)))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // Wraps on screens narrower than 1080p (the recovery ISO's).
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Restore to");
                 ui.add(
                     egui::TextEdit::singleline(&mut app.restore.target)
@@ -299,6 +301,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     toggle_whole = true;
                 }
                 ui.add_space(12.0);
+                // WinPE has no iSCSI initiator service to mount with.
+                if !recovery {
                 match av.mounted(v.id) {
                     Some(m) => {
                         if ui.button(style::label(icon::OPEN_FOLDER, &format!("Open {}", m.letter))).clicked() {
@@ -319,6 +323,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             drive = Some(DriveAction::Mount(v.id));
                         }
                     }
+                }
                 }
             });
             if let Some(p) = picker::inline(&mut app.picker, ui, PickTarget::RestoreTarget) {
@@ -634,25 +639,32 @@ pub struct Whole {
     /// Partition to replace (`F:\`).
     pub replace: String,
     pub img: String,
+    ctx: egui::Context,
 }
 
 impl Whole {
     pub fn new(ctx: &egui::Context) -> Whole {
-        let disks: Disks = Default::default();
-        let (d, ctx) = (disks.clone(), ctx.clone());
+        let mut w = Whole {
+            mode: WholeMode::NewPartition,
+            disks: Default::default(),
+            disk: None,
+            size_gib: 0.0,
+            replace: String::new(),
+            img: String::new(),
+            ctx: ctx.clone(),
+        };
+        w.reread();
+        w
+    }
+
+    /// Read the disks (again: a restore changes them).
+    pub fn reread(&mut self) {
+        let (d, ctx) = (self.disks.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let r = btu_jobs::newpart::disks();
             *d.lock().expect("disks") = Some(r);
             ctx.request_repaint();
         });
-        Whole {
-            mode: WholeMode::NewPartition,
-            disks,
-            disk: None,
-            size_gib: 0.0,
-            replace: String::new(),
-            img: String::new(),
-        }
     }
 }
 
@@ -763,7 +775,13 @@ fn whole_panel(
                                 }
                             });
                             ui.add_space(8.0);
-                            let size = ((w.size_gib * GIB) as u64).clamp(min, max);
+                            // The size box shows GiB to two places: when it still
+                            // says the original size, use the original exactly.
+                            let size = if w.size_gib == gib(v.total_bytes) {
+                                v.total_bytes
+                            } else {
+                                ((w.size_gib * GIB) as u64).clamp(min, max)
+                            };
                             if style::primary(
                                 ui,
                                 elevated && !busy,
@@ -844,6 +862,16 @@ enum WholeJob {
     New { disk: u32, size: u64 },
     Replace { root: String },
     Image { file: PathBuf },
+}
+
+/// Restore the selected backup as a new partition (control API).
+pub fn start_new_partition(app: &mut App, ctx: &egui::Context, disk: u32, size: u64) {
+    start_whole(app, ctx, WholeJob::New { disk, size });
+}
+
+/// Restore the selected backup over a partition (control API).
+pub fn start_over(app: &mut App, ctx: &egui::Context, root: String) {
+    start_whole(app, ctx, WholeJob::Replace { root });
 }
 
 /// Write the selected backup to a new `.img` file (control API).
