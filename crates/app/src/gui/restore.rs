@@ -94,6 +94,13 @@ pub(super) fn explore(path: impl AsRef<std::ffi::OsStr>) {
 
 const ROW_H: f32 = 22.0;
 
+/// What Open does with a typed path: a `.btu` file opens as a partition
+/// backup, anything else as a backup folder.
+fn open_target(path: &str) -> (Option<String>, Option<PathBuf>) {
+    let r = path.trim().to_string();
+    if archive_view::is_backup_file(&r) { (None, Some(PathBuf::from(r))) } else { (Some(r), None) }
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let busy = app.busy();
     let now = now_secs();
@@ -128,8 +135,41 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut load_repo: Option<String> = None;
     let mut folders: Option<btu_jobs::Job> = None;
     let mut open_file: Option<PathBuf> = None;
+    if app.cfg.jobs.is_empty() {
+        // No jobs (always so in recovery): no job column, just a full-width
+        // bar on top with the browser opening under it.
+        egui::Panel::top("restore_other_top")
+            .frame(egui::Frame::new().inner_margin(egui::Margin { bottom: 8, ..Default::default() }))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Backup");
+                    let w = (ui.available_width() - 190.0).max(160.0);
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut app.restore.repo)
+                            .desired_width(w),
+                    );
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    picker::button(&mut app.picker, ui, PickTarget::RestoreRepo, &app.restore.repo);
+                    let open = ui
+                        .add_enabled(
+                            !busy && !app.restore.repo.trim().is_empty(),
+                            egui::Button::new(style::label(icon::OPEN_FOLDER, "Open")),
+                        )
+                        .clicked();
+                    if (open || enter) && !app.restore.repo.trim().is_empty() {
+                        (load_repo, open_file) = open_target(&app.restore.repo);
+                    }
+                });
+                if let Some(p) = picker::inline(&mut app.picker, ui, PickTarget::RestoreRepo) {
+                    if archive_view::is_backup_file(&p) {
+                        (load_repo, open_file) = open_target(&p);
+                    }
+                    app.restore.repo = p;
+                }
+            });
+    } else {
     egui::Panel::left("restore_jobs")
-        .default_size(if app.recovery { 250.0 } else { 300.0 })
+        .default_size(300.0)
         .min_size(240.0)
         .resizable(true)
         .show(ui, |ui| {
@@ -150,15 +190,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             )
                             .clicked()
                         {
-                            let r = app.restore.repo.trim().to_string();
-                            if archive_view::is_backup_file(&r) {
-                                open_file = Some(PathBuf::from(r));
-                            } else {
-                                load_repo = Some(r);
-                            }
+                            (load_repo, open_file) = open_target(&app.restore.repo);
                         }
                     });
                     if let Some(p) = picker::inline(&mut app.picker, ui, PickTarget::RestoreRepo) {
+                        if archive_view::is_backup_file(&p) {
+                            (load_repo, open_file) = open_target(&p);
+                        }
                         app.restore.repo = p;
                     }
                 });
@@ -223,6 +261,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     }
                 });
         });
+    }
     if let Some(r) = load_repo
         && !busy
     {
@@ -384,7 +423,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 ui.label(if is_image { "Restore image to" } else { "Restore to" });
                 ui.add(
                     egui::TextEdit::singleline(&mut v.target)
-                        .hint_text(if is_image { "folder or new .img file" } else { "empty or new folder" })
                         .desired_width(420.0),
                 );
                 picker::button(&mut app.picker, ui, PickTarget::RestoreTarget, &v.target);

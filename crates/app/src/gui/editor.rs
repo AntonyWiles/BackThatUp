@@ -763,7 +763,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut ed.name)
-                    .hint_text("Job name")
                     .font(egui::FontId::new(20.0, style::semibold()))
                     .desired_width(340.0)
                     .margin(Margin::symmetric(8, 4)),
@@ -1377,7 +1376,6 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut ed.destination)
-                    .hint_text(r"E:\Backups")
                     .desired_width(460.0)
                     .margin(Margin::symmetric(8, 5)),
             );

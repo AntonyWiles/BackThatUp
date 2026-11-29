@@ -223,14 +223,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             ui.label("Share");
                             ui.add(
                                 egui::TextEdit::singleline(&mut app.rec.share)
-                                    .hint_text(r"\\server\share")
                                     .desired_width(360.0),
                             );
                             ui.end_row();
                             ui.label("User");
                             ui.add(
                                 egui::TextEdit::singleline(&mut app.rec.user)
-                                    .hint_text(r"server\user")
                                     .desired_width(360.0),
                             );
                             ui.end_row();
@@ -278,7 +276,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         ui.label(".inf");
                         ui.add(
                             egui::TextEdit::singleline(&mut app.rec.driver)
-                                .hint_text(r"E:\Drivers\iaStorVD.inf")
                                 .desired_width(380.0),
                         );
                     });

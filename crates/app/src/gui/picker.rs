@@ -5,6 +5,7 @@
 //! API (`picker_open`), which can't drive a native modal dialog.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use btu_scan::{drives, human_bytes};
 
@@ -27,11 +28,21 @@ pub enum Target {
     JobSource,
 }
 
+/// Set in the recovery window: WinPE has no shell "Select Folder" dialog
+/// (it fails as if cancelled), so every Browse uses the built-in browser.
+static BUILT_IN: AtomicBool = AtomicBool::new(false);
+
+pub fn use_built_in() {
+    BUILT_IN.store(true, Ordering::Relaxed);
+}
+
 pub struct Picker {
     target: Target,
     /// `None`: the list of drives.
     dir: Option<PathBuf>,
     folders: Vec<String>,
+    /// Backup (.btu) files in `dir`, listed only when picking a backup.
+    files: Vec<String>,
     typed: String,
     new_folder: String,
     error: Option<String>,
@@ -46,6 +57,7 @@ impl Picker {
             target,
             dir: None,
             folders: Vec::new(),
+            files: Vec::new(),
             typed: String::new(),
             new_folder: String::new(),
             error: None,
@@ -67,11 +79,15 @@ impl Picker {
 
     /// Show the Windows folder dialog for `target`. `None` if cancelled.
     pub fn native(target: Target, start: &str) -> Option<Picker> {
+        if BUILT_IN.load(Ordering::Relaxed) {
+            return Some(Picker::new(target, start));
+        }
         let path = super::folder_dialog::pick_folder("Select folder", start)?;
         Some(Picker {
             target,
             dir: None,
             folders: Vec::new(),
+            files: Vec::new(),
             typed: String::new(),
             new_folder: String::new(),
             error: None,
@@ -83,16 +99,22 @@ impl Picker {
     fn go(&mut self, dir: Option<PathBuf>) {
         self.error = None;
         self.folders.clear();
+        self.files.clear();
         if let Some(d) = &dir {
             match std::fs::read_dir(d) {
                 Ok(rd) => {
                     for e in rd.flatten() {
+                        let name = e.file_name().to_string_lossy().into_owned();
                         if e.file_type().is_ok_and(|t| t.is_dir()) {
-                            self.folders
-                                .push(e.file_name().to_string_lossy().into_owned());
+                            self.folders.push(name);
+                        } else if self.target == Target::RestoreRepo
+                            && super::archive_view::is_backup_file(&name)
+                        {
+                            self.files.push(name);
                         }
                     }
                     self.folders.sort_by_key(|f| f.to_lowercase());
+                    self.files.sort_by_key(|f| f.to_lowercase());
                 }
                 Err(e) => self.error = Some(e.to_string()),
             }
@@ -105,12 +127,18 @@ impl Picker {
 }
 
 /// A "Browse..." button that opens the Windows folder dialog for `target`.
+/// Picking a backup uses the built-in browser: it also lists .btu files,
+/// which a folder dialog can't choose.
 pub fn button(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target, start: &str) {
     if ui
         .add(egui::Button::new(style::label(icon::OPEN_FOLDER, "Browse")))
         .clicked()
     {
-        *slot = Picker::native(target, start);
+        *slot = if target == Target::RestoreRepo {
+            Some(Picker::new(target, start))
+        } else {
+            Picker::native(target, start)
+        };
     }
 }
 
@@ -127,7 +155,7 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
     let mut nav: Option<Option<PathBuf>> = None;
 
     style::card_frame().show(ui, |ui| {
-        ui.set_max_width(640.0);
+        ui.set_max_width(ui.available_width().min(640.0));
         ui.horizontal(|ui| {
             if style::button(ui, icon::DRIVE, "Drives").clicked() {
                 nav = Some(None);
@@ -137,7 +165,7 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
             {
                 nav = Some(d.parent().map(Path::to_path_buf));
             }
-            let r = ui.add(egui::TextEdit::singleline(&mut p.typed).desired_width(360.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut p.typed).desired_width((ui.available_width() - 8.0).clamp(120.0, 360.0)));
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 let t = PathBuf::from(p.typed.trim());
                 if t.is_dir() {
@@ -173,8 +201,8 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
                     }
                 }
                 Some(dir) => {
-                    if p.folders.is_empty() {
-                        ui.weak("(no folders here)");
+                    if p.folders.is_empty() && p.files.is_empty() {
+                        ui.weak("(nothing here)");
                     }
                     for f in &p.folders {
                         if ui
@@ -182,6 +210,14 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
                             .clicked()
                         {
                             nav = Some(Some(dir.join(f)));
+                        }
+                    }
+                    for f in &p.files {
+                        if ui
+                            .selectable_label(false, style::label(icon::FILE, f))
+                            .clicked()
+                        {
+                            chosen = Some(dir.join(f));
                         }
                     }
                 }
@@ -207,7 +243,6 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
                 ui.separator();
                 ui.add(
                     egui::TextEdit::singleline(&mut p.new_folder)
-                        .hint_text("new folder name")
                         .desired_width(160.0),
                 );
                 if ui

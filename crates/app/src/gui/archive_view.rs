@@ -167,8 +167,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut select = None;
     let mut check = None;
     egui::Panel::left("archive_versions")
-        .default_size(340.0)
-        .min_size(260.0)
+        .default_size(if recovery { 270.0 } else { 340.0 })
+        .min_size(220.0)
         .resizable(true)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -288,32 +288,36 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         .show(ui, |ui| {
             // Wraps on screens narrower than 1080p (the recovery ISO's).
             ui.horizontal_wrapped(|ui| {
-                ui.label("Restore to");
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.restore.target)
-                        .hint_text(r"E:\Restored")
-                        .desired_width(420.0),
-                );
-                picker::button(&mut app.picker, ui, PickTarget::RestoreTarget, &app.restore.target);
-                ui.add_space(12.0);
-                let av = app.restore.archive.as_ref().expect("open");
-                let what = if av.pick.is_empty() {
-                    "everything".to_string()
-                } else {
-                    format!("'{}'", av.pick.rsplit('\\').next().unwrap_or(&av.pick))
-                };
-                if style::primary(
-                    ui,
-                    !busy && !app.restore.target.trim().is_empty(),
-                    icon::HISTORY,
-                    &format!("Restore {what}"),
-                )
-                .clicked()
-                {
-                    restore = Some(av.pick.clone());
+                // A folder target only for restoring files: a partition or
+                // disk restore goes to the disk or .img chosen above.
+                let mode = app.restore.archive.as_ref().expect("open").whole.as_ref().map(|w| w.mode);
+                if mode.is_none() {
+                    ui.label("Restore files to");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.restore.target)
+                            .desired_width((ui.available_width() - 100.0).clamp(160.0, 420.0)),
+                    );
+                    picker::button(&mut app.picker, ui, PickTarget::RestoreTarget, &app.restore.target);
+                    ui.add_space(12.0);
+                    let av = app.restore.archive.as_ref().expect("open");
+                    let what = if av.pick.is_empty() {
+                        "everything".to_string()
+                    } else {
+                        format!("'{}'", av.pick.rsplit('\\').next().unwrap_or(&av.pick))
+                    };
+                    if style::primary(
+                        ui,
+                        !busy && !app.restore.target.trim().is_empty(),
+                        icon::HISTORY,
+                        &format!("Restore {what}"),
+                    )
+                    .clicked()
+                    {
+                        restore = Some(av.pick.clone());
+                    }
+                    ui.add_space(12.0);
                 }
-                ui.add_space(12.0);
-                let mode = av.whole.as_ref().map(|w| w.mode);
+                let av = app.restore.archive.as_ref().expect("open");
                 if ui
                     .add(
                         egui::Button::new(style::label(icon::DISC, "Restore partition"))
@@ -950,8 +954,7 @@ fn whole_panel(
                     ui.label("File");
                     ui.add(
                         egui::TextEdit::singleline(&mut w.img)
-                            .hint_text(r"E:\Images\C.img")
-                            .desired_width(460.0),
+                            .desired_width((ui.available_width() - 220.0).clamp(160.0, 460.0)),
                     );
                 });
                 ui.add_space(8.0);
@@ -1086,7 +1089,7 @@ fn disk_panel(
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.label(".img file");
-            ui.add(egui::TextEdit::singleline(&mut w.img).hint_text(r"E:\Images\disk0.img").desired_width(460.0));
+            ui.add(egui::TextEdit::singleline(&mut w.img).desired_width((ui.available_width() - 220.0).clamp(160.0, 460.0)));
             if style::primary(ui, !busy && !w.img.trim().is_empty(), icon::FILE, "Write disk image").clicked() {
                 start = Some(WholeJob::DiskImage { disk: w.src_disk.clone(), file: PathBuf::from(w.img.trim()) });
             }

@@ -87,15 +87,6 @@ impl Kind {
             Kind::Keep => icon::SHIELD,
         }
     }
-
-    fn hint(self) -> &'static str {
-        match self {
-            Kind::Folder => "node_modules",
-            Kind::Name => "*.tmp",
-            Kind::Path => "Downloads/*.iso",
-            Kind::Keep => "important.tmp",
-        }
-    }
 }
 
 /// One rule as a kind and the words typed for it.
@@ -490,7 +481,6 @@ fn skipped(
                     }
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut e.new_type)
-                            .hint_text(".type")
                             .desired_width(90.0),
                     );
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -566,7 +556,6 @@ fn skipped(
                         ui.add(
                             egui::TextEdit::singleline(&mut r.text)
                                 .desired_width(220.0)
-                                .hint_text(r.kind.hint())
                                 .font(egui::TextStyle::Monospace),
                         );
                         if let Some(p) = &problem {
@@ -586,7 +575,6 @@ fn skipped(
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut e.new_rule.text)
                             .desired_width(220.0)
-                            .hint_text(e.new_rule.kind.hint())
                             .font(egui::TextStyle::Monospace),
                     );
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

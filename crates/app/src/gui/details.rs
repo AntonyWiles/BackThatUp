@@ -251,7 +251,6 @@ impl Details {
             ui.label(RichText::new(icon::SEARCH).color(MUTED));
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Filter by name")
                     .desired_width(140.0),
             );
             for (v, text) in [(View::Details, "Details"), (View::Compact, "Compact")] {

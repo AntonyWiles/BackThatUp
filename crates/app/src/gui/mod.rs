@@ -213,6 +213,9 @@ impl App {
     fn new(store: Store, ctx: &egui::Context, api: bool, recovery: bool) -> App {
         ctx.set_pixels_per_point(ctx.pixels_per_point().max(1.0));
         style::install(ctx);
+        if recovery {
+            picker::use_built_in();
+        }
         let mut app = App {
             store,
             tab: if recovery { Tab::Restore } else { Tab::Dashboard },
@@ -1062,7 +1065,6 @@ impl App {
             }
             ui.add(
                 egui::TextEdit::singleline(&mut self.log_repo)
-                    .hint_text("Backup destination")
                     .desired_width(420.0),
             );
             picker::button(&mut self.picker, ui, PickTarget::LogRepo, &self.log_repo);

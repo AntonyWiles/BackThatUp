@@ -1168,8 +1168,7 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         }
         let r = ui.add(
             egui::TextEdit::singleline(&mut v.path_edit)
-                .desired_width((ui.available_width() - 420.0).max(200.0))
-                .hint_text("Type a path and press Enter"),
+                .desired_width((ui.available_width() - 420.0).max(200.0)),
         );
         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             let t = v.path_edit.trim().to_string();
@@ -1184,7 +1183,6 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         ui.label(RichText::new(icon::SEARCH).color(MUTED));
         ui.add(
             egui::TextEdit::singleline(&mut v.filter)
-                .hint_text("Filter by name")
                 .desired_width(130.0),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -279,7 +279,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.add_space(6.0);
         ui.add(
             egui::TextEdit::singleline(&mut app.map.root_path)
-                .hint_text("Folder")
                 .desired_width(420.0),
         );
         picker::button(&mut app.picker, ui, PickTarget::MapRoot, &app.map.root_path);
