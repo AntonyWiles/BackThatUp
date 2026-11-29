@@ -934,9 +934,7 @@ fn whole_panel(
                     .cloned()
             };
             match w.sel.clone() {
-                None => {
-                    ui.label(RichText::new(format!("Pick where to restore {src_name} to.")).color(MUTED));
-                }
+                None => {}
                 Some(Sel::Over(root)) => {
                     let name = parts.iter().find(|p| p.root.eq_ignore_ascii_case(&root)).map_or(root.clone(), |p| p.name());
                     let text = if w.armed {

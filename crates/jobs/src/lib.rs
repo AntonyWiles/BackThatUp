@@ -9,6 +9,7 @@
 
 pub mod config;
 pub mod coverage;
+pub mod diskmgmt;
 pub mod diskplan;
 pub mod folders;
 pub mod fsutil;

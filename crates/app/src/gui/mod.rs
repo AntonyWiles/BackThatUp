@@ -7,6 +7,7 @@ mod calendar;
 mod clean;
 mod commander;
 mod details;
+mod disks;
 mod editor;
 mod files;
 mod folder_dialog;
@@ -102,6 +103,8 @@ enum Tab {
     Settings,
     /// Recovery window only: drives, network shares, drivers.
     Drives,
+    /// Recovery window only: disks, partition tables, format.
+    Disks,
 }
 
 /// Result of a background operation, handed back to the UI thread.
@@ -112,6 +115,8 @@ pub enum Done {
     Log(Result<String, String>),
     CleanPreview(Box<btu_clean::Preview>),
     CleanReport(btu_clean::Report),
+    /// A disk change (or a fresh look): its outcome and every disk now.
+    Disks(Option<Result<String, String>>, Vec<btu_jobs::diskmgmt::DiskView>),
     Types(TypesFor, Vec<TypeStat>),
 }
 
@@ -174,6 +179,7 @@ pub struct App {
     /// The recovery window (WinPE): Restore and Drives only.
     recovery: bool,
     rec: recovery::View,
+    disks: disks::View,
     /// Restart (true) or shut down (false) waiting to be confirmed.
     rec_confirm: Option<bool>,
 }
@@ -244,6 +250,7 @@ impl App {
             injected: Default::default(),
             recovery,
             rec: recovery::View::default(),
+            disks: disks::View::default(),
             rec_confirm: None,
         };
         app.reload();
@@ -340,6 +347,14 @@ impl App {
                 Err(e) => self.toast(e, false),
             },
             Done::Map(node) => self.map.set(*node),
+            Done::Disks(r, list) => {
+                self.disks.set(list);
+                match r {
+                    Some(Ok(m)) => self.toast(m, true),
+                    Some(Err(m)) => self.toast(m, false),
+                    None => {}
+                }
+            }
             Done::Log(Ok(t)) => self.log_text = t,
             Done::Log(Err(e)) => self.toast(e, false),
             Done::CleanPreview(p) => self.clean.set_preview(*p),
@@ -672,6 +687,7 @@ impl App {
             Tab::Log => self.log_tab(ui, &ctx),
             Tab::Settings => prefs::show(self, ui, &ctx),
             Tab::Drives => recovery::show(self, ui, &ctx),
+            Tab::Disks => disks::show(self, ui, &ctx),
         });
         self.running_window(&ctx);
         self.toast_area(&ctx);

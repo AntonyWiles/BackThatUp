@@ -278,9 +278,17 @@ Attach it to a VM, burn it, or write it to USB.
 Booted, it opens the recovery window, full screen: Restore (open a `.btu`,
 pick a backup, Restore disk: onto a disk, or to an `.img`; Restore
 partition: into free space as a new partition of any size, over a
-partition, or to an `.img`), and Drives (every drive, connect a
-network share with a user and password, load a storage driver from an
-`.inf` for disks WinPE can't see), Command prompt, Restart and Shut down.
+partition, or to an `.img`), Disks (every disk with its partition
+table, GPT or MBR, IDs, a map and each partition's type, letter, label,
+file system and use; initialize as GPT or MBR, clean, create Basic data,
+EFI System, MS Reserved or Recovery partitions, format NTFS, FAT32 or
+exFAT, delete, assign or remove letters, set active, extend, shrink,
+bring online; erasing changes take a second click; the disk running
+Windows is refused), Drives (every drive, connect a network share with a
+user and password, load a storage driver from an `.inf` for disks WinPE
+can't see), Command prompt, Restart and Shut down. On BIOS machines the
+boot entry asks for the firmware's highest screen mode (`highestmode`):
+the basic display driver can't change modes there once WinPE runs.
 WinPE has no PowerShell, so there disks are read with IOCTLs and changed
 with diskpart; a blank disk is made GPT first (`BTU_DISKPART=1` uses the
 same path on a full Windows, to test it). Restore disk needs nothing after

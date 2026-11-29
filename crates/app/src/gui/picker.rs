@@ -28,6 +28,23 @@ pub enum Target {
     SharedSkip,
     /// A folder the open job backs up.
     JobSource,
+    /// A driver's .inf file (recovery window).
+    Driver,
+}
+
+impl Target {
+    /// Picks a file, not a folder: no "Use this folder".
+    fn file_only(self) -> bool {
+        self == Target::Driver
+    }
+
+    fn lists(self, name: &str) -> bool {
+        match self {
+            Target::RestoreRepo => super::archive_view::is_backup_file(name),
+            Target::Driver => name.to_ascii_lowercase().ends_with(".inf"),
+            _ => false,
+        }
+    }
 }
 
 /// Set in the recovery window: WinPE has no shell "Select Folder" dialog
@@ -109,9 +126,7 @@ impl Picker {
                         let name = e.file_name().to_string_lossy().into_owned();
                         if e.file_type().is_ok_and(|t| t.is_dir()) {
                             self.folders.push(name);
-                        } else if self.target == Target::RestoreRepo
-                            && super::archive_view::is_backup_file(&name)
-                        {
+                        } else if self.target.lists(&name) {
                             self.files.push(name);
                         }
                     }
@@ -136,7 +151,7 @@ pub fn button(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target, star
         .add(egui::Button::new(style::label(icon::OPEN_FOLDER, "Browse")))
         .clicked()
     {
-        *slot = if target == Target::RestoreRepo {
+        *slot = if matches!(target, Target::RestoreRepo | Target::Driver) {
             Some(Picker::new(target, start))
         } else {
             Picker::native(target, start)
@@ -224,8 +239,10 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
                     }
                 }
             });
+        let file_only = p.target.file_only();
         ui.horizontal(|ui| {
-            if ui
+            if !file_only
+                && ui
                 .add_enabled(
                     p.dir.is_some(),
                     egui::Button::new(
@@ -241,7 +258,7 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
             if style::button(ui, icon::CLOSE, "Cancel").clicked() {
                 close = true;
             }
-            if let Some(dir) = p.dir.clone() {
+            if let Some(dir) = p.dir.clone().filter(|_| !file_only) {
                 ui.separator();
                 ui.add(
                     egui::TextEdit::singleline(&mut p.new_folder)

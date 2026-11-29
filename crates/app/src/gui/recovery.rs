@@ -9,7 +9,7 @@ use btu_scan::{drives, human_bytes};
 use egui::{self, Margin, RichText};
 
 use super::style::{self, AMBER, MUTED, icon};
-use super::{App, Done, Tab, nav_item};
+use super::{App, Done, PickTarget, Tab, nav_item, picker};
 
 /// Helpers (net, drvload, wpeutil) run without a console window.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -72,7 +72,7 @@ pub fn largest_screen_mode() {
         if EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut cur) == 0 {
             return;
         }
-        let mut best = cur;
+        let mut modes: Vec<DEVMODEW> = Vec::new();
         let mut i = 0;
         loop {
             let mut m: DEVMODEW = std::mem::zeroed();
@@ -81,18 +81,28 @@ pub fn largest_screen_mode() {
                 break;
             }
             i += 1;
-            let area = |d: &DEVMODEW| d.dmPelsWidth as u64 * d.dmPelsHeight as u64;
             // Up to 1920 wide: the window is laid out for 1080p, and
             // bigger modes on the basic display driver only make it slow.
-            if m.dmBitsPerPel >= 24 && m.dmPelsWidth <= 1920 && area(&m) > area(&best) {
-                best = m;
+            if m.dmBitsPerPel >= 24 && m.dmPelsWidth <= 1920 {
+                modes.push(m);
             }
         }
-        if best.dmPelsWidth != cur.dmPelsWidth || best.dmPelsHeight != cur.dmPelsHeight {
-            best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
-            if ChangeDisplaySettingsW(&best, CDS_FULLSCREEN) != DISP_CHANGE_SUCCESSFUL {
-                crate::applog::log("recovery: could not change the screen mode");
+        let area = |d: &DEVMODEW| d.dmPelsWidth as u64 * d.dmPelsHeight as u64;
+        modes.sort_by_key(|m| std::cmp::Reverse((area(m), m.dmBitsPerPel)));
+        modes.dedup_by_key(|m| (m.dmPelsWidth, m.dmPelsHeight));
+        // The basic display driver lists modes it then refuses (on BIOS
+        // machines, the VBE ones it can't switch to): try each, largest first.
+        for mut m in modes.into_iter().filter(|m| area(m) > area(&cur)) {
+            m.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+            let r = ChangeDisplaySettingsW(&m, CDS_FULLSCREEN);
+            if r == DISP_CHANGE_SUCCESSFUL {
+                crate::applog::log(&format!("recovery: screen {}x{}", m.dmPelsWidth, m.dmPelsHeight));
+                return;
             }
+            crate::applog::log(&format!(
+                "recovery: screen {}x{} refused ({r})",
+                m.dmPelsWidth, m.dmPelsHeight
+            ));
         }
     }
 }
@@ -116,6 +126,7 @@ pub fn nav(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(10.0);
             for (t, ic, label) in [
                 (Tab::Restore, icon::HISTORY, "Restore"),
+                (Tab::Disks, icon::LAYERS, "Disks"),
                 (Tab::Drives, icon::DRIVE, "Drives"),
             ] {
                 if nav_item(ui, app.tab == t, ic, label).clicked() {
@@ -123,14 +134,19 @@ pub fn nav(app: &mut App, ui: &mut egui::Ui) {
                     if t == Tab::Drives {
                         app.drives = drives::list();
                     }
+                    if t == Tab::Disks {
+                        super::disks::load(app, ui.ctx());
+                    }
                 }
             }
             ui.add_space((ui.available_height() - 110.0).max(8.0));
             if nav_item(ui, false, icon::TERMINAL, "Command prompt").clicked() {
                 // Through `start`, so it gets a console of its own: this
                 // process has none to hand down.
+                // A title of its own: with an empty one, cmd says "Not
+                // enough memory resources" after every command.
                 let _ = Command::new("cmd.exe")
-                    .args(["/c", "start", "", "cmd.exe"])
+                    .args(["/c", "start", "Command prompt", "cmd.exe"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -276,9 +292,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         ui.label(".inf");
                         ui.add(
                             egui::TextEdit::singleline(&mut app.rec.driver)
-                                .desired_width(380.0),
+                                .desired_width((ui.available_width() - 90.0).max(120.0)),
                         );
+                        let start = app.rec.driver.clone();
+                        picker::button(&mut app.picker, ui, PickTarget::Driver, &start);
                     });
+                    if let Some(f) = picker::inline(&mut app.picker, ui, PickTarget::Driver) {
+                        app.rec.driver = f;
+                    }
                     ui.add_space(6.0);
                     let ok = !busy && app.rec.driver.trim().to_ascii_lowercase().ends_with(".inf");
                     if style::primary(ui, ok, icon::ADD, "Load").clicked() {

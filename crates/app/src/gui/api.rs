@@ -260,6 +260,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
                 "log" => Tab::Log,
                 "settings" => Tab::Settings,
                 "drives" => Tab::Drives,
+                "disks" => Tab::Disks,
                 other => return Err(format!("unknown tab '{other}'")),
             };
             Ok(json!(arg_str(body, "tab")?))
@@ -780,6 +781,7 @@ fn state(app: &App) -> Value {
         Tab::Log => "log",
         Tab::Settings => "settings",
         Tab::Drives => "drives",
+        Tab::Disks => "disks",
     };
     let c = &app.clean;
     let clean = json!({

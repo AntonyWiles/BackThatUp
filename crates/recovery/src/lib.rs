@@ -274,6 +274,36 @@ pub fn boot_files(wim: &Path) -> Result<(Vec<iso::Entry>, iso::Boot), String> {
     Ok((v, el))
 }
 
+/// BIOS machines: start WinPE in the firmware's highest screen mode. The
+/// basic display driver can't change modes once Windows runs on BIOS (it
+/// refuses every one), so the boot loader has to pick it. UEFI needs
+/// nothing: the window switches modes itself there. On failure the BCD is
+/// left as it is (WinPE then starts at 1024x768).
+fn bios_highest_mode(entries: &mut [iso::Entry], work: &Path, say: &mut dyn FnMut(&str)) {
+    let Some(e) = entries.iter_mut().find(|e| e.path == "boot/bcd") else {
+        return;
+    };
+    let iso::Source::File(src) = &e.src else {
+        return;
+    };
+    let copy = work.join("bcd-bios");
+    let r = std::fs::copy(src, &copy)
+        .map_err(|err| err.to_string())
+        .and_then(|_| {
+            let _ = Command::new("attrib.exe")
+                .args(["-r", "-s", "-h"])
+                .arg(&copy)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            let store = copy.to_string_lossy().into_owned();
+            run("bcdedit.exe", &["/store", &store, "/set", "{default}", "highestmode", "on"])
+        });
+    match r {
+        Ok(_) => e.src = iso::Source::File(copy),
+        Err(err) => say(&format!("BIOS screen mode left as is: {err}")),
+    }
+}
+
 /// Build the ISO. `say` gets each step.
 pub fn build(o: &Options, say: &mut dyn FnMut(&str)) -> Result<(), String> {
     let source = match &o.wim {
@@ -301,7 +331,8 @@ pub fn build(o: &Options, say: &mut dyn FnMut(&str)) -> Result<(), String> {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         customize(&wim, &work.join("mount"), &o.exe, say)?;
-        let (entries, boot) = boot_files(&wim)?;
+        let (mut entries, boot) = boot_files(&wim)?;
+        bios_highest_mode(&mut entries, &work, say);
         say("writing the ISO");
         let mut last = 0u64;
         let part = o.out.with_extension("iso.partial");
