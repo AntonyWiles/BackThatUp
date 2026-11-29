@@ -315,20 +315,26 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                             warnings += s.restored_files;
                             lost.push(restored_warning(src, &snap.restored));
                         }
-                        if job.test_restore > 0 {
-                            progress("test restore");
+                        if job.test_restore > 0 || job.compare_source {
+                            progress(if job.compare_source { "verify against source" } else { "test restore" });
                             match testrestore::test_restore(
                                 &repo,
                                 &snap,
-                                Some(job.test_restore as usize),
+                                (!job.compare_source).then_some(job.test_restore as usize),
                                 None,
                                 false,
                                 &mut |_, _, _| {},
                             ) {
-                                Ok(t) if t.ok() => {}
+                                Ok(t) if t.ok() => {
+                                    if job.compare_source {
+                                        parts.push(format!("{src}: verified against the source ({} files)", t.checked));
+                                    }
+                                }
                                 Ok(t) => failed.push(format!(
-                                    "{src}: test restore failed for {} files",
-                                    t.failures.len()
+                                    "{src}: {} failed for {} files: {}",
+                                    if job.compare_source { "verify against source" } else { "test restore" },
+                                    t.failures.len(),
+                                    t.failures.iter().take(5).cloned().collect::<Vec<_>>().join("; ")
                                 )),
                                 Err(e) => failed.push(format!("{src}: test restore: {e}")),
                             }
@@ -582,8 +588,9 @@ pub fn back_up_plan(
     all_sectors: bool,
     compression: Compression,
     full: bool,
+    compare: bool,
     progress: &mut dyn FnMut(&str),
-) -> Result<btu_core::archive::Version, String> {
+) -> Result<(btu_core::archive::Version, Option<btu_core::archive::CompareReport>), String> {
     use crate::diskplan::Read;
     use btu_core::archive::PartKind;
     let vols = plan.volumes();
@@ -705,10 +712,57 @@ pub fn back_up_plan(
         before += total;
     }
     let v = b.finish(plan.disks.clone()).map_err(|e| e.to_string())?;
-    // Release the shadow copies before checking and tidying.
+    let checked = if compare {
+        Some(compare_with_source(archive, &v, &mut opened, all, progress).map_err(|e| format!("verify: {e}"))?)
+    } else {
+        None
+    };
+    // Release the shadow copies before tidying.
     drop(opened);
     drop(shadows);
-    Ok(v)
+    Ok((v, checked))
+}
+
+/// Verify a version just written: read every block it needs back from the
+/// backup disk (not the file cache), and read the sources again from the
+/// same shadow copies to check the stored data matches them.
+fn compare_with_source(
+    archive: &Archive,
+    v: &btu_core::archive::Version,
+    opened: &mut [Opened],
+    all: u64,
+    progress: &mut dyn FnMut(&str),
+) -> Result<btu_core::archive::CompareReport, String> {
+    let mut r = btu_core::archive::CompareReport::default();
+    let mut before = 0u64;
+    for (i, o) in opened.iter_mut().enumerate() {
+        let mut part_total = 0;
+        let c = archive
+            .compare_part(v.id, i, &mut o.src, o.bitmap.as_ref(), &o.excluded, &o.opts, &mut |d, t| {
+                part_total = t;
+                let done = before + d;
+                let pct = if all > 0 { (done as f64 * 100.0 / all as f64).min(100.0) } else { 0.0 };
+                progress(&format!(
+                    "verify against source: {pct:.0}% ({} / {})",
+                    btu_core_human(done),
+                    btu_core_human(all)
+                ));
+            })
+            .map_err(|e| format!("{}: {e}", o.name))?;
+        before += part_total;
+        r.add(c);
+    }
+    let reread = archive
+        .reread_version(v.id, &mut |d, t| {
+            if d % 64 == 0 || d == t {
+                progress(&format!("verify backup file: {d} of {t} blocks"));
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    let bytes = r.bytes;
+    r.add(reread);
+    r.bytes = bytes;
+    Ok(r)
 }
 
 /// A short name for what a partition job backs up.
@@ -743,13 +797,14 @@ fn run_partition(
     let full = full_due(job, archive.versions());
     let kind = if full { "full" } else { "incremental" };
     progress(&format!("{kind} backup of {name}"));
-    let v = back_up_plan(
+    let (v, compared) = back_up_plan(
         &mut archive,
         &plan,
         &|root| job.ignore_with(root, shared).map_err(|e| e.to_string()),
         job.image_all_sectors,
         job.compression.unwrap_or(Compression::DEFAULT),
         full,
+        job.compare_source,
         progress,
     )?;
     let s = partition::ImageStats {
@@ -769,6 +824,15 @@ fn run_partition(
         parts[0].push_str(&format!(", {} excluded", btu_core_human(s.excluded_bytes)));
     }
     let mut failed = Vec::new();
+    match compared {
+        Some(c) if c.ok() => parts.push(format!("verified against the source ({})", btu_core_human(c.bytes))),
+        Some(c) => failed.push(format!(
+            "verify FAILED: {} blocks differ: {}",
+            c.different,
+            c.problems.join("; ")
+        )),
+        None => {}
+    }
 
     if !job.retention.is_empty() {
         progress("removing old backups");

@@ -299,6 +299,7 @@ fn skipped_paths_and_types_are_left_out() {
         keep_deleted: true,
         test_restore: 0,
         verify: false,
+        compare_source: false,
         full_verify_days: 0,
         compression: None,
         full_every: 0,
@@ -366,6 +367,7 @@ fn saved_jobs_run_and_record_history() {
         keep_deleted: true,
         test_restore: 5,
         verify: false,
+        compare_source: false,
         full_verify_days: 0,
         compression: None,
         full_every: 0,
@@ -461,6 +463,7 @@ fn the_shared_skip_list_applies_to_jobs_that_use_it() {
         keep_deleted: true,
         test_restore: 0,
         verify: false,
+        compare_source: false,
         full_verify_days: 0,
         compression: None,
         full_every: 0,
@@ -562,6 +565,7 @@ fn verify_job(t: &TempDir, name: &str, verify: bool, full_days: u32) -> Job {
         keep_deleted: true,
         test_restore: 0,
         verify,
+        compare_source: false,
         full_verify_days: full_days,
         compression: None,
         full_every: 0,
@@ -610,6 +614,7 @@ fn quick_verify_after_each_run_finds_missing_data() {
     // Without verify the same repository runs "ok": the check is what saw it.
     let off = Job {
         verify: false,
+        compare_source: false,
         ..job
     };
     let rec = runner::run_job(&store, &off, &mut |_| {});
@@ -739,6 +744,7 @@ fn plain_job(name: &str, kind: Kind, sources: &[&Path], dest: &Path) -> Job {
         keep_deleted: true,
         test_restore: 0,
         verify: false,
+        compare_source: false,
         full_verify_days: 0,
         compression: None,
         full_every: 0,
@@ -1289,6 +1295,7 @@ fn partition_job_validation_and_options() {
         check_copies: false,
         test_restore: 20,
         verify: true,
+        compare_source: false,
         full_verify_days: 30,
         compression: Some(Compression::Fast),
         full_every: 0,

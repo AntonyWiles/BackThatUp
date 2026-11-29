@@ -56,6 +56,7 @@ BACK UP:
                                     partition, the partition table and boot code
         --full                      Make a full backup even if the file has one
         --all-sectors               Include free space
+        --verify                    When done, compare the backup with the source
         --compression C             Compression for new data (none | fast | balanced | max)
         --exclude P, --exclude-file F, --max-size SIZE   as for backup
         --no-default-excludes       Don't add default Windows exclusions (pagefile.sys,
@@ -133,6 +134,8 @@ JOBS (saved backups that can run by themselves):
         --test-restore N            versioned/partition: test-restore N files (or verify N
                                     image blocks) after each run
         --verify                    versioned/partition: check the repository after each run
+        --no-compare                versioned/partition: don't compare the backup with the
+                                    source when done (default: compare)
         --full-verify-days N        versioned/partition: re-read and re-hash all data after a
                                     run when the last full check is N days old
         --compression C             versioned/partition: none | fast | balanced | max
@@ -278,7 +281,7 @@ fn main() -> ExitCode {
         "partition-backup" => Args::parse(
             rest,
             &["--compression", "--exclude", "--exclude-file", "--max-size"],
-            &["--all-sectors", "--no-default-excludes", "--full"],
+            &["--all-sectors", "--no-default-excludes", "--full", "--verify"],
         )
         .and_then(|a| cmd_partition_backup(&a)),
         "disks" => cmd_disks(),
@@ -698,13 +701,14 @@ fn cmd_partition_backup(a: &Args) -> Result<(), String> {
     let full = a.flag("--full") || archive.versions().is_empty();
     let t0 = Instant::now();
     let mut status = Status::new();
-    let v = runner::back_up_plan(
+    let (v, compared) = runner::back_up_plan(
         &mut archive,
         &plan,
         &|_| Ok(ignore.clone()),
         all_sectors,
         compression,
         full,
+        a.flag("--verify"),
         &mut |m| status.show(|| m.to_string()),
     )?;
     status.clear();
@@ -724,6 +728,12 @@ fn cmd_partition_backup(a: &Args) -> Result<(), String> {
     );
     for e in v.errors.iter().take(20) {
         println!("  note: {e}");
+    }
+    if let Some(c) = compared {
+        if !c.ok() {
+            return Err(format!("verify FAILED: {} blocks differ: {}", c.different, c.problems.join("; ")));
+        }
+        println!("  verified against the source ({})", human_bytes(c.bytes));
     }
     Ok(())
 }
@@ -1624,6 +1634,7 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 &[
                     "--watch",
                     "--verify",
+                    "--no-compare",
                     "--all-sectors",
                     "--no-default-excludes",
                     "--no-keep-deleted",
@@ -1725,6 +1736,7 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 keep_deleted: !a.flag("--no-keep-deleted"),
                 test_restore: a.num("--test-restore")?.unwrap_or(0),
                 verify: a.flag("--verify"),
+                compare_source: !a.flag("--no-compare"),
                 full_verify_days: a.num("--full-verify-days")?.unwrap_or(0),
                 compression: if kind.checked() { compression } else { None },
                 full_every: if kind == btu_jobs::Kind::Partition { full_every } else { 0 },

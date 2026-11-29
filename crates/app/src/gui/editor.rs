@@ -77,6 +77,7 @@ pub struct Editor {
     check_copies: bool,
     test_restore: u32,
     verify: bool,
+    compare_source: bool,
     full_verify_days: u32,
     compression: Option<Compression>,
     full_every: u32,
@@ -138,6 +139,7 @@ impl Editor {
                 check_copies: j.check_copies,
                 test_restore: j.test_restore,
                 verify: j.verify,
+                compare_source: j.compare_source,
                 full_verify_days: j.full_verify_days,
                 compression: j.compression,
                 full_every: j.full_every,
@@ -190,6 +192,7 @@ impl Editor {
                 check_copies: false,
                 test_restore: 20,
                 verify: true,
+                compare_source: true,
                 full_verify_days: 30,
                 compression: None,
                 full_every: 0,
@@ -282,6 +285,8 @@ impl Editor {
             check_copies: !repo_job && self.check_copies,
             test_restore: if repo_job { self.test_restore } else { 0 },
             verify: checked && self.verify,
+            // Off only means something where it can run.
+            compare_source: !checked || self.compare_source,
             full_verify_days: if checked { self.full_verify_days } else { 0 },
             compression: if checked { self.compression } else { None },
             full_every: if is_partition { self.full_every } else { 0 },
@@ -838,7 +843,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             };
             let opt_sub = if ed.kind.checked() {
                 let comp = ed.compression.unwrap_or(Compression::DEFAULT).as_str();
-                let checks = if ed.verify || ed.test_restore > 0 || ed.full_verify_days > 0 {
+                let checks = if ed.compare_source || ed.verify || ed.test_restore > 0 || ed.full_verify_days > 0 {
                     "checks on"
                 } else {
                     "no checks"
@@ -1624,6 +1629,9 @@ fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
     style::card(ui, |ui| {
         ui.set_width(ui.available_width());
         style::title(ui, icon::DONE, "Check after each run");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut ed.compare_source, "Verify when done");
+        });
         if ed.kind != Kind::Partition {
             ui.horizontal(|ui| {
                 let mut on = ed.test_restore > 0;
@@ -2429,6 +2437,7 @@ impl Editor {
                 "filter" => self.details.filter = s(v)?,
                 "test_restore" => self.test_restore = n(v)?,
                 "verify" => self.verify = b(v)?,
+                "compare_source" => self.compare_source = b(v)?,
                 "full_verify_days" => self.full_verify_days = n(v)?,
                 "compression" => {
                     let c = s(v)?;
@@ -2473,6 +2482,7 @@ impl Editor {
             "skip_on_battery": self.skip_on_battery,
             "shared_skip": self.shared_skip,
             "verify": self.verify,
+            "compare_source": self.compare_source,
             "full_verify_days": self.full_verify_days,
             "test_restore": self.test_restore,
             "compression": self.compression.map(Compression::as_str),

@@ -45,6 +45,12 @@ no installer, no background bloat.
   (BLAKE3). On demand, or per job: a quick check after every run and a full
   re-read every so many days; a check that finds missing or damaged data
   fails the run.
+- **Verify when done** (on by default, per job): after a partition backup,
+  read the sources again from the same shadow copies and compare every block
+  with what was stored, and read every block the new backup needs back off
+  the backup disk, bypassing the Windows file cache. For a versioned job,
+  every file of the new snapshot is restored in memory and compared with the
+  original. A difference fails the run.
 - **Test restore**: restore a random sample to a scratch folder and compare
   byte-for-byte with the original, automatically.
 - **Full machine restore**: boot from recovery media, point at the image, put
@@ -225,6 +231,7 @@ btu partitions                          partitions: disk, offset, filesystem, VS
 btu disks                               disks: partition style and id (disk:<id>)
 btu partition-backup E:\Backups\pc.btu C:\ D:\       two partitions in one backup file
 btu partition-backup E:\Backups\pc.btu disk:0        a whole disk
+btu partition-backup E:\Backups\pc.btu C:\ --verify  then compare it with the source
 btu backups E:\Backups\pc.btu [--version N]          backups in the file, and what each holds
 btu restore-disk E:\Backups\pc.btu 2 --force         put the whole disk back onto disk 2
 btu restore-disk E:\Backups\pc.btu E:\disk0.img      or into a raw disk image file

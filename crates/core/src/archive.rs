@@ -903,6 +903,212 @@ impl Archive {
         }
         Ok(r)
     }
+
+    /// Read part `part` of version `id` again from `reader`, the source it
+    /// was backed up from (the same shadow copy), the same way the backup
+    /// read it, and check that every block matches what the version
+    /// stored. `progress` gets bytes done and the total.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compare_part<R: Read + Seek>(
+        &self,
+        id: u32,
+        part: usize,
+        reader: &mut R,
+        bitmap: Option<&ClusterBitmap>,
+        excluded: &[(u64, u64)],
+        opts: &ImageOptions,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<CompareReport> {
+        let v = self.version(id)?;
+        let name = v.parts.get(part).map(Part::name).unwrap_or_default();
+        let map: HashMap<u64, Block> = self.part_blocks(id, part)?.into_iter().map(|b| (b.offset, b)).collect();
+        let mut opts = opts.clone();
+        opts.block_size = v.block_size;
+        let excluded = merge_ranges(excluded.to_vec());
+        let mut r = CompareReport::default();
+        let mut seen: HashSet<u64> = HashSet::with_capacity(map.len());
+        let mut stats = ImageStats::default();
+        let mut problems = Vec::new();
+        let mut bad = 0u64;
+        scan_blocks(
+            reader,
+            bitmap,
+            &excluded,
+            &opts,
+            &mut stats,
+            &mut |p| progress(p.done, p.data_total),
+            &mut |offset, data| {
+                seen.insert(offset);
+                let ok = map
+                    .get(&offset)
+                    .is_some_and(|b| b.length as usize == data.len() && blake3::hash(data).as_bytes() == &b.hash);
+                if !ok {
+                    bad += 1;
+                    if problems.len() < 20 {
+                        problems.push(format!("{name}: data at {offset:#x} differs from the source"));
+                    }
+                }
+                Ok(0)
+            },
+        )?;
+        for b in map.values().filter(|b| !seen.contains(&b.offset)) {
+            bad += 1;
+            if problems.len() < 20 {
+                problems.push(format!("{name}: data at {:#x} is empty on the source", b.offset));
+            }
+        }
+        r.blocks = seen.len() as u64;
+        r.bytes = stats.bytes_read;
+        r.different = bad;
+        r.problems = problems;
+        Ok(r)
+    }
+
+    /// Read every block version `id` needs from the disk, bypassing the
+    /// Windows file cache, and check each against its hash. `progress`
+    /// gets blocks done and the total.
+    pub fn reread_version(&self, id: u32, progress: &mut dyn FnMut(u64, u64)) -> Result<CompareReport> {
+        let v = self.version(id)?;
+        let mut unique: HashMap<u64, Block> = HashMap::new();
+        for i in 0..v.parts.len() {
+            for b in self.part_blocks(id, i)? {
+                unique.entry(b.pos).or_insert(b);
+            }
+        }
+        let mut list: Vec<Block> = unique.into_values().collect();
+        list.sort_by_key(|b| b.pos);
+        let mut src = Uncached::open(&self.path)?;
+        let mut r = CompareReport::default();
+        let total = list.len() as u64;
+        let mut i = 0;
+        while i < list.len() {
+            let start = list[i].pos & !(SECTOR - 1);
+            // Take in the following blocks while they fit in one read.
+            let mut j = i + 1;
+            while j < list.len() && list[j].pos + u64::from(list[j].stored) - start <= WINDOW as u64 {
+                j += 1;
+            }
+            let end = list[j - 1].pos + u64::from(list[j - 1].stored);
+            let got = src.read(start, end - start);
+            for b in &list[i..j] {
+                let obj = got.as_ref().ok().and_then(|buf| {
+                    let at = (b.pos - start) as usize;
+                    buf.get(at..at + b.stored as usize)
+                });
+                if let Err(e) = check_block(obj.is_some(), obj.unwrap_or(&[]), b) {
+                    r.different += 1;
+                    if r.problems.len() < 20 {
+                        r.problems.push(format!("stored block for {:#x}: {e}", b.offset));
+                    }
+                }
+                r.blocks += 1;
+                r.bytes += u64::from(b.stored);
+            }
+            i = j;
+            progress(i as u64, total);
+        }
+        Ok(r)
+    }
+}
+
+const SECTOR: u64 = 4096;
+const WINDOW: usize = 8 << 20;
+
+/// Reads a file with `FILE_FLAG_NO_BUFFERING`, so the data comes off the
+/// disk and not from memory. Falls back to cached reads where the volume
+/// refuses (sectors larger than 4 KiB).
+struct Uncached {
+    path: PathBuf,
+    file: File,
+    direct: bool,
+    buf: Vec<u8>,
+}
+
+impl Uncached {
+    fn open(path: &Path) -> Result<Uncached> {
+        const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let direct = OpenOptions::new()
+            .read(true)
+            .share_mode(share)
+            .custom_flags(FILE_FLAG_NO_BUFFERING)
+            .open(path);
+        let (file, direct) = match direct {
+            Ok(f) => (f, true),
+            Err(_) => (OpenOptions::new().read(true).share_mode(share).open(path).ctx(path)?, false),
+        };
+        Ok(Uncached { path: path.to_path_buf(), file, direct, buf: Vec::new() })
+    }
+
+    /// `len` bytes from `pos` (a multiple of 4 KiB); short at the end of
+    /// the file.
+    fn read(&mut self, pos: u64, len: u64) -> Result<&[u8]> {
+        let want = len.div_ceil(SECTOR) * SECTOR;
+        let need = want as usize + SECTOR as usize;
+        if self.buf.len() < need {
+            self.buf = vec![0u8; need];
+        }
+        loop {
+            let skew = self.buf.as_ptr().align_offset(SECTOR as usize);
+            let out = &mut self.buf[skew..skew + want as usize];
+            let mut done = 0usize;
+            let mut failed = None;
+            while done < out.len() {
+                match self.file.seek_read(&mut out[done..], pos + done as u64) {
+                    Ok(0) => break,
+                    Ok(n) => done += n,
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+                // Unbuffered reads past the end come back short.
+                if self.direct && !done.is_multiple_of(SECTOR as usize) {
+                    break;
+                }
+            }
+            match failed {
+                // ERROR_INVALID_PARAMETER: the volume wants bigger sectors.
+                Some(e) if self.direct && e.raw_os_error() == Some(87) => {
+                    self.file = OpenOptions::new()
+                        .read(true)
+                        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                        .open(&self.path)
+                        .ctx(&self.path)?;
+                    self.direct = false;
+                }
+                Some(e) => return Err(Error::io(&self.path, e)),
+                None => return Ok(&self.buf[skew..skew + done.min(len as usize)]),
+            }
+        }
+    }
+}
+
+/// What [`Archive::compare_part`] and [`Archive::reread_version`] found.
+#[derive(Debug, Default, Clone)]
+pub struct CompareReport {
+    pub blocks: u64,
+    pub bytes: u64,
+    /// Blocks that differ or could not be read.
+    pub different: u64,
+    pub problems: Vec<String>,
+}
+
+impl CompareReport {
+    pub fn ok(&self) -> bool {
+        self.different == 0 && self.problems.is_empty()
+    }
+
+    pub fn add(&mut self, o: CompareReport) {
+        self.blocks += o.blocks;
+        self.bytes += o.bytes;
+        self.different += o.different;
+        for p in o.problems {
+            if self.problems.len() < 20 {
+                self.problems.push(p);
+            }
+        }
+    }
 }
 
 fn check_block(read_ok: bool, obj: &[u8], b: &Block) -> std::result::Result<Vec<u8>, String> {
@@ -1622,5 +1828,50 @@ mod tests {
         assert_eq!(r.damaged, 1);
         let mut out = Vec::new();
         assert!(a.reader(1).unwrap().read_to_end(&mut out).is_err());
+    }
+
+    #[test]
+    fn compare_finds_what_differs_from_the_source() {
+        let t = TempDir::new("compare");
+        let p = t.0.join("C.btu");
+        let mut a = Archive::open_for_backup(&p).unwrap();
+        let mut d1 = disk(8);
+        // One block of zeroes: not stored, and must still be zero.
+        let bs = BS as usize;
+        d1[2 * bs..3 * bs].fill(0);
+        backup(&mut a, &d1, false);
+        let mut d2 = d1.clone();
+        d2[5] ^= 1;
+        let (v2, _) = backup(&mut a, &d2, false);
+        let o = opts(d2.len() as u64);
+
+        let same = a.compare_part(v2.id, 0, &mut Cursor::new(&d2), None, &[], &o, &mut |_, _| {}).unwrap();
+        assert!(same.ok(), "{:?}", same.problems);
+        assert_eq!(same.blocks, 3);
+
+        let mut changed = d2.clone();
+        changed[bs + 7] ^= 1;
+        changed[2 * bs] = 9;
+        let r = a.compare_part(v2.id, 0, &mut Cursor::new(&changed), None, &[], &o, &mut |_, _| {}).unwrap();
+        assert_eq!(r.different, 2, "{:?}", r.problems);
+
+        let mut zeroed = d2.clone();
+        zeroed[3 * bs..].fill(0);
+        let r = a.compare_part(v2.id, 0, &mut Cursor::new(&zeroed), None, &[], &o, &mut |_, _| {}).unwrap();
+        assert_eq!(r.different, 2, "{:?}", r.problems);
+
+        // Every block version 2 needs, including the ones it shares.
+        let rr = a.reread_version(v2.id, &mut |_, _| {}).unwrap();
+        assert!(rr.ok(), "{:?}", rr.problems);
+        assert_eq!(rr.blocks, 3);
+
+        let b = a.blocks(v2.id).unwrap()[2];
+        drop(a);
+        let f = OpenOptions::new().write(true).open(&p).unwrap();
+        f.seek_write(&[0xAA; 4], b.pos + u64::from(b.stored) / 2).unwrap();
+        drop(f);
+        let a = Archive::open(&p).unwrap();
+        let rr = a.reread_version(v2.id, &mut |_, _| {}).unwrap();
+        assert_eq!(rr.different, 1, "{:?}", rr.problems);
     }
 }

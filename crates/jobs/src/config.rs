@@ -256,6 +256,11 @@ pub struct Job {
     /// Versioned only: test-restore this many random files after each run.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub test_restore: u32,
+    /// Versioned and partition: when the backup is done, read the backed-up
+    /// data back and compare it with the source (partition: the same shadow
+    /// copy, every block; versioned: every file).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub compare_source: bool,
     /// Versioned only: after each run, check that every chunk the
     /// snapshots need is in the repository (quick; nothing is re-read).
     #[serde(default, skip_serializing_if = "is_false")]
