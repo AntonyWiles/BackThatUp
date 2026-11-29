@@ -71,6 +71,7 @@ pub fn disks() -> Result<Vec<DiskSpace>, String> {
             system: sys == Some(n),
             readonly: !l.writable,
             offline: l.offline,
+            sector: l.sector_size,
         });
     }
     if out.is_empty() {

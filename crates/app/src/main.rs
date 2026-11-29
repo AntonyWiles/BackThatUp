@@ -33,6 +33,7 @@ USAGE:
 LOOK AROUND:
     drives                          List drives with type, filesystem and free space
     partitions                      List local partitions with disk/partition layout and VSS support
+    disks                           List disks, their partition style and id (disk:<id>)
     scan <path> [--top N]           Folder size, biggest children, largest files
 
 BACK UP:
@@ -48,10 +49,11 @@ BACK UP:
         --vss MODE                  auto (default): read from a shadow copy when
                                     running as administrator, so open and locked
                                     files are included | off | require
-    partition-backup <file.btu> <drive> [options]
-                                    Back up a whole partition (read from a shadow copy)
+    partition-backup <file.btu> <drive|disk:N>... [options]
+                                    Back up partitions (read from one shadow copy set)
                                     into one backup file: full the first time, then
-                                    incremental
+                                    incremental. disk:N is a whole disk: every
+                                    partition, the partition table and boot code
         --full                      Make a full backup even if the file has one
         --all-sectors               Include free space
         --compression C             Compression for new data (none | fast | balanced | max)
@@ -59,8 +61,16 @@ BACK UP:
         --no-default-excludes       Don't add default Windows exclusions (pagefile.sys,
                                     hiberfil.sys, swapfile.sys, System Volume Information,
                                     $Recycle.Bin)
-    mount <file.btu> [--version N]  Show a partition backup (default: the newest) as a
-                                    read-only drive. Asks for administrator rights
+    mount <file.btu> [--version N] [--part P]
+                                    Show a partition backup (default: the newest, its
+                                    first volume) as a read-only drive. Asks for
+                                    administrator rights
+    backups <file.btu> [--version N]
+                                    List the backups in a file, and what each holds
+    restore-disk <file.btu> <disk number | file.img> [--version N] [--disk ID] --force
+                                    Put a whole disk back: partition table, boot code
+                                    and every partition where they were (a disk at
+                                    least as large, or a new raw .img file)
     unmount <E:|file.btu|all>       Detach mounted backups
     mounts                          List mounted backups
     snapshots <repo>                List snapshots and when each source was last backed up
@@ -271,13 +281,17 @@ fn main() -> ExitCode {
             &["--all-sectors", "--no-default-excludes", "--full"],
         )
         .and_then(|a| cmd_partition_backup(&a)),
-        "mount" => Args::parse(rest, &["--version", "--trace"], &[]).and_then(|a| cmd_mount(&store, &a)),
-        "mount-serve" => Args::parse(rest, &["--record", "--version", "--trace"], &[]).and_then(|a| {
+        "disks" => cmd_disks(),
+        "backups" => Args::parse(rest, &["--version"], &[]).and_then(|a| cmd_backups(&a)),
+        "restore-disk" => Args::parse(rest, &["--version", "--disk"], &["--force"]).and_then(|a| cmd_restore_disk(&a)),
+        "mount" => Args::parse(rest, &["--version", "--part", "--trace"], &[]).and_then(|a| cmd_mount(&store, &a)),
+        "mount-serve" => Args::parse(rest, &["--record", "--version", "--part", "--trace"], &[]).and_then(|a| {
             hide_own_console();
-            let p = a.positional(1, 0, "mount-serve --record R --version N <file.btu>")?;
+            let p = a.positional(1, 0, "mount-serve --record R --version N [--part P] <file.btu>")?;
             let rec = a.opt("--record").ok_or("--record is needed")?;
             let v = a.num("--version")?.ok_or("--version is needed")?;
-            mount::serve(Path::new(rec), Path::new(&p[0]), v, a.opt("--trace").map(Path::new))
+            let part = a.num("--part")?.map(|p: u32| p as usize);
+            mount::serve(Path::new(rec), Path::new(&p[0]), v, part, a.opt("--trace").map(Path::new))
         }),
         "unmount" => Args::parse(rest, &[], &[]).and_then(|a| cmd_unmount(&store, &a)),
         "recovery-iso" => Args::parse(rest, &["--wim", "--exe", "--work"], &[]).and_then(|a| cmd_recovery_iso(&a)),
@@ -646,10 +660,27 @@ fn vss_mode(a: &Args) -> Result<btu_jobs::Vss, String> {
     }
 }
 
+/// A partition job source from the command line: a drive, a volume
+/// path, `disk:N` (disk number) or `disk:<id>`.
+fn partition_source(s: &str) -> Result<String, String> {
+    if let Some(rest) = partitions::parse_disk_source(s) {
+        if let Ok(n) = rest.parse::<u32>() {
+            let l = partitions::layout(n)
+                .ok_or_else(|| format!("disk {n} can't be read (this needs administrator rights)"))?;
+            if l.id.is_empty() {
+                return Err(format!("disk {n} has no partition table"));
+            }
+            return Ok(partitions::disk_source(&l.id));
+        }
+        return Ok(s.trim().to_string());
+    }
+    partitions::normalize_root(s).ok_or_else(|| format!("{s} is not a partition root or disk (try C:\\ or disk:0)"))
+}
+
 fn cmd_partition_backup(a: &Args) -> Result<(), String> {
-    let p = a.positional(2, 0, "partition-backup <file.btu> <drive> [options]")?;
-    let root = partitions::normalize_root(&p[1])
-        .ok_or_else(|| format!("{} is not a partition root (try C:\\)", p[1]))?;
+    let usage = "partition-backup <file.btu> <drive|disk:N>... [options]";
+    let p = a.positional(2, 64, usage)?;
+    let sources = p[1..].iter().map(|s| partition_source(s)).collect::<Result<Vec<_>, _>>()?;
     let all_sectors = a.flag("--all-sectors");
     let compression = a.compression()?.unwrap_or(btu_core::Compression::DEFAULT);
     let mut ignore = a.ignore()?;
@@ -659,77 +690,155 @@ fn cmd_partition_backup(a: &Args) -> Result<(), String> {
         }
     }
     let path = PathBuf::from(&p[0]);
+    let plan = btu_jobs::diskplan::plan(&sources)?;
+    if let Some(on) = btu_jobs::diskplan::holding(&plan, &path) {
+        return Err(format!("{} is on {on}, which this backs up", path.display()));
+    }
     let mut archive = btu_core::archive::Archive::open_for_backup(&path).map_err(|e| e.to_string())?;
     let full = a.flag("--full") || archive.versions().is_empty();
-    let part = partitions::inspect(&root);
     let t0 = Instant::now();
     let mut status = Status::new();
-    let live = runner::PartitionSource::live(part.as_ref());
-    status.show(|| if live { "opening the volume" } else { "making a shadow copy" }.to_string());
-    let src = runner::PartitionSource::open(&root, part.as_ref())?;
-    let info = runner::partition_info(&root, part);
-    let read_from = if src.vss() { "a shadow copy" } else { "the live volume" };
-    let mut vol = partition::open_volume_source(
-        &src.device,
-        &src.root,
-        info,
-        &ignore,
+    let v = runner::back_up_plan(
+        &mut archive,
+        &plan,
+        &|_| Ok(ignore.clone()),
         all_sectors,
-        src.vss(),
-        Some(src.taken_ns),
-    )
-    .map_err(|e| e.to_string())?;
-    let kind = if full { "full" } else { "incremental" };
-    let result = archive.backup(
-        &mut vol.file,
-        vol.bitmap.as_ref(),
-        &vol.excluded,
-        &vol.opts,
         compression,
         full,
-        &mut |pr| {
-            status.show(|| {
-                let pct = if pr.data_total > 0 {
-                    (pr.done as f64 * 100.0 / pr.data_total as f64).min(100.0)
-                } else {
-                    0.0
-                };
-                format!(
-                    "{kind}: {pct:.0}%  {} / {}  {} written",
-                    human_bytes(pr.done),
-                    human_bytes(pr.data_total),
-                    human_bytes(pr.stats.bytes_stored)
-                )
-            })
-        },
-    );
-    drop(vol);
-    drop(src);
-    let (v, s) = result.map_err(|e| e.to_string())?;
+        &mut |m| status.show(|| m.to_string()),
+    )?;
     status.clear();
     println!(
-        "Backup {} of {} ({kind}, read from {read_from}) in {}",
+        "Backup {} of {} ({}) in {}",
         v.id,
-        root,
+        runner::plan_name(&plan),
+        if v.full { "full" } else { "incremental" },
         path.display()
     );
+    print_parts(&v);
     println!(
-        "  {} partition, {} of data, {} read, {} written  ({:.1}s)",
-        human_bytes(v.total_bytes),
+        "  {} of data, {} written  ({:.1}s)",
         human_bytes(v.data_bytes),
-        human_bytes(s.bytes_read),
-        human_bytes(s.bytes_stored),
+        human_bytes(v.added_bytes),
         t0.elapsed().as_secs_f64()
-    );
-    println!(
-        "  {} free space skipped, {} excluded ({} files)",
-        human_bytes(s.unallocated_bytes),
-        human_bytes(s.excluded_bytes),
-        s.excluded_files
     );
     for e in v.errors.iter().take(20) {
         println!("  note: {e}");
     }
+    Ok(())
+}
+
+fn print_parts(v: &btu_core::archive::Version) {
+    use btu_core::archive::PartKind;
+    for d in &v.disks {
+        println!(
+            "  disk {} ({}, {}, {}{}) {}",
+            d.number,
+            d.style,
+            human_bytes(d.size),
+            if d.model.is_empty() { "" } else { d.model.as_str() },
+            if d.complete { ", whole" } else { "" },
+            d.id
+        );
+    }
+    for (i, p) in v.parts.iter().enumerate() {
+        let kind = match p.kind {
+            PartKind::Volume => p.partition.filesystem.as_str(),
+            PartKind::Raw => "raw",
+            PartKind::Gap => "disk area",
+        };
+        let at = match p.partition.disk_number {
+            Some(d) => format!("disk {d} at {}", human_bytes(p.partition.offset)),
+            None => String::new(),
+        };
+        println!(
+            "  {:>3}  {:<24} {:<10} {:>11}  {:>11} of data  {at}",
+            i + 1,
+            p.name(),
+            kind,
+            human_bytes(p.total_bytes),
+            human_bytes(p.data_bytes)
+        );
+    }
+}
+
+fn cmd_disks() -> Result<(), String> {
+    let nums = partitions::disk_numbers();
+    if nums.is_empty() {
+        println!("No disks found.");
+    }
+    for n in nums {
+        let d = partitions::disk(n).unwrap_or_default();
+        match partitions::layout(n) {
+            Some(l) => println!(
+                "disk {n}  {:<4} {:>11}  {} partitions  {:<28} disk:{}",
+                l.style,
+                human_bytes(l.size),
+                l.data_entries().len(),
+                d.model,
+                if l.id.is_empty() { "-" } else { l.id.as_str() }
+            ),
+            None => println!("disk {n}  {:>16}  {:<28} (needs administrator rights)", human_bytes(d.size), d.model),
+        }
+    }
+    Ok(())
+}
+
+fn cmd_backups(a: &Args) -> Result<(), String> {
+    let p = a.positional(1, 0, "backups <file.btu> [--version N]")?;
+    let archive = btu_core::archive::Archive::open(Path::new(&p[0])).map_err(|e| e.to_string())?;
+    let want = a.num("--version")?;
+    for v in archive.versions().iter().filter(|v| want.is_none_or(|w| w == v.id)) {
+        println!(
+            "#{:<4} {}  {:<11}  {} of data, {} added",
+            v.id,
+            time::format(v.time),
+            if v.full { "full" } else { "incremental" },
+            human_bytes(v.data_bytes),
+            human_bytes(v.added_bytes)
+        );
+        if want.is_some() || v.parts.len() > 1 {
+            print_parts(v);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_restore_disk(a: &Args) -> Result<(), String> {
+    let usage = "restore-disk <file.btu> <disk number | file.img> [--version N] [--disk ID] --force";
+    let p = a.positional(2, 0, usage)?;
+    let file = PathBuf::from(&p[0]);
+    let archive = btu_core::archive::Archive::open(&file).map_err(|e| e.to_string())?;
+    let v = match a.num("--version")? {
+        Some(n) => archive.version(n).map_err(|e| e.to_string())?.clone(),
+        None => archive.latest().ok_or("the backup file has no backups yet")?.clone(),
+    };
+    drop(archive);
+    let whole: Vec<_> = v.whole_disks().collect();
+    let disk = match a.opt("--disk") {
+        Some(id) => whole
+            .iter()
+            .find(|d| d.id.eq_ignore_ascii_case(id) || d.number.to_string() == id)
+            .ok_or_else(|| format!("backup {} holds no whole disk {id}", v.id))?,
+        None => match whole.as_slice() {
+            [d] => d,
+            [] => return Err(format!("backup {} holds no whole disk", v.id)),
+            _ => return Err("the backup holds several disks; pick one with --disk".into()),
+        },
+    };
+    let mut status = Status::new();
+    let mut say = |m: &str| status.show(|| m.to_string());
+    let done = match p[1].parse::<u32>() {
+        Ok(n) => {
+            if !a.flag("--force") {
+                return Err(format!("this erases everything on disk {n}; add --force to go ahead"));
+            }
+            btu_jobs::newpart::restore_whole_disk(&file, v.id, &disk.id, n, &mut say)?
+        }
+        Err(_) => btu_jobs::newpart::restore_disk_to_image(&file, v.id, &disk.id, Path::new(&p[1]), &mut say)?,
+    };
+    status.clear();
+    println!("Restored disk {} of backup #{} to {done}", disk.number, v.id);
     Ok(())
 }
 
@@ -1985,7 +2094,9 @@ fn cmd_mount(store: &Store, a: &Args) -> Result<(), String> {
         None => archive.latest().ok_or("the backup file has no backups yet")?.id,
     };
     drop(archive);
-    let r = mount::start(store, &file, version, a.opt("--trace").map(Path::new))?;
+    // --part counts from 1, as `btu backups` lists them.
+    let part = a.num("--part")?.map(|p: u32| (p as usize).saturating_sub(1));
+    let r = mount::start(store, &file, version, part, a.opt("--trace").map(Path::new))?;
     println!("Mounted backup #{version} of {} on {} (read-only)", file.display(), r.letter);
     Ok(())
 }

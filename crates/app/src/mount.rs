@@ -21,6 +21,9 @@ pub struct Record {
     /// The backup file.
     pub file: PathBuf,
     pub version: u32,
+    /// The part mounted (`None`: the version's first volume).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<usize>,
     /// The serving process (0 until it has started).
     pub pid: u32,
     /// "starting", "mounted" or "failed".
@@ -100,15 +103,17 @@ pub fn list(store: &Store) -> Vec<Record> {
     out
 }
 
-/// The mount of version `version` of `file`, if any.
-pub fn find(store: &Store, file: &Path, version: u32) -> Option<Record> {
-    list(store).into_iter().find(|r| r.version == version && same_file(&r.file, file))
+/// The mount of part `part` of version `version` of `file`, if any.
+pub fn find(store: &Store, file: &Path, version: u32, part: Option<usize>) -> Option<Record> {
+    list(store)
+        .into_iter()
+        .find(|r| r.version == version && r.part == part && same_file(&r.file, file))
 }
 
 /// Mount version `version` of `file` and wait until it has a drive letter.
 /// Asks Windows for administrator rights unless we have them.
-pub fn start(store: &Store, file: &Path, version: u32, trace: Option<&Path>) -> Result<Record, String> {
-    if let Some(r) = find(store, file, version) {
+pub fn start(store: &Store, file: &Path, version: u32, part: Option<usize>, trace: Option<&Path>) -> Result<Record, String> {
+    if let Some(r) = find(store, file, version, part) {
         return Ok(r);
     }
     let file = std::fs::canonicalize(file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -120,7 +125,7 @@ pub fn start(store: &Store, file: &Path, version: u32, trace: Option<&Path>) -> 
         .map(|t| t.as_nanos())
         .unwrap_or(0);
     let rec_path = d.join(format!("{nanos}-{}.json", std::process::id()));
-    let rec = Record { file: file.clone(), version, state: "starting".into(), ..Record::default() };
+    let rec = Record { file: file.clone(), version, part, state: "starting".into(), ..Record::default() };
     write(&rec_path, &rec)?;
     let mut args = vec![
         "mount-serve".to_string(),
@@ -130,6 +135,10 @@ pub fn start(store: &Store, file: &Path, version: u32, trace: Option<&Path>) -> 
         version.to_string(),
         file.display().to_string(),
     ];
+    if let Some(p) = part {
+        args.push("--part".into());
+        args.push(p.to_string());
+    }
     if let Some(t) = trace {
         args.push("--trace".into());
         args.push(t.display().to_string());
@@ -197,7 +206,7 @@ pub fn stop(r: &Record) -> Result<(), String> {
 
 /// `btu mount-serve`: the elevated server. Mounts, writes the record, then
 /// waits to be told to unmount (or for its record to be deleted).
-pub fn serve(rec_path: &Path, file: &Path, version: u32, trace: Option<&Path>) -> Result<(), String> {
+pub fn serve(rec_path: &Path, file: &Path, version: u32, part: Option<usize>, trace: Option<&Path>) -> Result<(), String> {
     let mut rec = read(rec_path).ok_or_else(|| format!("{}: no mount record", rec_path.display()))?;
     rec.pid = std::process::id();
     write(rec_path, &rec)?;
@@ -215,7 +224,7 @@ pub fn serve(rec_path: &Path, file: &Path, version: u32, trace: Option<&Path>) -
         Ok(l) => l,
         Err(e) => return fail(rec, format!("listening on 127.0.0.1: {e}")),
     };
-    let mut mounted = match btu_mount::mount(file, version, trace) {
+    let mut mounted = match btu_mount::mount(file, version, part, trace) {
         Ok(m) => m,
         Err(e) => return fail(rec, e),
     };

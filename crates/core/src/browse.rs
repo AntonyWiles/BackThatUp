@@ -71,10 +71,20 @@ fn parts(path: &str) -> Vec<&str> {
 }
 
 impl Browser {
-    /// Open version `id` of `archive`. Only NTFS partitions can be browsed.
+    /// Open version `id` of `archive` (its first volume). Only NTFS
+    /// partitions can be browsed.
     pub fn open(archive: &Archive, id: u32) -> Result<Browser> {
-        let mut fs = archive.reader(id)?;
-        let fs_name = fs.version.partition.filesystem.clone();
+        let part = archive.version(id)?.primary();
+        Self::open_part(archive, id, part)
+    }
+
+    /// Open part `part` of version `id`.
+    pub fn open_part(archive: &Archive, id: u32, part: usize) -> Result<Browser> {
+        let mut fs = archive.part_reader(id, part)?;
+        if fs.part.kind != crate::archive::PartKind::Volume {
+            return Err(Error::Invalid(format!("{} has no files to browse", fs.part.name())));
+        }
+        let fs_name = fs.part.partition.filesystem.clone();
         let mut ntfs = Ntfs::new(&mut fs).map_err(|e| {
             if !fs_name.is_empty() && !fs_name.eq_ignore_ascii_case("NTFS") {
                 Error::Invalid(format!("{fs_name} partitions can't be browsed yet; restore the whole partition instead"))

@@ -79,7 +79,9 @@ impl Kind {
         })
     }
 
-    /// Mirror, update, sync and partition work on exactly one source.
+    /// Mirror, update, sync and partition don't take a list of folders
+    /// (mirror, update and sync have one; partition has partitions and
+    /// disks).
     pub fn one_source(self) -> bool {
         matches!(self, Kind::Mirror | Kind::Update | Kind::Sync | Kind::Partition)
     }
@@ -392,22 +394,19 @@ impl Job {
                 "a job needs at least one source folder".into()
             });
         }
-        if self.kind.one_source() && self.sources.len() != 1 {
-            return Err(if self.kind == Kind::Partition {
-                "a partition job backs up exactly one partition".into()
-            } else {
-                format!("a {} job has exactly one source folder", self.kind.as_str())
-            });
+        if self.kind.one_source() && self.kind != Kind::Partition && self.sources.len() != 1 {
+            return Err(format!("a {} job has exactly one source folder", self.kind.as_str()));
         }
         if self.destination.trim().is_empty() {
             return Err("a job needs a destination".into());
         }
         if self.kind == Kind::Partition {
-            if btu_scan::partitions::normalize_root(&self.sources[0]).is_none() {
-                return Err(format!(
-                    "{} is not a partition root (pick a drive such as C:\\)",
-                    self.sources[0]
-                ));
+            for s in &self.sources {
+                if btu_scan::partitions::normalize_root(s).is_none()
+                    && btu_scan::partitions::parse_disk_source(s).is_none()
+                {
+                    return Err(format!("{s} is not a partition root or disk (pick a drive such as C:\\)"));
+                }
             }
             if self.vss != Vss::Require {
                 return Err("a partition backup requires Volume Shadow Copy (VSS)".into());
@@ -430,13 +429,27 @@ impl Job {
             }
         }
         if self.kind == Kind::Partition {
-            let src = Path::new(&self.sources[0]);
             let dst = Path::new(&self.destination);
-            if crate::fsutil::inside(dst, src) || crate::fsutil::inside(src, dst) {
-                return Err(format!(
-                    "the destination {} is on the same partition as {}; choose a folder on another drive",
-                    self.destination, self.sources[0]
-                ));
+            for s in self.sources.iter().filter(|s| btu_scan::partitions::parse_disk_source(s).is_none()) {
+                let src = Path::new(s);
+                if crate::fsutil::inside(dst, src) || crate::fsutil::inside(src, dst) {
+                    return Err(format!(
+                        "the destination {} is on the same partition as {s}; choose a folder on another drive",
+                        self.destination
+                    ));
+                }
+            }
+            // A whole disk: the destination must not be on it.
+            for id in self.sources.iter().filter_map(|s| btu_scan::partitions::parse_disk_source(s)) {
+                let on = btu_scan::partitions::normalize_root(self.destination.get(..3).unwrap_or(""))
+                    .and_then(|r| btu_scan::partitions::inspect(&r))
+                    .and_then(|p| p.disk_number);
+                if on.is_some() && on == btu_scan::partitions::find_disk(id) {
+                    return Err(format!(
+                        "the destination {} is on the disk this job backs up; choose a folder on another disk",
+                        self.destination
+                    ));
+                }
             }
         } else if self.kind.one_source() {
             crate::fsutil::check_pair(Path::new(&self.sources[0]), Path::new(&self.destination))?;

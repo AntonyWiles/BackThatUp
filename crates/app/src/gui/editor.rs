@@ -84,6 +84,9 @@ pub struct Editor {
     vss: Vss,
     partitions: Vec<Partition>,
     disks: Vec<partitions::Disk>,
+    /// Disk numbers and their ids (`disk:<id>` sources), for disks whose
+    /// partition table could be read.
+    disk_ids: Vec<(u32, String)>,
     enabled: bool,
     error: Option<String>,
     confirm_delete: bool,
@@ -146,6 +149,7 @@ impl Editor {
                     Vec::new()
                 },
                 disks: Vec::new(),
+                disk_ids: Vec::new(),
                 enabled: j.enabled,
                 error: None,
                 confirm_delete: false,
@@ -193,6 +197,7 @@ impl Editor {
                 vss: Vss::Auto,
                 partitions: Vec::new(),
                 disks: Vec::new(),
+                disk_ids: Vec::new(),
                 enabled: true,
                 error: None,
                 confirm_delete: false,
@@ -393,9 +398,9 @@ impl Editor {
         if k == Kind::Partition {
             self.vss = Vss::Require;
             self.watch = false;
-            if self.sel.sources.len() == 1
-                && partitions::normalize_root(&self.sel.sources[0]).is_none()
-            {
+            if self.sel.sources.iter().any(|s| {
+                partitions::normalize_root(s).is_none() && partitions::parse_disk_source(s).is_none()
+            }) {
                 self.sel = Selection::default();
             }
             if self.skip.rules.is_empty() {
@@ -413,21 +418,105 @@ impl Editor {
         }
     }
 
-    fn selected_partition(&self) -> Option<&Partition> {
-        let root = self.sel.sources.first()?;
-        let want = partitions::normalize_root(root).unwrap_or_else(|| root.clone());
-        self.partitions
+    /// Numbers of the disks the job backs up whole.
+    fn whole_disks(&self) -> Vec<u32> {
+        self.sel
+            .sources
             .iter()
-            .find(|p| p.root.eq_ignore_ascii_case(&want))
+            .filter_map(|s| partitions::parse_disk_source(s))
+            .filter_map(|id| self.disk_ids.iter().find(|(_, i)| i.eq_ignore_ascii_case(id)).map(|(n, _)| *n))
+            .collect()
+    }
+
+    fn disk_id(&self, n: u32) -> Option<&str> {
+        self.disk_ids.iter().find(|(d, _)| *d == n).map(|(_, id)| id.as_str())
+    }
+
+    /// Is `p` backed up: named, or on a disk backed up whole?
+    fn is_picked(&self, p: &Partition, whole: &[u32]) -> bool {
+        p.disk_number.is_some_and(|n| whole.contains(&n))
+            || self
+                .sel
+                .sources
+                .iter()
+                .any(|s| partitions::normalize_root(s).is_some_and(|r| r.eq_ignore_ascii_case(&p.root)))
+    }
+
+    fn selected_partitions(&self) -> Vec<&Partition> {
+        let whole = self.whole_disks();
+        self.partitions.iter().filter(|p| self.is_picked(p, &whole)).collect()
     }
 
     fn partition_estimated_bytes(&self) -> Option<u64> {
-        let p = self.selected_partition()?;
-        if self.image_all_sectors {
-            Some(p.size)
-        } else {
-            p.used().or(Some(p.size))
+        let parts = self.selected_partitions();
+        if parts.is_empty() {
+            return None;
         }
+        Some(
+            parts
+                .iter()
+                .map(|p| if self.image_all_sectors { p.size } else { p.used().unwrap_or(p.size) })
+                .sum(),
+        )
+    }
+
+    /// What the partition job backs up, in short: `Disk 0, E:\`.
+    fn partition_summary(&self) -> String {
+        let whole = self.whole_disks();
+        let mut names: Vec<String> = whole.iter().map(|n| format!("Disk {n}")).collect();
+        for p in self.selected_partitions() {
+            if !p.disk_number.is_some_and(|n| whole.contains(&n)) {
+                names.push(p.name());
+            }
+        }
+        for s in &self.sel.sources {
+            if partitions::parse_disk_source(s).is_some_and(|id| !self.disk_ids.iter().any(|(_, i)| i.eq_ignore_ascii_case(id))) {
+                names.push("Disk".into());
+            }
+        }
+        names.join(", ")
+    }
+
+    /// Add or remove one partition. On a disk backed up whole, the disk
+    /// turns into its partitions less this one.
+    fn toggle_partition(&mut self, root: &str) {
+        let Some(p) = self.partitions.iter().find(|p| p.root.eq_ignore_ascii_case(root)).cloned() else {
+            return;
+        };
+        let mut sources = self.sel.sources.clone();
+        let whole = self.whole_disks();
+        if let Some(n) = p.disk_number.filter(|n| whole.contains(n)) {
+            let id = self.disk_id(n).unwrap_or_default().to_string();
+            sources.retain(|s| partitions::parse_disk_source(s).is_none_or(|i| !i.eq_ignore_ascii_case(&id)));
+            for o in self.partitions.iter().filter(|o| o.disk_number == Some(n) && o.can_image()) {
+                if !o.root.eq_ignore_ascii_case(root) {
+                    sources.push(o.root.clone());
+                }
+            }
+        } else if let Some(i) = sources
+            .iter()
+            .position(|s| partitions::normalize_root(s).is_some_and(|r| r.eq_ignore_ascii_case(root)))
+        {
+            sources.remove(i);
+        } else {
+            sources.push(p.root.clone());
+        }
+        self.sel = Selection::new(&sources, &self.sel.skip);
+    }
+
+    /// Back up disk `n` whole, or stop.
+    fn toggle_disk(&mut self, n: u32) {
+        let Some(id) = self.disk_id(n).map(str::to_string) else { return };
+        let mut sources = self.sel.sources.clone();
+        if self.whole_disks().contains(&n) {
+            sources.retain(|s| partitions::parse_disk_source(s).is_none_or(|i| !i.eq_ignore_ascii_case(&id)));
+        } else {
+            let on_disk: Vec<String> =
+                self.partitions.iter().filter(|p| p.disk_number == Some(n)).map(|p| p.root.to_ascii_lowercase()).collect();
+            sources.retain(|s| partitions::normalize_root(s).is_none_or(|r| !on_disk.contains(&r.to_ascii_lowercase())));
+            sources.push(partitions::disk_source(&id));
+        }
+        self.sel = Selection::new(&sources, &self.sel.skip);
     }
 
     /// Skipped paths that are inside a source.
@@ -702,14 +791,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             // Six tabs share the width.
             let tab_w = ((ui.available_width() - 5.0 * 6.0) / 6.0 - 30.0).max(90.0);
             let files_sub = if ed.kind == Kind::Partition {
-                match ed.sel.sources.first() {
-                    None => ("Pick a partition".to_string(), true),
-                    Some(root) => {
-                        let root = ed.selected_partition().map_or_else(|| root.clone(), |p| p.name());
-                        match ed.partition_estimated_bytes() {
-                            Some(b) => (format!("{root} · {}", btu_scan::human_bytes(b)), false),
-                            None => (root, false),
-                        }
+                if ed.sel.sources.is_empty() {
+                    ("Pick a partition".to_string(), true)
+                } else {
+                    let what = ed.partition_summary();
+                    match ed.partition_estimated_bytes() {
+                        Some(b) => (format!("{what} · {}", btu_scan::human_bytes(b)), false),
+                        None => (what, false),
                     }
                 }
             } else {
@@ -1572,13 +1660,16 @@ fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
         if ed.kind == Kind::Partition {
             ed.vss = Vss::Require;
             // FAT volumes (EFI System) can't be shadow copied: they are read live.
-            let live = ed
-                .selected_partition()
-                .is_some_and(|p| btu_jobs::runner::PartitionSource::live(Some(p)));
+            let live_one = ed
+                .selected_partitions()
+                .into_iter()
+                .find(|p| btu_jobs::runner::PartitionSource::live(Some(p)))
+                .cloned();
+            let live = live_one.is_some();
             ui.horizontal(|ui| {
                 if live {
-                    let fs = ed
-                        .selected_partition()
+                    let fs = live_one
+                        .as_ref()
                         .map(|p| p.filesystem.clone())
                         .filter(|f| !f.is_empty())
                         .unwrap_or_else(|| "this filesystem".into());
@@ -1640,11 +1731,20 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
                 })
             })
             .collect();
+        ed.disk_ids = ed
+            .disks
+            .iter()
+            .filter_map(|d| partitions::layout(d.number).filter(|l| !l.id.is_empty()).map(|l| (d.number, l.id)))
+            .collect();
+        if ed.disk_ids.len() < ed.disks.len() {
+            // Not elevated: Windows' storage service still knows the ids.
+            ed.disk_ids = btu_jobs::newpart::disk_ids();
+        }
     }
     style::card(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            style::title(ui, icon::DISC, "Choose a partition to back up");
+            style::title(ui, icon::DISC, "Partitions and disks to back up");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if style::button(ui, icon::REFRESH, "Refresh").clicked() {
                     ed.partitions = partitions::list();
@@ -1659,14 +1759,11 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
         });
         ui.add_space(6.0);
 
-        let selected_root = ed.sel.sources.first().cloned().unwrap_or_default();
-        let sel_norm = partitions::normalize_root(&selected_root);
-        let is_sel = |p: &Partition| {
-            sel_norm
-                .as_deref()
-                .is_some_and(|r| r.eq_ignore_ascii_case(&p.root))
-        };
+        let whole = ed.whole_disks();
+        let picked: Vec<String> = ed.selected_partitions().iter().map(|p| p.root.to_ascii_lowercase()).collect();
+        let is_sel = |p: &Partition| picked.contains(&p.root.to_ascii_lowercase());
         let mut pick: Option<String> = None;
+        let mut pick_disk: Option<u32> = None;
 
         // Disks in order, then volumes on no physical disk.
         let mut groups: Vec<(Option<u32>, Vec<&Partition>)> = Vec::new();
@@ -1688,7 +1785,10 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    disk_header(ui, *num, disk, parts);
+                    let whole_on = num.filter(|n| ed.disk_id(*n).is_some()).map(|n| whole.contains(&n));
+                    if disk_header(ui, *num, disk, parts, whole_on) {
+                        pick_disk = *num;
+                    }
                     if let Some(n) = num {
                         ui.add_space(8.0);
                         let total = disk
@@ -1712,29 +1812,28 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
             ui.add_space(10.0);
         }
 
+        if let Some(n) = pick_disk {
+            ed.toggle_disk(n);
+        }
         if let Some(root) = pick {
-            let keep_skips = if sel_norm
-                .as_deref()
-                .is_some_and(|r| r.eq_ignore_ascii_case(&root))
-            {
-                ed.sel.skip.clone()
-            } else {
-                Vec::new()
-            };
-            ed.sel = Selection::new(std::slice::from_ref(&root), &keep_skips);
+            ed.toggle_partition(&root);
             ed.details.folder = Some(root.clone());
             ed.tree.selected = Some(root);
         }
     });
 }
 
-/// `Disk 0  Samsung SSD 980  [953.9 GiB] [NVMe] [GPT]`.
+/// `Disk 0  Samsung SSD 980  [953.9 GiB] [NVMe] [GPT]  [Whole disk]`.
+/// `whole`: whether the disk is backed up whole (`None`: it can't be).
+/// Returns true when "Whole disk" was clicked.
 fn disk_header(
     ui: &mut egui::Ui,
     num: Option<u32>,
     disk: Option<&partitions::Disk>,
     parts: &[&Partition],
-) {
+    whole: Option<bool>,
+) -> bool {
+    let mut clicked = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new(icon::DRIVE).size(20.0).color(ACCENT));
         let name = match num {
@@ -1766,6 +1865,14 @@ fn disk_header(
             style::badge(ui, "Removable", MUTED, SURFACE2);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(on) = whole {
+                let b = egui::Button::new(style::label(if on { icon::CHECK } else { icon::DRIVE }, "Whole disk"))
+                    .selected(on);
+                if ui.add(b).clicked() {
+                    clicked = true;
+                }
+                ui.add_space(8.0);
+            }
             let n = parts.len();
             let noun = if num.is_some() { "partition" } else { "volume" };
             ui.label(
@@ -1775,6 +1882,7 @@ fn disk_header(
             );
         });
     });
+    clicked
 }
 
 /// To-scale strip of a disk's partitions; hatched gaps are unallocated.
@@ -2163,7 +2271,7 @@ pub fn save_editor(app: &mut App) -> Result<String, String> {
     let ed = app.editor.as_ref().ok_or("no job is open")?;
     let job = ed.build()?;
     if job.kind == Kind::Partition {
-        if let Some(p) = ed.selected_partition().filter(|p| !p.can_image()) {
+        if let Some(p) = ed.selected_partitions().into_iter().find(|p| !p.can_image()) {
             return Err(format!("{} can't be backed up as a partition", p.name()));
         }
     }

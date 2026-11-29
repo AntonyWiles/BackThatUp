@@ -157,7 +157,9 @@ edit in the middle of a large file stores roughly one new chunk.
    file is from the same moment.
 9. **Full OS image and bare-metal restore**, tested only on throwaway VMs.
    *(On hold until there is a plan for TPM and Secure Boot.)* A recovery
-   ISO that boots on UEFI and BIOS and restores a partition backup is done.
+   ISO that boots on UEFI and BIOS and restores a partition backup is done,
+   and so are whole-disk backups (every partition, the partition table and
+   boot code) that restore onto a disk and boot as they are.
 10. **Compression tuning** *(done)*: chunks are compressed and written in
     parallel; `balanced` (zstd 3) is the default for new repositories.
 11. **Encryption.** The storage format already reserves a flag for it.
@@ -219,13 +221,43 @@ btu forget E:\Backups\repo --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --pr
 btu prune E:\Backups\repo               free space no snapshot uses any more
 btu log E:\Backups\repo                 what recent backups, forgets and prunes did
 
-btu mount E:\Backups\pc.btu [--version N]   a partition backup as a read-only drive
+btu partitions                          partitions: disk, offset, filesystem, VSS support
+btu disks                               disks: partition style and id (disk:<id>)
+btu partition-backup E:\Backups\pc.btu C:\ D:\       two partitions in one backup file
+btu partition-backup E:\Backups\pc.btu disk:0        a whole disk
+btu backups E:\Backups\pc.btu [--version N]          backups in the file, and what each holds
+btu restore-disk E:\Backups\pc.btu 2 --force         put the whole disk back onto disk 2
+btu restore-disk E:\Backups\pc.btu E:\disk0.img      or into a raw disk image file
+
+btu mount E:\Backups\pc.btu [--version N] [--part P]  a partition backup as a read-only drive
 btu mounts                              mounted backups and their drive letters
 btu unmount F: | E:\Backups\pc.btu | all
 ```
 
+**Partition backups**: one job (or `partition-backup` run) backs up any
+number of partitions and whole disks into one `.btu` file, every volume read
+from one set of shadow copies taken at the same moment. A whole disk
+(`disk:<id>` as a job source, "Whole disk" on the disk in the job editor, or
+every partition on it picked) also keeps the space around its partitions:
+the protective MBR or MBR with its boot code, the GPT at both ends, EBRs,
+and partitions with no filesystem Windows reads (MSR, unformatted, other
+systems) sector by sector. Gaps over 64 MiB are read only at their ends.
+Each partition is its own part of the backup, incremental against itself.
+
+Restore disk puts it all back where it was: same partition table, disk GUID
+(or MBR signature), partition GUIDs and offsets, so the boot manager and
+its BCD find their partitions with nothing changed afterwards. The target
+disk can be larger (a GPT's backup copy moves to its new end and the
+headers are rewritten) or smaller if the partitions fit; sector sizes must
+match. Free space inside volumes isn't written, only data and the stretches
+that read as zeroes. The disk running Windows and the disk holding the
+backup file are refused. Tried with a GPT disk holding WinPE on its EFI
+partition: backed up whole, restored onto a larger disk, and booted in
+QEMU. A clone restored while its original is still attached shares its
+disk and partition IDs; Windows takes one of the two offline.
+
 **Recovery ISO**: a disc to boot a PC whose Windows won't start, and put a
-partition backup back.
+partition or disk backup back.
 
 ```
 btu recovery-iso D:\btu-recovery.iso   (as administrator; about a minute)
@@ -244,15 +276,17 @@ Joliet with a UDF bridge, El Torito for BIOS and UEFI), so no ADK is needed.
 Attach it to a VM, burn it, or write it to USB.
 
 Booted, it opens the recovery window, full screen: Restore (open a `.btu`,
-pick a backup, Restore partition: into free space as a new partition of any
-size, over a partition, or to an `.img`), and Drives (every drive, connect a
+pick a backup, Restore disk: onto a disk, or to an `.img`; Restore
+partition: into free space as a new partition of any size, over a
+partition, or to an `.img`), and Drives (every drive, connect a
 network share with a user and password, load a storage driver from an
 `.inf` for disks WinPE can't see), Command prompt, Restart and Shut down.
 WinPE has no PowerShell, so there disks are read with IOCTLs and changed
 with diskpart; a blank disk is made GPT first (`BTU_DISKPART=1` uses the
-same path on a full Windows, to test it). A restored Windows partition on a
-new disk still needs its boot files (`bcdboot E:\Windows`, with its letter,
-from the Command prompt); restoring over the old partition keeps them.
+same path on a full Windows, to test it). Restore disk needs nothing after
+it. A Windows partition restored alone onto a new disk still needs its boot
+files (`bcdboot E:\Windows`, with its letter, from the Command prompt);
+restoring over the old partition keeps them.
 
 Mounting needs no driver: `btu` serves the backup as a read-only disk from a
 small iSCSI target on 127.0.0.1 (crates/mount), and the iSCSI initiator built

@@ -213,7 +213,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "editor_save", "editor_cancel", "editor_delete",
             "tree_tick path= on=", "tree_open path= [open=] [files=]",
             "restore_open repo= (a folder, or a .btu backup file)", "restore_select index= (or id= in a .btu)", "restore_cd path=", "restore_pick path=",
-            "restore_target path=", "restore_start", "restore_image file= (a .btu backup to a .img file)", "restore_disks", "restore_new_partition disk= size=", "restore_over root=", "restore_partition_panel on=", "restore_mount", "restore_unmount", "test_restore", "verify full=",
+            "restore_target path=", "restore_start", "restore_image file= (a .btu backup to a .img file)", "restore_disks", "restore_new_partition disk= size=", "restore_over root=", "restore_partition_panel on=", "restore_part index=", "restore_disk_panel on=", "restore_disk target= | file= [disk=]", "restore_mount", "restore_unmount", "test_restore", "verify full=",
             "map_scan path=", "map_zoom path=[names...]", "map_tab tab=all|largest",
             "menu path= action=open|reveal|copy|map|skip|unskip", "menu job= action=run|edit|toggle|open_dest", "menu_items path=",
             "clean_scan", "clean_select id= on=", "clean_delete confirm=true",
@@ -491,8 +491,9 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
         "restore_mount" | "restore_unmount" => {
             let av = app.restore.archive.as_mut().ok_or("open a .btu backup file first")?;
             let id = av.selected.ok_or("select a backup first")?;
-            let action = match (cmd, av.mounted(id)) {
-                ("restore_mount", None) => archive_view::DriveAction::Mount(id),
+            let part = av.part;
+            let action = match (cmd, av.mounted(id, Some(part))) {
+                ("restore_mount", None) => archive_view::DriveAction::Mount(id, part),
                 ("restore_mount", Some(r)) => return Ok(json!(r.letter)),
                 (_, Some(r)) => archive_view::DriveAction::Unmount(r.clone()),
                 (_, None) => return Err(format!("backup #{id} is not mounted")),
@@ -500,6 +501,42 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             archive_view::drive_action(app, ctx, action);
             Ok(json!("started (use wait)"))
         }
+        "restore_part" => {
+            let av = app.restore.archive.as_mut().ok_or("open a .btu backup file first")?;
+            let v = av.versions.iter().find(|v| Some(v.id) == av.selected).ok_or("select a backup first")?;
+            let i = arg(body, "index")?.as_u64().ok_or("'index' must be a number")? as usize;
+            if v.parts.get(i).is_none_or(|p| p.kind != btu_core::archive::PartKind::Volume) {
+                return Err(format!("part {i} is not a partition with files"));
+            }
+            av.select_part(i);
+            Ok(json!(i))
+        }
+        "restore_disk_panel" => {
+            let av = app.restore.archive.as_mut().ok_or("open a .btu backup file first")?;
+            let v = av.versions.iter().find(|v| Some(v.id) == av.selected).ok_or("select a backup first")?;
+            let on = body.get("on").and_then(Value::as_bool).unwrap_or(true);
+            av.whole = on.then(|| archive_view::Whole::for_disk(ctx, v));
+            Ok(json!(on))
+        }
+        "restore_disk" if app.restore.archive.is_some() => {
+            let av = app.restore.archive.as_ref().expect("checked");
+            let v = av.versions.iter().find(|v| Some(v.id) == av.selected).ok_or("select a backup first")?;
+            let disk = match body.get("disk").and_then(Value::as_str) {
+                Some(d) => d.to_string(),
+                None => v.whole_disks().next().ok_or("the backup holds no whole disk")?.id.clone(),
+            };
+            let job = match (body.get("target"), body.get("file").and_then(Value::as_str)) {
+                (_, Some(f)) => archive_view::WholeJob::DiskImage { disk, file: std::path::PathBuf::from(f) },
+                (Some(t), None) => archive_view::WholeJob::Disk {
+                    disk,
+                    target: t.as_u64().ok_or("'target' must be a disk number")? as u32,
+                },
+                _ => return Err("'target' (a disk number) or 'file' (an .img) is required".into()),
+            };
+            archive_view::start_disk(app, ctx, job);
+            Ok(json!("restoring (use wait)"))
+        }
+        "restore_disk" => Err("open a .btu backup file first".into()),
         "restore_partition_panel" => {
             let av = app.restore.archive.as_mut().ok_or("open a .btu backup file first")?;
             let on = body.get("on").and_then(Value::as_bool).unwrap_or(true);
@@ -817,9 +854,21 @@ fn state(app: &App) -> Value {
             "versions": a.versions.iter().map(|v| json!({
                 "id": v.id, "full": v.full, "time": btu_core::time::format(v.time),
                 "data_bytes": v.data_bytes, "added_bytes": v.added_bytes, "source": v.partition.mount,
-                "mounted": a.mounted(v.id).map(|m| m.letter.clone()),
+                "mounted": a.mounted(v.id, None).map(|m| m.letter.clone()),
+                "contents": archive_view::contents(v),
+                "parts": v.parts.iter().map(|p| json!({
+                    "kind": p.kind, "name": p.name(), "offset": p.partition.offset, "size": p.total_bytes,
+                    "data_bytes": p.data_bytes, "filesystem": p.partition.filesystem,
+                })).collect::<Vec<_>>(),
+                "disks": v.disks.iter().map(|d| json!({
+                    "id": d.id, "number": d.number, "style": d.style, "size": d.size, "complete": d.complete,
+                })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "selected": a.selected,
+            "part": a.part,
+            "whole": a.whole.as_ref().map(|w| json!({
+                "disk_mode": w.mode == archive_view::WholeMode::Disk, "target_disk": w.target_disk, "armed": w.armed,
+            })),
             "cwd": a.cwd,
             "listing": a.entries.as_ref().ok().map(|es| es.iter().map(|e| json!({
                 "name": e.name, "dir": e.dir, "size": e.size, "modified": e.modified,

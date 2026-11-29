@@ -1307,10 +1307,16 @@ fn partition_job_validation_and_options() {
     sub.sources = vec![r"C:\Users".into()];
     assert!(sub.validate().unwrap_err().contains("not a partition root"));
 
-    // Must be exactly one partition.
+    // Several partitions, and whole disks, in one job.
     let mut two = base();
-    two.sources = vec![r"C:\".into(), r"E:\".into()];
-    assert!(two.validate().unwrap_err().contains("exactly one partition"));
+    two.sources = vec![r"C:\".into(), r"E:\".into(), "disk:mbr-1234abcd".into()];
+    assert!(two.validate().is_ok(), "{:?}", two.validate());
+    // The destination can't be on any of them.
+    two.destination = r"E:\Backups".into();
+    assert!(two.validate().unwrap_err().contains("same partition"));
+    let mut odd = base();
+    odd.sources = vec![r"C:\".into(), "disk:".into()];
+    assert!(odd.validate().unwrap_err().contains("not a partition root"));
 
     // Destination cannot be on the same partition.
     let mut same = base();

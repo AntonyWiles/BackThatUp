@@ -218,6 +218,16 @@ pub struct ImageStats {
     pub excluded_files: u64,
     pub errors: u64,
     pub stray_temp_files: usize,
+    /// Merged ranges that held data (or excluded files) and were not
+    /// stored because they read as zeroes.
+    pub zeros: Vec<(u64, u64)>,
+}
+
+fn push_range(v: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    match v.last_mut() {
+        Some(last) if last.1 == start => last.1 = end,
+        _ => v.push((start, end)),
+    }
 }
 
 pub struct ImageProgress<'a> {
@@ -545,6 +555,7 @@ pub(crate) fn scan_blocks<R: Read + Seek>(
             stats.unallocated_bytes += len as u64 - alloc;
             if alloc > 0 {
                 stats.excluded_bytes += excluded_overlap(excluded, offset, end);
+                push_range(&mut stats.zeros, offset, end);
             }
             need_seek = true;
             offset = end;
@@ -573,6 +584,7 @@ pub(crate) fn scan_blocks<R: Read + Seek>(
 
         if is_all_zero(slice) {
             stats.zero_bytes += len as u64;
+            push_range(&mut stats.zeros, offset, end);
         } else {
             stats.bytes_stored = store(offset, slice)?;
             stats.blocks_stored += 1;

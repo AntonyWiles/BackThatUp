@@ -555,66 +555,208 @@ impl PartitionSource {
     }
 }
 
+trait ReadSeek: std::io::Read + std::io::Seek {}
+impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
+
+/// One part opened for reading.
+struct Opened {
+    kind: btu_core::archive::PartKind,
+    disk: String,
+    name: String,
+    src: Box<dyn ReadSeek>,
+    bitmap: Option<partition::ClusterBitmap>,
+    excluded: Vec<(u64, u64)>,
+    opts: partition::ImageOptions,
+}
+
+/// Back up everything `plan` names into `archive` as one version: every
+/// volume read from one set of shadow copies taken at the same instant
+/// (FAT volumes, and unlettered ones VSS refuses, read live), raw
+/// partitions and disk areas read off the disk. `ignore(root)` gives the
+/// rules for each volume.
+#[allow(clippy::too_many_arguments)]
+pub fn back_up_plan(
+    archive: &mut Archive,
+    plan: &crate::diskplan::Plan,
+    ignore: &dyn Fn(&str) -> Result<btu_core::Ignore, String>,
+    all_sectors: bool,
+    compression: Compression,
+    full: bool,
+    progress: &mut dyn FnMut(&str),
+) -> Result<btu_core::archive::Version, String> {
+    use crate::diskplan::Read;
+    use btu_core::archive::PartKind;
+    let vols = plan.volumes();
+    if let Some(v) = vols.iter().find(|v| !v.can_image()) {
+        let fs = if v.filesystem.is_empty() { "unknown" } else { v.filesystem.as_str() };
+        return Err(format!(
+            "{} is not a disk partition and its filesystem ({fs}) has no shadow copy support; it can't be backed up as a partition",
+            v.name()
+        ));
+    }
+    let want: Vec<&str> = vols
+        .iter()
+        .filter(|v| !PartitionSource::live(Some(v)))
+        .map(|v| v.root.as_str())
+        .collect();
+    let shadows = if want.is_empty() {
+        progress("opening the volumes");
+        None
+    } else {
+        progress("making a shadow copy");
+        let set = btu_vss::ShadowSet::create(&want).map_err(|e| format!("partition backup requires a shadow copy: {e}"))?;
+        // A drive must have its copy; a partition without a letter
+        // (Recovery) that VSS turns down is read as it is.
+        if let Some((p, why)) = set
+            .unsupported
+            .iter()
+            .find(|(p, _)| btu_scan::partitions::normalize_root(p).is_some_and(|r| !r.starts_with(r"\\")))
+        {
+            return Err(format!("partition backup requires a shadow copy ({p}: {why})"));
+        }
+        Some(set)
+    };
+    let taken_ns = shadows.as_ref().map_or_else(
+        || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0)
+        },
+        |s| s.taken_ns,
+    );
+
+    let mut opened: Vec<Opened> = Vec::new();
+    for p in &plan.parts {
+        let name = p.name();
+        match &p.read {
+            Read::Volume(v) => {
+                let copy = shadows.as_ref().and_then(|set| {
+                    let dev = set.shadows().iter().find(|sh| sh.volume.eq_ignore_ascii_case(&v.root))?.device.clone();
+                    Some((dev, set.map(Path::new(&v.root))?))
+                });
+                let vss = copy.is_some();
+                let (device, root) =
+                    copy.unwrap_or_else(|| (btu_scan::partitions::device_path(&v.root), PathBuf::from(&v.root)));
+                let ig = ignore(&v.root)?;
+                let vol = partition::open_volume_source(&device, &root, p.info.clone(), &ig, all_sectors, vss, Some(taken_ns))
+                    .map_err(|e| format!("{name}: {e}"))?;
+                opened.push(Opened {
+                    kind: PartKind::Volume,
+                    disk: p.disk.clone(),
+                    name,
+                    src: Box::new(vol.file),
+                    bitmap: vol.bitmap,
+                    excluded: vol.excluded,
+                    opts: vol.opts,
+                });
+            }
+            Read::Disk { number, offset, len } => {
+                let r = btu_core::disk::DiskRegion::open(*number, *offset, *len).map_err(|e| format!("{name}: {e}"))?;
+                opened.push(Opened {
+                    kind: p.kind,
+                    disk: p.disk.clone(),
+                    name,
+                    src: Box::new(r),
+                    bitmap: None,
+                    excluded: Vec::new(),
+                    opts: partition::ImageOptions {
+                        partition: p.info.clone(),
+                        total_bytes: *len,
+                        block_size: partition::DEFAULT_BLOCK_SIZE,
+                        used_clusters_only: false,
+                        vss: false,
+                        taken_ns: Some(taken_ns),
+                        ignore: btu_core::Ignore::new(),
+                        excluded_files: 0,
+                        errors: Vec::new(),
+                    },
+                });
+            }
+        }
+    }
+
+    let totals: Vec<u64> = opened
+        .iter()
+        .map(|o| {
+            let bm = o.bitmap.as_ref().filter(|_| o.opts.used_clusters_only);
+            partition::kept_bytes(bm, &o.excluded, 0, o.opts.total_bytes)
+        })
+        .collect();
+    let all: u64 = totals.iter().sum();
+    let kind = if full { "full" } else { "incremental" };
+    let mut b = archive.begin(compression, full, Some(taken_ns)).map_err(|e| e.to_string())?;
+    let mut before = 0u64;
+    let many = opened.len() > 1;
+    for (o, total) in opened.iter_mut().zip(&totals) {
+        let written = b.written();
+        let shown = if many { format!("  {}", o.name) } else { String::new() };
+        b.add(o.kind, &o.disk, &mut o.src, o.bitmap.as_ref(), &o.excluded, &o.opts, &mut |p| {
+            let done = before + p.done;
+            let pct = if all > 0 { (done as f64 * 100.0 / all as f64).min(100.0) } else { 0.0 };
+            progress(&format!(
+                "{kind}: {pct:.0}% ({} / {})  {} written{shown}",
+                btu_core_human(done),
+                btu_core_human(all),
+                btu_core_human(written + p.stats.bytes_stored)
+            ));
+        })
+        .map_err(|e| format!("{}: {e}", o.name))?;
+        before += total;
+    }
+    let v = b.finish(plan.disks.clone()).map_err(|e| e.to_string())?;
+    // Release the shadow copies before checking and tidying.
+    drop(opened);
+    drop(shadows);
+    Ok(v)
+}
+
+/// A short name for what a partition job backs up.
+pub fn plan_name(plan: &crate::diskplan::Plan) -> String {
+    use btu_core::archive::PartKind;
+    let mut names: Vec<String> = plan
+        .disks
+        .iter()
+        .map(|d| format!("Disk {}", d.number))
+        .collect();
+    for p in &plan.parts {
+        if p.kind == PartKind::Volume && !plan.disks.iter().any(|d| d.id == p.disk) {
+            names.push(p.name());
+        }
+    }
+    names.join(", ")
+}
+
 fn run_partition(
     store: &Store,
     job: &Job,
     shared: &crate::config::SkipList,
     progress: Progress,
 ) -> Result<Outcome, String> {
-    let root = btu_scan::partitions::normalize_root(&job.sources[0])
-        .ok_or_else(|| format!("{} is not a partition root", job.sources[0]))?;
-    let part = btu_scan::partitions::inspect(&root);
-    let name = part.as_ref().map_or_else(|| root.clone(), |p| p.name());
-    let ignore = job.ignore_with(&root, shared).map_err(|e| e.to_string())?;
+    let plan = crate::diskplan::plan(&job.sources)?;
+    let name = plan_name(&plan);
     let path = job.backup_file();
+    if let Some(p) = crate::diskplan::holding(&plan, &path) {
+        return Err(format!("the backup file {} is on {p}, which this job backs up", path.display()));
+    }
     let mut archive = Archive::open_for_backup(&path).map_err(|e| e.to_string())?;
     let full = full_due(job, archive.versions());
-
-    // VSS whenever the volume supports it; FAT partitions (EFI) are read live.
-    progress(if PartitionSource::live(part.as_ref()) {
-        "opening the volume"
-    } else {
-        "making a shadow copy"
-    });
-    let src = PartitionSource::open(&root, part.as_ref())?;
-    let info = partition_info(&root, part);
-    let mut vol = partition::open_volume_source(
-        &src.device,
-        &src.root,
-        info,
-        &ignore,
-        job.image_all_sectors,
-        src.vss(),
-        Some(src.taken_ns),
-    )
-    .map_err(|e| format!("{name}: {e}"))?;
     let kind = if full { "full" } else { "incremental" };
     progress(&format!("{kind} backup of {name}"));
-    let result = archive.backup(
-        &mut vol.file,
-        vol.bitmap.as_ref(),
-        &vol.excluded,
-        &vol.opts,
+    let v = back_up_plan(
+        &mut archive,
+        &plan,
+        &|root| job.ignore_with(root, shared).map_err(|e| e.to_string()),
+        job.image_all_sectors,
         job.compression.unwrap_or(Compression::DEFAULT),
         full,
-        &mut |p| {
-            let pct = if p.data_total > 0 {
-                (p.done as f64 * 100.0 / p.data_total as f64).min(100.0)
-            } else {
-                0.0
-            };
-            progress(&format!(
-                "{kind}: {pct:.0}% ({} / {})  {} written",
-                btu_core_human(p.done),
-                btu_core_human(p.data_total),
-                btu_core_human(p.stats.bytes_stored)
-            ));
-        },
-    );
-    // Release the shadow copy before checking and tidying.
-    drop(vol);
-    drop(src);
-    let (v, s) = result.map_err(|e| format!("{name}: {e}"))?;
+        progress,
+    )?;
+    let s = partition::ImageStats {
+        bytes_stored: v.added_bytes,
+        excluded_bytes: v.excluded_bytes,
+        ..Default::default()
+    };
 
     let mut parts = vec![format!(
         "{name}: {kind} backup {}, {} of data, {} written to {}",

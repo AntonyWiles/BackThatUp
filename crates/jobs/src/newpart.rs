@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use btu_core::archive::{Archive, Version};
+use btu_core::archive::{Archive, Part};
 use btu_core::partition::{self, RestoreImageStats};
 use serde::Deserialize;
 
@@ -29,6 +29,9 @@ pub struct DiskSpace {
     pub system: bool,
     pub readonly: bool,
     pub offline: bool,
+    /// Bytes per logical sector (0: not known).
+    #[serde(default)]
+    pub sector: u32,
 }
 
 const MIB: u64 = 1 << 20;
@@ -63,9 +66,38 @@ pub fn disks() -> Result<Vec<DiskSpace>, String> {
              size = [uint64]$_.Size; free = [uint64]$_.LargestFreeExtent; \
              style = [string]$_.PartitionStyle; bus = [string]$_.BusType; \
              system = [bool]($_.IsBoot -or $_.IsSystem); readonly = [bool]$_.IsReadOnly; \
-             offline = [bool]$_.IsOffline } })",
+             offline = [bool]$_.IsOffline; sector = [uint32]$_.LogicalSectorSize } })",
     )?;
     serde_json::from_str(&json).map_err(|e| format!("reading the disk list: {e} ({json})"))
+}
+
+/// Every disk's number and id as `disk:<id>` sources name it (GPT disk
+/// GUID, or `mbr-` and the signature). Unlike reading the partition table
+/// this needs no administrator rights.
+pub fn disk_ids() -> Vec<(u32, String)> {
+    #[derive(Deserialize)]
+    struct D {
+        number: u32,
+        guid: Option<String>,
+        signature: Option<u32>,
+    }
+    let Ok(json) = powershell(
+        "ConvertTo-Json -Compress -InputObject @(Get-Disk | ForEach-Object { [pscustomobject]@{ number = [uint32]$_.Number; guid = $_.Guid; signature = $_.Signature } })",
+    ) else {
+        return Vec::new();
+    };
+    let list: Vec<D> = serde_json::from_str(&json).unwrap_or_default();
+    list.into_iter()
+        .filter_map(|d| {
+            let g = d.guid.unwrap_or_default().trim_matches(['{', '}']).to_ascii_lowercase();
+            let id = if !g.is_empty() {
+                g
+            } else {
+                format!("mbr-{:08x}", d.signature.filter(|&s| s != 0)?)
+            };
+            Some((d.number, id))
+        })
+        .collect()
 }
 
 /// A partition this module made.
@@ -152,12 +184,12 @@ fn round_up(n: u64) -> u64 {
     n.div_ceil(MIB) * MIB
 }
 
-/// The size range a new partition for `v` can have on a disk with `free`
-/// bytes free: from about the data in it (Windows decides the exact
-/// minimum after restoring) to all the free space. `None` when even a
-/// same-size restore doesn't fit (shrinking needs room for the full size
-/// first).
-pub fn size_range(v: &Version, free: u64) -> Option<(u64, u64)> {
+/// The size range a new partition for `v` (a part of a backup) can have
+/// on a disk with `free` bytes free: from about the data in it (Windows
+/// decides the exact minimum after restoring) to all the free space.
+/// `None` when even a same-size restore doesn't fit (shrinking needs room
+/// for the full size first).
+pub fn size_range(v: &Part, free: u64) -> Option<(u64, u64)> {
     let full = round_up(v.total_bytes);
     if free < full {
         return None;
@@ -166,19 +198,26 @@ pub fn size_range(v: &Version, free: u64) -> Option<(u64, u64)> {
     Some((min, free / MIB * MIB))
 }
 
-/// Restore version `id` of the backup file `path` as a new partition of
-/// `size` bytes on disk `disk`. Larger than the original: the filesystem
+/// Restore part `part` of version `id` of the backup file `path` as a new
+/// partition of `size` bytes on disk `disk`. Larger than the original: the filesystem
 /// is grown to fill it. Smaller: restored at full size, then shrunk by
 /// Windows. Returns the new partition's drive letter (or volume path).
 pub fn restore_to_new_partition(
     path: &Path,
     id: u32,
+    part: usize,
     disk: u32,
     size: u64,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
     let a = Archive::open(path).map_err(|e| e.to_string())?;
-    let v = a.version(id).map_err(|e| e.to_string())?.clone();
+    let v = a
+        .version(id)
+        .map_err(|e| e.to_string())?
+        .parts
+        .get(part)
+        .cloned()
+        .ok_or_else(|| format!("backup {id} has no part {}", part + 1))?;
     let d = disks()?
         .into_iter()
         .find(|d| d.number == disk)
@@ -205,7 +244,7 @@ pub fn restore_to_new_partition(
     let made = create(disk, make, gpt_type)?;
     let r = (|| -> Result<String, String> {
         let vol = made.volume()?;
-        let mut src = a.reader(id).map_err(|e| e.to_string())?;
+        let mut src = a.part_reader(id, part).map_err(|e| e.to_string())?;
         write_all(&mut src, &vol, progress)?;
         if make > full {
             progress("growing the filesystem to fill the partition");
@@ -238,12 +277,14 @@ pub fn restore_to_new_partition(
     r
 }
 
-/// Restore version `id` over the partition at `target` (`F:\`), erasing it.
+/// Restore part `part` of version `id` over the partition at `target`
+/// (`F:\`), erasing it.
 /// The partition must be at least as large as the original; any extra
 /// room is added to the filesystem.
 pub fn restore_over_partition(
     path: &Path,
     id: u32,
+    part: usize,
     target: &str,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
@@ -257,14 +298,98 @@ pub fn restore_over_partition(
         return Err(format!("the backup file is on {root}; it can't be restored over itself"));
     }
     let a = Archive::open(path).map_err(|e| e.to_string())?;
-    let mut src = a.reader(id).map_err(|e| e.to_string())?;
+    let mut src = a.part_reader(id, part).map_err(|e| e.to_string())?;
     write_all(&mut src, &root, progress)?;
-    let part = btu_scan::partitions::inspect(&root);
-    if part.is_some_and(|p| p.size > round_up(src.version.total_bytes)) {
+    let target = btu_scan::partitions::inspect(&root);
+    if target.is_some_and(|p| p.size > round_up(src.part.total_bytes)) {
         progress("growing the filesystem to fill the partition");
         partition::extend_filesystem(&root).map_err(|e| e.to_string())?;
     }
     Ok(root)
+}
+
+/// The disk the file at `path` is on, if it is on a local disk.
+fn disk_of(path: &Path) -> Option<u32> {
+    let s = path.to_string_lossy();
+    let root = btu_scan::partitions::normalize_root(s.get(..3)?)?;
+    btu_scan::partitions::inspect(&root)?.disk_number
+}
+
+fn disk_progress(progress: &mut dyn FnMut(&str)) -> impl FnMut(&btu_core::disk::DiskProgress) + '_ {
+    move |s| {
+        let pct = if s.total > 0 { (s.done as f64 * 100.0 / s.total as f64).min(100.0) } else { 0.0 };
+        progress(&format!(
+            "{pct:.0}%  {} of {}  {}",
+            btu_scan::human_bytes(s.done),
+            btu_scan::human_bytes(s.total),
+            s.part
+        ));
+    }
+}
+
+/// Restore disk `disk_id` of version `id` onto disk `target`, erasing
+/// everything on it: the partition table, every partition and the boot
+/// code, at the same places, so it starts as the backed-up disk did.
+/// Refuses the disk running Windows and the disk holding the backup file.
+pub fn restore_whole_disk(
+    path: &Path,
+    id: u32,
+    disk_id: &str,
+    target: u32,
+    progress: &mut dyn FnMut(&str),
+) -> Result<String, String> {
+    let d = disks()?
+        .into_iter()
+        .find(|d| d.number == target)
+        .ok_or_else(|| format!("there is no disk {target}"))?;
+    if d.system {
+        return Err(format!("disk {target} holds the running Windows"));
+    }
+    if d.readonly {
+        return Err(format!("disk {target} is read-only"));
+    }
+    if disk_of(path) == Some(target) {
+        return Err(format!("the backup file is on disk {target}"));
+    }
+    let a = Archive::open(path).map_err(|e| e.to_string())?;
+    let volumes: Vec<String> = btu_scan::partitions::list()
+        .into_iter()
+        .filter(|p| p.disk_number == Some(target))
+        .map(|p| btu_scan::partitions::device_path(&p.root))
+        .collect();
+    progress(&format!("opening disk {target}"));
+    let mut t = btu_core::disk::PhysicalDisk::open(target, &volumes).map_err(|e| e.to_string())?;
+    let mut say = disk_progress(progress);
+    btu_core::disk::restore_disk(&a, id, disk_id, &mut t, &mut say).map_err(|e| e.to_string())?;
+    drop(t);
+    Ok(format!("disk {target}"))
+}
+
+/// Restore disk `disk_id` of version `id` to a new raw disk image file
+/// `out` (the backed-up disk's size; space never written takes none).
+pub fn restore_disk_to_image(
+    path: &Path,
+    id: u32,
+    disk_id: &str,
+    out: &Path,
+    progress: &mut dyn FnMut(&str),
+) -> Result<String, String> {
+    let a = Archive::open(path).map_err(|e| e.to_string())?;
+    let v = a.version(id).map_err(|e| e.to_string())?;
+    let d = v
+        .disks
+        .iter()
+        .find(|d| d.id.eq_ignore_ascii_case(disk_id))
+        .ok_or_else(|| format!("backup {id} holds no disk {disk_id}"))?;
+    let mut f = btu_core::disk::ImageFile::create(out, d.size, d.sector_size).map_err(|e| e.to_string())?;
+    let mut say = disk_progress(progress);
+    let r = btu_core::disk::restore_disk(&a, id, disk_id, &mut f, &mut say);
+    drop(f);
+    if let Err(e) = r {
+        let _ = std::fs::remove_file(out);
+        return Err(e.to_string());
+    }
+    Ok(out.display().to_string())
 }
 
 fn write_all(src: &mut dyn partition::BlockSource, target: &str, progress: &mut dyn FnMut(&str)) -> Result<RestoreImageStats, String> {
@@ -285,7 +410,7 @@ mod tests {
 
     #[test]
     fn size_range_needs_room_for_the_full_size() {
-        let mut v = Version::test_value(true);
+        let mut v = Part::default();
         v.total_bytes = 100 * MIB * 1024; // 100 GiB
         v.data_bytes = 30 * MIB * 1024;
         assert_eq!(size_range(&v, 99 * MIB * 1024), None);

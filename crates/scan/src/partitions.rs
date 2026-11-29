@@ -311,6 +311,15 @@ fn mount_paths(guid: &str) -> Vec<String> {
 
 /// A partition without a drive letter, addressed by its volume GUID path.
 /// Volumes not backed by a disk partition (virtual drives) are skipped.
+/// The volume on disk `disk` starting at byte `offset`, found by its
+/// volume GUID path whatever its drive letter.
+pub fn volume_at(disk: u32, offset: u64) -> Option<Partition> {
+    volume_guids()
+        .into_iter()
+        .filter_map(|g| from_volume(&g))
+        .find(|p| p.disk_number == Some(disk) && p.offset == offset)
+}
+
 fn from_volume(guid: &str) -> Option<Partition> {
     let d = drives::info(guid.to_string());
     if !matches!(d.kind, DriveKind::Fixed | DriveKind::Removable) {
@@ -580,12 +589,33 @@ pub fn disk(number: u32) -> Option<Disk> {
     Some(out)
 }
 
+/// One entry of a disk's partition table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LayoutEntry {
+    /// 0 for an MBR extended container.
+    pub number: u32,
+    pub offset: u64,
+    pub length: u64,
+    /// GPT type GUID, or MBR type as `0x07`.
+    pub kind: String,
+    /// GPT partition GUID (empty for MBR).
+    pub id: String,
+    /// An MBR extended or logical-chain container (holds EBRs, not data).
+    pub container: bool,
+}
+
 /// A disk's partition table and state (needs administrator rights).
 #[derive(Debug, Clone, Default)]
 pub struct DiskLayout {
     pub style: String,
     /// (partition number, offset, length) of each partition.
     pub parts: Vec<(u32, u64, u64)>,
+    /// Every table entry, containers too, in table order.
+    pub entries: Vec<LayoutEntry>,
+    /// GPT disk GUID, or `mbr-XXXXXXXX` (the MBR signature); empty for a
+    /// blank disk.
+    pub id: String,
+    pub sector_size: u32,
     pub size: u64,
     /// Where partitions may go: the GPT usable range, or after the first
     /// MiB for MBR and uninitialized disks.
@@ -654,9 +684,12 @@ pub fn layout(number: u32) -> Option<DiskLayout> {
         (ok != 0).then_some(returned)
     };
     let mut geo = vec![0u8; std::mem::size_of::<DISK_GEOMETRY_EX>()];
-    let size = ioctl(IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &mut geo)
-        .map(|_| unsafe { std::ptr::read_unaligned(geo.as_ptr().cast::<DISK_GEOMETRY_EX>()) }.DiskSize as u64)
-        .unwrap_or(0);
+    let (size, sector_size) = ioctl(IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &mut geo)
+        .map(|_| {
+            let g = unsafe { std::ptr::read_unaligned(geo.as_ptr().cast::<DISK_GEOMETRY_EX>()) };
+            (g.DiskSize as u64, g.Geometry.BytesPerSector)
+        })
+        .unwrap_or((0, 0));
     let mut buf = vec![0u8; 64 * 1024];
     let got = ioctl(IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &mut buf);
     let writable = ioctl(IOCTL_DISK_IS_WRITABLE, &mut []).is_some();
@@ -670,7 +703,16 @@ pub fn layout(number: u32) -> Option<DiskLayout> {
     got?;
     let head = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<DRIVE_LAYOUT_INFORMATION_EX>()) };
     let entries = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
-    let mut out = DiskLayout { size, writable, offline, usable_start: MIB, usable_end: size, ..Default::default() };
+    let mut out = DiskLayout {
+        size,
+        sector_size: if sector_size == 0 { 512 } else { sector_size },
+        writable,
+        offline,
+        usable_start: MIB,
+        usable_end: size,
+        ..Default::default()
+    };
+    let gpt_disk = head.PartitionStyle as i32 == PARTITION_STYLE_GPT;
     let one = std::mem::size_of::<PARTITION_INFORMATION_EX>();
     for i in 0..head.PartitionCount as usize {
         let at = entries + i * one;
@@ -681,16 +723,33 @@ pub fn layout(number: u32) -> Option<DiskLayout> {
         // Extended MBR containers (number 0) take space too.
         if p.PartitionLength > 0 {
             out.parts.push((p.PartitionNumber, p.StartingOffset as u64, p.PartitionLength as u64));
+            let (kind, id, container) = if gpt_disk {
+                let g = unsafe { p.Anonymous.Gpt };
+                (format_guid(&g.PartitionType), format_guid(&g.PartitionId), false)
+            } else {
+                let t = unsafe { p.Anonymous.Mbr }.PartitionType;
+                (format!("0x{t:02X}"), String::new(), matches!(t, 0x05 | 0x0F | 0x85))
+            };
+            out.entries.push(LayoutEntry {
+                number: p.PartitionNumber,
+                offset: p.StartingOffset as u64,
+                length: p.PartitionLength as u64,
+                kind,
+                id,
+                container,
+            });
         }
     }
     let style = head.PartitionStyle as i32;
     if style == PARTITION_STYLE_GPT {
         out.style = "GPT".into();
         let g = unsafe { head.Anonymous.Gpt };
+        out.id = format_guid(&g.DiskId);
         out.usable_start = g.StartingUsableOffset as u64;
         out.usable_end = (g.StartingUsableOffset + g.UsableLength) as u64;
     } else if style == PARTITION_STYLE_MBR && (unsafe { head.Anonymous.Mbr.Signature } != 0 || !out.parts.is_empty()) {
         out.style = "MBR".into();
+        out.id = format!("mbr-{:08x}", unsafe { head.Anonymous.Mbr.Signature });
     } else {
         // Uninitialized (it reads as MBR with no signature and nothing on
         // it): room for a GPT at both ends once it is made one.
@@ -698,6 +757,52 @@ pub fn layout(number: u32) -> Option<DiskLayout> {
         out.usable_end = size.saturating_sub(MIB);
     }
     Some(out)
+}
+
+impl DiskLayout {
+    /// Partitions that hold data (not MBR containers), in disk order.
+    pub fn data_entries(&self) -> Vec<&LayoutEntry> {
+        let mut v: Vec<&LayoutEntry> = self.entries.iter().filter(|e| !e.container && e.number != 0).collect();
+        v.sort_by_key(|e| e.offset);
+        v
+    }
+}
+
+/// Disk numbers that answer, in order (gaps in numbering allowed).
+pub fn disk_numbers() -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut misses = 0;
+    for n in 0..128u32 {
+        if disk(n).is_some() {
+            out.push(n);
+            misses = 0;
+        } else {
+            misses += 1;
+            if misses > 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// A whole-disk job source: `disk:<GPT disk GUID>` or `disk:mbr-<signature>`.
+pub fn disk_source(id: &str) -> String {
+    format!("disk:{id}")
+}
+
+/// The disk id in a `disk:...` source.
+pub fn parse_disk_source(s: &str) -> Option<&str> {
+    let t = s.trim();
+    let rest = t.get(..5).filter(|p| p.eq_ignore_ascii_case("disk:")).map(|_| &t[5..])?;
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// The number of the disk whose id is `id` (needs administrator rights).
+pub fn find_disk(id: &str) -> Option<u32> {
+    disk_numbers()
+        .into_iter()
+        .find(|&n| layout(n).is_some_and(|l| !l.id.is_empty() && l.id.eq_ignore_ascii_case(id)))
 }
 
 fn bus_label(bus: i32) -> &'static str {

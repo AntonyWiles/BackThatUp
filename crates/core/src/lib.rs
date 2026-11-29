@@ -20,6 +20,7 @@ pub mod archive;
 pub mod backup;
 pub mod browse;
 pub mod container;
+pub mod disk;
 pub mod error;
 pub mod forget;
 pub mod ignore;

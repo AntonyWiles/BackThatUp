@@ -46,17 +46,29 @@ pub struct Mounted {
 
 /// Names made from the backup, so the same version always gets the same
 /// disk and partition IDs (and Windows gives it the same letter again).
-fn ident(path: &Path, version: u32, time: u64) -> String {
+fn ident(path: &Path, version: u32, time: u64, part: usize) -> String {
     let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    format!("{}|{version}|{time}", p.display().to_string().to_lowercase())
+    let mut s = format!("{}|{version}|{time}", p.display().to_string().to_lowercase());
+    if part > 0 {
+        s.push_str(&format!("|{part}"));
+    }
+    s
 }
 
-/// Mount version `id` of the backup file `path`. Needs administrator rights.
-/// `trace`: a file to log every iSCSI request to.
-pub fn mount(path: &Path, id: u32, trace: Option<&Path>) -> Result<Mounted, String> {
+/// Mount version `id` of the backup file `path`: part `part`, or its
+/// first volume. Needs administrator rights. `trace`: a file to log every
+/// iSCSI request to.
+pub fn mount(path: &Path, id: u32, part: Option<usize>, trace: Option<&Path>) -> Result<Mounted, String> {
     let archive = Archive::open(path).map_err(|e| e.to_string())?;
-    let reader = archive.reader(id).map_err(|e| e.to_string())?;
-    let ident = ident(path, id, reader.version.time_ns);
+    let part = match part {
+        Some(p) => p,
+        None => archive.version(id).map_err(|e| e.to_string())?.primary(),
+    };
+    let reader = archive.part_reader(id, part).map_err(|e| e.to_string())?;
+    if reader.part.kind != btu_core::archive::PartKind::Volume {
+        return Err(format!("{} is not a partition with files", reader.part.name()));
+    }
+    let ident = ident(path, id, reader.version.time_ns, part);
     let hash = blake3::hash(ident.as_bytes()).to_hex();
     let disk = gpt::VirtualDisk::new(Partition(reader), &ident, "BackThatUp");
     let info = iscsi::Info {

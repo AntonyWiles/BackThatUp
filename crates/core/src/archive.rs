@@ -14,6 +14,12 @@
 //! 8192     ...    data: block envelopes (see `object`), block maps, catalogs
 //! ```
 //!
+//! A version holds one or more *parts*, each with its own block map: a
+//! volume, a raw partition (no filesystem to read), or a gap (disk space
+//! outside the partitions: partition tables, boot code, EBRs). With every
+//! partition of a disk and its gaps, a version can put the whole disk
+//! back (see [`crate::disk`]).
+//!
 //! The slot with the higher sequence number and a valid hash is current. It
 //! names the catalog (the list of versions) and where the committed data
 //! ends. A backup appends blocks, then its block map, then a new catalog,
@@ -89,6 +95,111 @@ impl Block {
     }
 }
 
+/// What a part of a version is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PartKind {
+    /// A partition with a filesystem: browse, mount and restore it alone.
+    #[default]
+    Volume,
+    /// A partition read sector by sector (no filesystem to read, e.g. MSR).
+    Raw,
+    /// Disk space outside the partitions: MBR, GPT, EBRs, boot code.
+    Gap,
+}
+
+/// One part of a version: a partition or a stretch of disk.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Part {
+    pub kind: PartKind,
+    /// [`DiskInfo::id`] of the disk it is on; empty when not on one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub disk: String,
+    /// `offset` is where it starts on the disk; for a gap only the disk
+    /// fields, `offset` and `size` are set.
+    pub partition: PartitionInfo,
+    #[serde(default)]
+    pub vss: bool,
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub used_clusters_only: bool,
+    #[serde(default)]
+    pub unallocated_bytes: u64,
+    #[serde(default)]
+    pub excluded_bytes: u64,
+    #[serde(default)]
+    pub zero_bytes: u64,
+    #[serde(default)]
+    pub excluded_files: u64,
+    pub blocks: u64,
+    pub data_bytes: u64,
+    #[serde(default)]
+    pub new_blocks: u64,
+    /// Sorted ranges, not stored, that held data and read as zeroes (or
+    /// were excluded). A restore that skips free space must zero these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zeros: Vec<(u64, u64)>,
+    #[serde(default)]
+    map_pos: u64,
+    #[serde(default)]
+    map_len: u64,
+}
+
+impl Part {
+    /// Short name: the drive or role, or where on the disk it is.
+    pub fn name(&self) -> String {
+        let p = &self.partition;
+        match self.kind {
+            PartKind::Gap => format!("Disk area at {:#x}", p.offset),
+            _ if !p.mount.is_empty() && !p.mount.starts_with(r"\") => p.mount.clone(),
+            _ if !p.label.is_empty() => p.label.clone(),
+            _ => match p.partition_number {
+                Some(n) => format!("Partition {n}"),
+                None => "Volume".into(),
+            },
+        }
+    }
+
+    /// Matches the same part in another version.
+    fn same_as(&self, o: &Part) -> bool {
+        let id = |p: &Part| {
+            if p.partition.volume_guid.is_empty() {
+                p.partition.mount.to_ascii_lowercase()
+            } else {
+                p.partition.volume_guid.to_ascii_lowercase()
+            }
+        };
+        self.kind == o.kind
+            && self.disk.eq_ignore_ascii_case(&o.disk)
+            && self.partition.offset == o.partition.offset
+            && self.total_bytes == o.total_bytes
+            && (self.kind == PartKind::Gap || id(self) == id(o))
+    }
+}
+
+/// A disk a version holds the layout of.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskInfo {
+    /// GPT disk GUID, or `mbr-XXXXXXXX`.
+    pub id: String,
+    /// Disk number when backed up.
+    pub number: u32,
+    /// `GPT` or `MBR`.
+    pub style: String,
+    pub size: u64,
+    pub sector_size: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bus: String,
+    /// Every partition on it and its tables are in the version: it can be
+    /// restored as a whole disk.
+    pub complete: bool,
+    /// End of the last partition: a disk to restore onto needs this much
+    /// (and, for GPT, room for the table's backup copy after it).
+    pub used_end: u64,
+}
+
 /// One backup in the archive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Version {
@@ -122,7 +233,15 @@ pub struct Version {
     pub ignore: Ignore,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+    /// Everything it holds (one volume for backups made before parts).
+    /// The fields above sum them up; `partition` is the first volume's.
+    #[serde(default)]
+    pub parts: Vec<Part>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disks: Vec<DiskInfo>,
+    #[serde(default)]
     map_pos: u64,
+    #[serde(default)]
     map_len: u64,
 }
 
@@ -151,9 +270,56 @@ impl Version {
             added_bytes: 0,
             ignore: Ignore::new(),
             errors: Vec::new(),
+            parts: vec![Part::default()],
+            disks: Vec::new(),
             map_pos: 0,
             map_len: 0,
         }
+    }
+
+    /// The part opened when none is named: the Windows partition, else the
+    /// first volume with a drive letter, else the first volume.
+    pub fn primary(&self) -> usize {
+        let vol = |p: &&Part| p.kind == PartKind::Volume;
+        let lettered = |p: &Part| p.partition.mount.len() <= 3 && p.partition.mount.ends_with(":\\");
+        let at = |f: &dyn Fn(&Part) -> bool| self.parts.iter().filter(vol).position(f);
+        let n = at(&|p| p.partition.is_system).or_else(|| at(&lettered)).unwrap_or(0);
+        self.volumes().get(n).copied().unwrap_or(0)
+    }
+
+    /// Indexes of the parts with a filesystem.
+    pub fn volumes(&self) -> Vec<usize> {
+        (0..self.parts.len()).filter(|&i| self.parts[i].kind == PartKind::Volume).collect()
+    }
+
+    /// The disks it can restore whole.
+    pub fn whole_disks(&self) -> impl Iterator<Item = &DiskInfo> {
+        self.disks.iter().filter(|d| d.complete)
+    }
+
+    /// Backups made before parts: the one volume, from the old fields.
+    fn upgrade(&mut self) {
+        if !self.parts.is_empty() {
+            return;
+        }
+        self.parts.push(Part {
+            kind: PartKind::Volume,
+            disk: String::new(),
+            partition: self.partition.clone(),
+            vss: self.vss,
+            total_bytes: self.total_bytes,
+            used_clusters_only: self.used_clusters_only,
+            unallocated_bytes: self.unallocated_bytes,
+            excluded_bytes: self.excluded_bytes,
+            zero_bytes: self.zero_bytes,
+            excluded_files: self.excluded_files,
+            blocks: self.blocks,
+            data_bytes: self.data_bytes,
+            new_blocks: self.new_blocks,
+            zeros: Vec::new(),
+            map_pos: self.map_pos,
+            map_len: self.map_len,
+        });
     }
 }
 
@@ -320,7 +486,10 @@ impl Archive {
         } else {
             let obj = read_at(&file, path, header.catalog_pos, header.catalog_len)?;
             let json = object::decode(&obj).map_err(|e| bad(path, format!("catalog: {e}")))?;
-            serde_json::from_slice(&json).map_err(|e| bad(path, format!("catalog: {e}")))?
+            let mut c: Catalog =
+                serde_json::from_slice(&json).map_err(|e| bad(path, format!("catalog: {e}")))?;
+            c.versions.iter_mut().for_each(Version::upgrade);
+            c
         };
         Ok(Archive {
             path: path.to_path_buf(),
@@ -357,27 +526,51 @@ impl Archive {
         self.header.end
     }
 
-    /// The block map of version `id`, sorted by offset.
+    /// The block map of the primary part of version `id`, sorted by offset.
     pub fn blocks(&self, id: u32) -> Result<Vec<Block>> {
         let v = self.version(id)?;
-        let obj = read_at(&self.file, &self.path, v.map_pos, v.map_len)?;
-        let raw = object::decode(&obj).map_err(|e| bad(&self.path, format!("version {id} map: {e}")))?;
-        if raw.len() % ENTRY != 0 || (raw.len() / ENTRY) as u64 != v.blocks {
-            return Err(bad(&self.path, format!("version {id} map has the wrong size")));
+        self.part_blocks(id, v.primary())
+    }
+
+    /// The block map of part `part` of version `id`, sorted by offset.
+    pub fn part_blocks(&self, id: u32, part: usize) -> Result<Vec<Block>> {
+        let v = self.version(id)?;
+        let p = v
+            .parts
+            .get(part)
+            .ok_or_else(|| Error::Invalid(format!("version {id} has no part {}", part + 1)))?;
+        self.map(p).map_err(|e| bad(&self.path, format!("version {id}: {e}")))
+    }
+
+    fn map(&self, p: &Part) -> std::result::Result<Vec<Block>, String> {
+        if p.blocks == 0 && p.map_len == 0 {
+            return Ok(Vec::new());
         }
-        let blocks: Vec<Block> = raw.chunks_exact(ENTRY).map(Block::decode).collect();
+        let obj = read_at(&self.file, &self.path, p.map_pos, p.map_len).map_err(|e| e.to_string())?;
+        let raw = object::decode(&obj).map_err(|e| format!("{} map: {e}", p.name()))?;
+        if raw.len() % ENTRY != 0 || (raw.len() / ENTRY) as u64 != p.blocks {
+            return Err(format!("{} map has the wrong size", p.name()));
+        }
+        let blocks: Vec<Block> = raw.as_chunks::<ENTRY>().0.iter().map(|c| Block::decode(c)).collect();
         if blocks
             .iter()
             .any(|b| b.pos < DATA_START || b.pos + u64::from(b.stored) > self.header.end)
         {
-            return Err(bad(&self.path, format!("version {id} map points outside the file")));
+            return Err(format!("{} map points outside the file", p.name()));
         }
         Ok(blocks)
     }
 
-    /// Read version `id` as a partition.
+    /// Read version `id`'s primary part (its first volume) as a partition.
     pub fn reader(&self, id: u32) -> Result<VersionReader> {
+        let v = self.version(id)?;
+        self.part_reader(id, v.primary())
+    }
+
+    /// Read part `part` of version `id` like a disk.
+    pub fn part_reader(&self, id: u32, part: usize) -> Result<VersionReader> {
         let v = self.version(id)?.clone();
+        let blocks = self.part_blocks(id, part)?;
         let file = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -385,8 +578,10 @@ impl Archive {
             .ctx(&self.path)?;
         Ok(VersionReader {
             path: self.path.clone(),
-            blocks: self.blocks(id)?,
+            blocks,
             file,
+            part: v.parts[part].clone(),
+            index: part,
             version: v,
             pos: 0,
             cached: None,
@@ -415,77 +610,37 @@ impl Archive {
         full: bool,
         progress: &mut dyn FnMut(&ImageProgress),
     ) -> Result<(Version, ImageStats)> {
+        let mut b = self.begin(compression, full, opts.taken_ns)?;
+        let stats = b.add(PartKind::Volume, "", reader, bitmap, excluded, opts, progress)?;
+        let v = b.finish(Vec::new())?;
+        Ok((v, stats))
+    }
+
+    /// Start a backup of several parts, committed as one version by
+    /// [`NewVersion::finish`]. With `full` false, each part shares the
+    /// blocks unchanged since the same part in the latest version.
+    pub fn begin(&mut self, compression: Compression, full: bool, taken_ns: Option<u64>) -> Result<NewVersion<'_>> {
         self.need_writable()?;
-        let (time, time_ns) = match opts.taken_ns {
+        let (time, time_ns) = match taken_ns {
             Some(ns) => (ns / 1_000_000_000, ns),
             None => (now_secs(), now_ns()),
         };
-        let block_size = opts.block_size.max(4096);
-        let base = match self.latest() {
-            Some(v) if !full && v.block_size == block_size && v.total_bytes == opts.total_bytes => {
-                Some(self.blocks(v.id)?)
-            }
-            _ => None,
-        };
-        let full = base.is_none();
-        let prev: HashMap<u64, Block> = base
-            .unwrap_or_default()
-            .into_iter()
-            .map(|b| (b.offset, b))
-            .collect();
-
+        let base = if full { None } else { self.latest().cloned() };
         // Drop whatever an interrupted backup left past the committed end.
         let start = self.header.end;
         self.file.set_len(start).ctx(&self.path)?;
-        let mut stats = ImageStats {
-            total_bytes: opts.total_bytes,
-            excluded_files: opts.excluded_files,
-            errors: opts.errors.len() as u64,
-            ..Default::default()
-        };
-        let excluded = merge_ranges(excluded.to_vec());
-        let mut w = Writer::start(&self.file, &self.path, start, compression, prev)?;
-        scan_blocks(reader, bitmap, &excluded, opts, &mut stats, progress, &mut |offset, data| {
-            w.push(offset, data.to_vec())?;
-            Ok(w.written())
-        })?;
-        let (blocks, new_blocks, end) = w.finish()?;
-
-        let mut map = Vec::with_capacity(blocks.len() * ENTRY);
-        for b in &blocks {
-            b.encode(&mut map);
-        }
-        let map = object::encode(&map, Compression::Fast);
-        let version = Version {
-            id: self.catalog.next_id,
-            full,
+        Ok(NewVersion {
+            archive: self,
+            compression,
+            base,
             time,
             time_ns,
-            host: std::env::var("COMPUTERNAME").unwrap_or_default(),
-            vss: opts.vss,
-            partition: opts.partition.clone(),
-            block_size,
-            total_bytes: opts.total_bytes,
-            used_clusters_only: opts.used_clusters_only && bitmap.is_some(),
-            unallocated_bytes: stats.unallocated_bytes,
-            excluded_bytes: stats.excluded_bytes,
-            zero_bytes: stats.zero_bytes,
-            excluded_files: stats.excluded_files,
-            blocks: blocks.len() as u64,
-            data_bytes: blocks.iter().map(|b| u64::from(b.length)).sum(),
-            new_blocks,
-            added_bytes: end - start + map.len() as u64,
-            ignore: opts.ignore.clone(),
-            errors: opts.errors.clone(),
-            map_pos: end,
-            map_len: map.len() as u64,
-        };
-        let mut catalog = self.catalog.clone();
-        catalog.next_id += 1;
-        catalog.versions.push(version.clone());
-        self.commit(end, &map, catalog)?;
-        stats.bytes_stored = self.header.end - start;
-        Ok((version, stats))
+            start,
+            pos: start,
+            parts: Vec::new(),
+            any_shared: false,
+            first: None,
+        })
     }
 
     /// Write `extra` (a block map, or nothing) and `catalog` at `end`, flush,
@@ -575,10 +730,12 @@ impl Archive {
         let mut used: HashSet<u64> = HashSet::new();
         let mut live = 0u64;
         for v in &self.catalog.versions {
-            live += v.map_len;
-            for b in self.blocks(v.id)? {
-                if used.insert(b.pos) {
-                    live += u64::from(b.stored);
+            for (i, p) in v.parts.iter().enumerate() {
+                live += p.map_len;
+                for b in self.part_blocks(v.id, i)? {
+                    if used.insert(b.pos) {
+                        live += u64::from(b.stored);
+                    }
                 }
             }
         }
@@ -600,13 +757,13 @@ impl Archive {
             .share_mode(FILE_SHARE_READ)
             .open(&tmp)
             .ctx(&tmp)?;
-        let maps: Vec<Vec<Block>> = self
+        let maps: Vec<Vec<Vec<Block>>> = self
             .catalog
             .versions
             .iter()
-            .map(|v| self.blocks(v.id))
+            .map(|v| (0..v.parts.len()).map(|i| self.part_blocks(v.id, i)).collect::<Result<Vec<_>>>())
             .collect::<Result<_>>()?;
-        let total: u64 = maps.iter().map(|m| m.len() as u64).sum();
+        let total: u64 = maps.iter().flatten().map(|m| m.len() as u64).sum();
         let res = (|| -> Result<Catalog> {
             let mut w = BufWriter::with_capacity(IO_BUF, &out_file);
             w.write_all(&[0u8; DATA_START as usize]).ctx(&tmp)?;
@@ -614,28 +771,41 @@ impl Archive {
             let mut moved: HashMap<u64, u64> = HashMap::new();
             let mut catalog = self.catalog.clone();
             let mut done = 0u64;
-            for (v, map) in catalog.versions.iter_mut().zip(&maps) {
-                let mut new_map = Vec::with_capacity(map.len() * ENTRY);
-                for b in map {
-                    let at = match moved.get(&b.pos) {
-                        Some(&p) => p,
-                        None => {
-                            let obj = read_at(&self.file, &self.path, b.pos, u64::from(b.stored))?;
-                            w.write_all(&obj).ctx(&tmp)?;
-                            moved.insert(b.pos, pos);
-                            pos += obj.len() as u64;
-                            pos - obj.len() as u64
-                        }
-                    };
-                    Block { pos: at, ..*b }.encode(&mut new_map);
-                    done += 1;
-                    progress(done, total);
+            for (v, vmaps) in catalog.versions.iter_mut().zip(&maps) {
+                for (part, map) in v.parts.iter_mut().zip(vmaps) {
+                    let mut new_map = Vec::with_capacity(map.len() * ENTRY);
+                    for b in map {
+                        let at = match moved.get(&b.pos) {
+                            Some(&p) => p,
+                            None => {
+                                let obj = read_at(&self.file, &self.path, b.pos, u64::from(b.stored))?;
+                                w.write_all(&obj).ctx(&tmp)?;
+                                moved.insert(b.pos, pos);
+                                pos += obj.len() as u64;
+                                pos - obj.len() as u64
+                            }
+                        };
+                        Block { pos: at, ..*b }.encode(&mut new_map);
+                        done += 1;
+                        progress(done, total);
+                    }
+                    if map.is_empty() {
+                        part.map_pos = 0;
+                        part.map_len = 0;
+                        continue;
+                    }
+                    let enc = object::encode(&new_map, Compression::Fast);
+                    w.write_all(&enc).ctx(&tmp)?;
+                    part.map_pos = pos;
+                    part.map_len = enc.len() as u64;
+                    pos += enc.len() as u64;
                 }
-                let enc = object::encode(&new_map, Compression::Fast);
-                w.write_all(&enc).ctx(&tmp)?;
-                v.map_pos = pos;
-                v.map_len = enc.len() as u64;
-                pos += enc.len() as u64;
+                // Older programs read a one-part version from these.
+                (v.map_pos, v.map_len) = if v.parts.len() == 1 {
+                    (v.parts[0].map_pos, v.parts[0].map_len)
+                } else {
+                    (0, 0)
+                };
             }
             let json = serde_json::to_vec(&catalog).expect("catalog serializes");
             let cat = object::encode(&json, Compression::Fast);
@@ -681,13 +851,15 @@ impl Archive {
         };
         let mut unique: HashMap<u64, Block> = HashMap::new();
         for v in &self.catalog.versions {
-            match self.blocks(v.id) {
-                Ok(m) => {
-                    for b in m {
-                        unique.entry(b.pos).or_insert(b);
+            for i in 0..v.parts.len() {
+                match self.part_blocks(v.id, i) {
+                    Ok(m) => {
+                        for b in m {
+                            unique.entry(b.pos).or_insert(b);
+                        }
                     }
+                    Err(e) => r.problems.push(format!("version {}: {e}", v.id)),
                 }
-                Err(e) => r.problems.push(format!("version {}: {e}", v.id)),
             }
         }
         r.blocks = unique.len() as u64;
@@ -748,12 +920,15 @@ impl VerifyReport {
     }
 }
 
-/// A version of the partition, readable like a disk: unstored ranges read
-/// as zeroes.
+/// A part of a version, readable like a disk: unstored ranges read as
+/// zeroes.
 pub struct VersionReader {
     path: PathBuf,
     file: File,
     pub version: Version,
+    /// The part being read, and its index in `version.parts`.
+    pub part: Part,
+    pub index: usize,
     blocks: Vec<Block>,
     pos: u64,
     cached: Option<(usize, Vec<u8>)>,
@@ -780,7 +955,7 @@ impl VersionReader {
 impl VersionReader {
     /// Read from `pos` up to the end of the block or gap it is in.
     fn read_some(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let total = self.version.total_bytes;
+        let total = self.part.total_bytes;
         if self.pos >= total || out.is_empty() {
             return Ok(0);
         }
@@ -830,7 +1005,7 @@ impl Read for VersionReader {
 
 impl Seek for VersionReader {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
-        let total = self.version.total_bytes as i128;
+        let total = self.part.total_bytes as i128;
         let p = match to {
             SeekFrom::Start(p) => p as i128,
             SeekFrom::End(d) => total + d as i128,
@@ -846,7 +1021,7 @@ impl Seek for VersionReader {
 
 impl BlockSource for VersionReader {
     fn total_bytes(&self) -> u64 {
-        self.version.total_bytes
+        self.part.total_bytes
     }
     fn block_size(&self) -> u32 {
         self.version.block_size
@@ -859,6 +1034,151 @@ impl BlockSource for VersionReader {
     }
     fn read(&mut self, i: usize) -> Result<Vec<u8>> {
         self.load(i).map(<[u8]>::to_vec)
+    }
+}
+
+/// A backup being written: add its parts, then [`finish`](Self::finish).
+/// Dropped unfinished, it leaves the archive as it was.
+pub struct NewVersion<'a> {
+    archive: &'a mut Archive,
+    compression: Compression,
+    base: Option<Version>,
+    time: u64,
+    time_ns: u64,
+    start: u64,
+    pos: u64,
+    parts: Vec<Part>,
+    any_shared: bool,
+    /// The first part's options (block size, ignore rules); errors of all.
+    first: Option<ImageOptions>,
+}
+
+impl NewVersion<'_> {
+    /// Read one part from `reader` (offsets 0 to `opts.total_bytes`) and
+    /// add it. `disk` is the id of the disk it is on, or empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add<R: Read + Seek>(
+        &mut self,
+        kind: PartKind,
+        disk: &str,
+        reader: &mut R,
+        bitmap: Option<&ClusterBitmap>,
+        excluded: &[(u64, u64)],
+        opts: &ImageOptions,
+        progress: &mut dyn FnMut(&ImageProgress),
+    ) -> Result<ImageStats> {
+        let a = &mut *self.archive;
+        let block_size = self.first.as_ref().map_or(opts.block_size.max(4096), |f| f.block_size);
+        let mut part = Part {
+            kind,
+            disk: disk.to_string(),
+            partition: opts.partition.clone(),
+            vss: opts.vss,
+            total_bytes: opts.total_bytes,
+            ..Default::default()
+        };
+        let base = self.base.as_ref().filter(|v| v.block_size == block_size).and_then(|v| {
+            v.parts.iter().position(|p| p.same_as(&part)).map(|i| (v.id, i))
+        });
+        let prev: HashMap<u64, Block> = match base {
+            Some((id, i)) => {
+                self.any_shared = true;
+                a.part_blocks(id, i)?.into_iter().map(|b| (b.offset, b)).collect()
+            }
+            None => HashMap::new(),
+        };
+        let mut stats = ImageStats {
+            total_bytes: opts.total_bytes,
+            excluded_files: opts.excluded_files,
+            errors: opts.errors.len() as u64,
+            ..Default::default()
+        };
+        let excluded = merge_ranges(excluded.to_vec());
+        let start = self.pos;
+        let mut opts = opts.clone();
+        opts.block_size = block_size;
+        let mut w = Writer::start(&a.file, &a.path, start, self.compression, prev)?;
+        scan_blocks(reader, bitmap, &excluded, &opts, &mut stats, progress, &mut |offset, data| {
+            w.push(offset, data.to_vec())?;
+            Ok(w.written())
+        })?;
+        let (blocks, new_blocks, mut end) = w.finish()?;
+        if !blocks.is_empty() {
+            let mut map = Vec::with_capacity(blocks.len() * ENTRY);
+            for b in &blocks {
+                b.encode(&mut map);
+            }
+            let map = object::encode(&map, Compression::Fast);
+            write_at(&a.file, &a.path, end, &map)?;
+            part.map_pos = end;
+            part.map_len = map.len() as u64;
+            end += map.len() as u64;
+        }
+        part.used_clusters_only = opts.used_clusters_only && bitmap.is_some();
+        part.unallocated_bytes = stats.unallocated_bytes;
+        part.excluded_bytes = stats.excluded_bytes;
+        part.zero_bytes = stats.zero_bytes;
+        part.excluded_files = stats.excluded_files;
+        part.blocks = blocks.len() as u64;
+        part.data_bytes = blocks.iter().map(|b| u64::from(b.length)).sum();
+        part.new_blocks = new_blocks;
+        part.zeros = std::mem::take(&mut stats.zeros);
+        self.pos = end;
+        stats.bytes_stored = end - start;
+        self.parts.push(part);
+        match self.first.as_mut() {
+            None => self.first = Some(opts),
+            Some(f) => f.errors.extend(opts.errors),
+        }
+        Ok(stats)
+    }
+
+    /// Bytes this backup has written so far.
+    pub fn written(&self) -> u64 {
+        self.pos - self.start
+    }
+
+    /// Commit the parts added as a new version, with the layouts of
+    /// `disks`.
+    pub fn finish(self, disks: Vec<DiskInfo>) -> Result<Version> {
+        let first = self.first.ok_or_else(|| Error::Invalid("the backup has nothing in it".into()))?;
+        let parts = self.parts;
+        let sum = |f: fn(&Part) -> u64| parts.iter().map(f).sum::<u64>();
+        let primary = parts.iter().position(|p| p.kind == PartKind::Volume).unwrap_or(0);
+        let (map_pos, map_len) = if parts.len() == 1 { (parts[0].map_pos, parts[0].map_len) } else { (0, 0) };
+        let a = self.archive;
+        let mut version = Version {
+            id: a.catalog.next_id,
+            full: !self.any_shared,
+            time: self.time,
+            time_ns: self.time_ns,
+            host: std::env::var("COMPUTERNAME").unwrap_or_default(),
+            vss: parts.iter().filter(|p| p.kind == PartKind::Volume).all(|p| p.vss),
+            partition: parts[primary].partition.clone(),
+            block_size: first.block_size,
+            total_bytes: sum(|p| p.total_bytes),
+            used_clusters_only: parts.iter().any(|p| p.used_clusters_only),
+            unallocated_bytes: sum(|p| p.unallocated_bytes),
+            excluded_bytes: sum(|p| p.excluded_bytes),
+            zero_bytes: sum(|p| p.zero_bytes),
+            excluded_files: sum(|p| p.excluded_files),
+            blocks: sum(|p| p.blocks),
+            data_bytes: sum(|p| p.data_bytes),
+            new_blocks: sum(|p| p.new_blocks),
+            added_bytes: 0,
+            ignore: first.ignore.clone(),
+            errors: first.errors.clone(),
+            parts,
+            disks,
+            map_pos,
+            map_len,
+        };
+        version.added_bytes = self.pos - self.start;
+        let mut catalog = a.catalog.clone();
+        catalog.next_id += 1;
+        catalog.versions.push(version.clone());
+        a.commit(self.pos, &[], catalog)?;
+        Ok(version)
     }
 }
 
