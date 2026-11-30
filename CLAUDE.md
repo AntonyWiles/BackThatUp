@@ -4,8 +4,10 @@
 
 Do all of these at the end of every task, without asking:
 
-1. **Build the release**: `. .\tools\env.ps1; cargo build --release`, then copy
-   `target\release\btu.exe` to `dist\btu.exe`.
+1. **Build the release**: `.\tools\release.ps1`. It builds and *moves* the
+   exe to `dist\btu.exe`, the only btu.exe there may be. Never copy it,
+   never run `cargo build --release` by itself (it leaves a second copy in
+   `target\release`), and never point anything at `target`.
 2. **Recovery ISO**: if the change touches anything the recovery environment
    runs (restore, disk/partition writing, the recovery GUI, the ISO builder,
    the archive format or reading), rebuild it:

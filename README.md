@@ -195,10 +195,12 @@ Then in each new shell:
 ```powershell
 . .\tools\env.ps1
 cargo test
-cargo build --release
+.\tools\release.ps1
 ```
 
-Output is a single `target\release\btu.exe` with no DLLs to ship alongside it.
+`tools\release.ps1` builds the release and moves it to `dist\btu.exe`, the
+one copy there is (nothing runs from `target`). It is a single file with no
+DLLs to ship alongside it.
 Its icon (`crates/app/assets/btu.ico`, drawn by `python tools/make-icon.py`) is
 built in by `crates/app/build.rs` with the toolchain's `llvm-windres`.
 

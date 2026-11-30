@@ -31,8 +31,8 @@ if ($Shell) {
     $command = $Shell
 } else {
     if (-not $BtuArgs) { throw 'Give a btu command or -Shell.' }
-    $exe = Join-Path $root 'target\release\btu.exe'
-    if (-not (Test-Path $exe)) { throw 'Build first: cargo build --release' }
+    $exe = Join-Path $root 'dist\btu.exe'
+    if (-not (Test-Path $exe)) { throw 'Build first: .\tools\release.ps1' }
     scp -q @opts $exe "${target}:/C:/backthatup/.work/btu.exe"
     if ($LASTEXITCODE -ne 0) { throw "scp failed ($LASTEXITCODE)" }
     $quoted = ($BtuArgs | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ' '

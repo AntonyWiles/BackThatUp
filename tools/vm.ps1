@@ -1,6 +1,6 @@
 # Run btu on the throwaway test VM over SSH.
 #
-#     .\tools\vm.ps1 drives              # copy target\release\btu.exe to the VM, run 'btu drives'
+#     .\tools\vm.ps1 drives              # copy dist\btu.exe to the VM, run 'btu drives'
 #     .\tools\vm.ps1 -Shell 'Get-Volume' # run an arbitrary PowerShell command on the VM
 #
 # The VM needs OpenSSH Server and this host's key in administrators_authorized_keys.
@@ -33,8 +33,8 @@ if ($Shell) {
     exit $LASTEXITCODE
 }
 
-$exe = Join-Path $root 'target\release\btu.exe'
-if (-not (Test-Path $exe)) { throw "Build first: cargo build --release" }
+$exe = Join-Path $root 'dist\btu.exe'
+if (-not (Test-Path $exe)) { throw "Build first: .\tools\release.ps1" }
 
 ssh @opts $target "New-Item -ItemType Directory -Force $remoteDir | Out-Null"
 scp -q @opts $exe "${target}:/$($remoteDir -replace '\\','/')/btu.exe"
