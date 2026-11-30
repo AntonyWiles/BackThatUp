@@ -384,6 +384,10 @@ pub struct Archive {
     header: Header,
     catalog: Catalog,
     writable: bool,
+    /// Opened from the older header slot because the newer one's catalog
+    /// was unreadable: keep what lies past `header.end` (it may still be
+    /// recovered by hand) and append after it instead of cutting it off.
+    fell_back: bool,
 }
 
 fn bad(path: &Path, why: impl std::fmt::Display) -> Error {
@@ -468,6 +472,7 @@ impl Archive {
                     versions: Vec::new(),
                 },
                 writable: true,
+                fell_back: false,
             });
         }
         Self::load(path, file, true)
@@ -479,35 +484,54 @@ impl Archive {
             return Err(bad(path, "not a BackThatUp backup file"));
         }
         let head = read_at(&file, path, 0, DATA_START)?;
-        let header = [&head[..SLOT as usize], &head[SLOT as usize..]]
+        let mut headers: Vec<Header> = [&head[..SLOT as usize], &head[SLOT as usize..]]
             .into_iter()
             .filter_map(Header::decode)
-            .max_by_key(|h| h.seq)
-            .ok_or_else(|| bad(path, "not a BackThatUp backup file"))?;
+            .collect();
+        if headers.is_empty() {
+            return Err(bad(path, "not a BackThatUp backup file"));
+        }
+        // Newest first. If the newest one's catalog can't be read (a drive
+        // that lost writes it said were saved), the older slot still names
+        // the catalog before it. The next commit overwrites the bad slot.
+        headers.sort_by_key(|h| std::cmp::Reverse(h.seq));
+        let mut first_err = None;
+        for (i, header) in headers.into_iter().enumerate() {
+            match Self::read_catalog(path, &file, len, &header) {
+                Ok(catalog) => {
+                    return Ok(Archive {
+                        path: path.to_path_buf(),
+                        file,
+                        header,
+                        catalog,
+                        writable,
+                        fell_back: i > 0,
+                    });
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        Err(first_err.expect("at least one header"))
+    }
+
+    fn read_catalog(path: &Path, file: &File, len: u64, header: &Header) -> Result<Catalog> {
         if header.end > len || header.catalog_pos + header.catalog_len > header.end {
             return Err(bad(path, "the file is shorter than its header says"));
         }
-        let catalog = if header.catalog_len == 0 {
-            Catalog {
+        if header.catalog_len == 0 {
+            return Ok(Catalog {
                 created: now_secs(),
                 next_id: 1,
                 versions: Vec::new(),
-            }
-        } else {
-            let obj = read_at(&file, path, header.catalog_pos, header.catalog_len)?;
-            let json = object::decode(&obj).map_err(|e| bad(path, format!("catalog: {e}")))?;
-            let mut c: Catalog =
-                serde_json::from_slice(&json).map_err(|e| bad(path, format!("catalog: {e}")))?;
-            c.versions.iter_mut().for_each(Version::upgrade);
-            c
-        };
-        Ok(Archive {
-            path: path.to_path_buf(),
-            file,
-            header,
-            catalog,
-            writable,
-        })
+            });
+        }
+        let obj = read_at(file, path, header.catalog_pos, header.catalog_len)?;
+        let json = object::decode(&obj).map_err(|e| bad(path, format!("catalog: {e}")))?;
+        let mut c: Catalog = serde_json::from_slice(&json).map_err(|e| bad(path, format!("catalog: {e}")))?;
+        c.versions.iter_mut().for_each(Version::upgrade);
+        Ok(c)
     }
 
     pub fn path(&self) -> &Path {
@@ -636,9 +660,7 @@ impl Archive {
             None => (now_secs(), now_ns()),
         };
         let base = if full { None } else { self.latest().cloned() };
-        // Drop whatever an interrupted backup left past the committed end.
-        let start = self.header.end;
-        self.file.set_len(start).ctx(&self.path)?;
+        let start = self.append_start()?;
         Ok(NewVersion {
             archive: self,
             compression,
@@ -674,12 +696,24 @@ impl Archive {
         self.file.sync_all().ctx(&self.path)?;
         self.header = header;
         self.catalog = catalog;
+        self.fell_back = false;
         Ok(())
     }
 
-    fn commit_catalog(&mut self, catalog: Catalog) -> Result<()> {
+    /// Where the next write goes. Normally the committed end, dropping
+    /// whatever an interrupted backup left past it; after a fallback to the
+    /// older header, the end of the file, so nothing is cut off.
+    fn append_start(&mut self) -> Result<u64> {
+        if self.fell_back {
+            return self.file.metadata().ctx(&self.path).map(|m| m.len());
+        }
         let end = self.header.end;
         self.file.set_len(end).ctx(&self.path)?;
+        Ok(end)
+    }
+
+    fn commit_catalog(&mut self, catalog: Catalog) -> Result<()> {
+        let end = self.append_start()?;
         self.commit(end, &[], catalog)
     }
 
@@ -1902,6 +1936,45 @@ mod tests {
         assert_eq!(v.id, 2);
         assert_eq!(read_all(&a, 2), d2);
         assert_eq!(fs::metadata(&p).unwrap().len(), a.file_bytes());
+    }
+
+    #[test]
+    fn unreadable_newest_catalog_falls_back_and_keeps_the_bytes() {
+        let t = TempDir::new("fallback");
+        let p = t.0.join("C.btu");
+        let mut a = Archive::open_for_backup(&p).unwrap();
+        let d1 = disk(8);
+        let mut d2 = d1.clone();
+        d2[10] ^= 0xFF;
+        backup(&mut a, &d1, false);
+        backup(&mut a, &d2, false);
+        let h = a.header;
+        drop(a);
+
+        // A drive that lost the newest catalog but kept the header naming it.
+        let f = OpenOptions::new().write(true).open(&p).unwrap();
+        write_at(&f, &p, h.catalog_pos, &vec![0xAA; h.catalog_len as usize]).unwrap();
+        drop(f);
+        let len = fs::metadata(&p).unwrap().len();
+
+        let a = Archive::open(&p).unwrap();
+        assert_eq!(a.versions().len(), 1);
+        assert_eq!(read_all(&a, 1), d1);
+        drop(a);
+
+        // The next backup appends after the unreadable bytes, not over them.
+        let mut a = Archive::open_for_backup(&p).unwrap();
+        let (v, _) = backup(&mut a, &d2, false);
+        assert_eq!(v.id, 2);
+        assert!(a.header.catalog_pos > len);
+        assert_eq!(&fs::read(&p).unwrap()[h.catalog_pos as usize..][..4], &[0xAA; 4]);
+        assert_eq!(fs::metadata(&p).unwrap().len(), a.file_bytes());
+        drop(a);
+        let a = Archive::open(&p).unwrap();
+        assert_eq!(a.versions().len(), 2);
+        assert_eq!(read_all(&a, 1), d1);
+        assert_eq!(read_all(&a, 2), d2);
+        assert!(a.verify(true, &mut |_, _| {}).unwrap().ok());
     }
 
     #[test]
