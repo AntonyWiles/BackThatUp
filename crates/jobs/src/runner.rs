@@ -724,9 +724,9 @@ pub fn back_up_plan(
     Ok((v, checked))
 }
 
-/// Verify a version just written: read every block it needs back from the
-/// backup disk (not the file cache), and read the sources again from the
-/// same shadow copies to check the stored data matches them.
+/// Verify a version just written: read the blocks it wrote back from the
+/// backup disk (not the file cache), and meanwhile read the sources again
+/// from the same shadow copies to check the stored data matches them.
 fn compare_with_source(
     archive: &Archive,
     v: &btu_core::archive::Version,
@@ -734,38 +734,53 @@ fn compare_with_source(
     all: u64,
     progress: &mut dyn FnMut(&str),
 ) -> Result<btu_core::archive::CompareReport, String> {
-    let mut r = btu_core::archive::CompareReport::default();
-    let mut before = 0u64;
-    for (i, o) in opened.iter_mut().enumerate() {
-        let mut part_total = 0;
-        let c = archive
-            .compare_part(v.id, i, &mut o.src, o.bitmap.as_ref(), &o.excluded, &o.opts, &mut |d, t| {
-                part_total = t;
-                let done = before + d;
-                let pct = if all > 0 { (done as f64 * 100.0 / all as f64).min(100.0) } else { 0.0 };
-                progress(&format!(
-                    "verify against source: {pct:.0}% ({} / {})",
-                    btu_core_human(done),
-                    btu_core_human(all)
-                ));
+    use std::sync::atomic::AtomicU64;
+    let file_done = AtomicU64::new(0);
+    let file_total = AtomicU64::new(0);
+    let pct = |d: u64, t: u64| if t > 0 { (d as f64 * 100.0 / t as f64).min(100.0) } else { 100.0 };
+    let file_pct = || pct(file_done.load(Ordering::Relaxed), file_total.load(Ordering::Relaxed));
+    std::thread::scope(|s| {
+        let reread = s.spawn(|| {
+            archive.reread_version(v.id, true, &mut |d, t| {
+                file_total.store(t, Ordering::Relaxed);
+                file_done.store(d, Ordering::Relaxed);
             })
-            .map_err(|e| format!("{}: {e}", o.name))?;
-        before += part_total;
-        // Read live (no shadow copy): Windows may write to it meanwhile
-        // (the BCD hive on the EFI partition), so a difference is a change.
-        r.add(if o.opts.vss { c } else { c.as_live(&o.name) });
-    }
-    let reread = archive
-        .reread_version(v.id, &mut |d, t| {
-            if d % 64 == 0 || d == t {
-                progress(&format!("verify backup file: {d} of {t} blocks"));
-            }
-        })
-        .map_err(|e| e.to_string())?;
-    let bytes = r.bytes;
-    r.add(reread);
-    r.bytes = bytes;
-    Ok(r)
+        });
+        let mut r = btu_core::archive::CompareReport::default();
+        let mut before = 0u64;
+        for (i, o) in opened.iter_mut().enumerate() {
+            let mut part_total = 0;
+            let c = archive
+                .compare_part(v.id, i, &mut o.src, o.bitmap.as_ref(), &o.excluded, &o.opts, &mut |d, t| {
+                    part_total = t;
+                    let done = before + d;
+                    progress(&format!(
+                        "verify: source {:.0}% ({} / {}), backup file {:.0}%",
+                        pct(done, all),
+                        btu_core_human(done),
+                        btu_core_human(all),
+                        file_pct()
+                    ));
+                })
+                .map_err(|e| format!("{}: {e}", o.name))?;
+            before += part_total;
+            // Read live (no shadow copy): Windows may write to it meanwhile
+            // (the BCD hive on the EFI partition), so a difference is a change.
+            r.add(if o.opts.vss { c } else { c.as_live(&o.name) });
+        }
+        while !reread.is_finished() {
+            progress(&format!("verify: source done, backup file {:.0}%", file_pct()));
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let reread = reread
+            .join()
+            .map_err(|_| "reading the backup file back crashed".to_string())?
+            .map_err(|e| e.to_string())?;
+        let bytes = r.bytes;
+        r.add(reread);
+        r.bytes = bytes;
+        Ok(r)
+    })
 }
 
 /// A short name for what a partition job backs up.

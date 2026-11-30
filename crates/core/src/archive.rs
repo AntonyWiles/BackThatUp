@@ -876,23 +876,10 @@ impl Archive {
         if full {
             let mut list: Vec<Block> = unique.into_values().collect();
             list.sort_by_key(|b| b.pos);
-            let total = list.len() as u64;
-            let mut file = std::io::BufReader::with_capacity(IO_BUF, &self.file);
-            let mut at = u64::MAX;
-            for (i, b) in list.iter().enumerate() {
-                if at != b.pos {
-                    file.seek(SeekFrom::Start(b.pos)).ctx(&self.path)?;
-                }
-                let mut obj = vec![0u8; b.stored as usize];
-                let ok = file.read_exact(&mut obj).is_ok();
-                at = if ok { b.pos + u64::from(b.stored) } else { u64::MAX };
-                if let Err(e) = check_block(ok, &obj, b) {
-                    r.damaged += 1;
-                    if r.problems.len() < 20 {
-                        r.problems.push(format!("block at partition offset {:#x}: {e}", b.offset));
-                    }
-                }
-                progress(i as u64 + 1, total);
+            let bad = check_stored(&self.path, &list, progress)?;
+            r.damaged = bad.len() as u64;
+            for (b, e) in bad.iter().take(20) {
+                r.problems.push(format!("block at partition offset {:#x}: {e}", b.offset));
             }
         }
         Ok(r)
@@ -922,33 +909,56 @@ impl Archive {
         let mut r = CompareReport::default();
         let mut seen: HashSet<u64> = HashSet::with_capacity(map.len());
         let mut stats = ImageStats::default();
-        let mut problems = Vec::new();
-        let mut bad = 0u64;
-        scan_blocks(
-            reader,
-            bitmap,
-            &excluded,
-            &opts,
-            &mut stats,
-            &mut |p| progress(p.done, p.data_total),
-            &mut |offset, data| {
-                seen.insert(offset);
-                let ok = map
-                    .get(&offset)
-                    .is_some_and(|b| b.length as usize == data.len() && blake3::hash(data).as_bytes() == &b.hash);
-                if !ok {
-                    bad += 1;
-                    if problems.len() < 20 {
-                        problems.push(format!("{name}: data at {offset:#x} differs from the source"));
+        // This thread reads the source; workers hash what it read.
+        let n = workers();
+        let (tx, rx) = sync_channel::<(u64, Vec<u8>)>(n * 2);
+        let rx = Mutex::new(rx);
+        let differs: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..n {
+                s.spawn(|| {
+                    loop {
+                        let Ok((offset, data)) = rx.lock().expect("compare queue").recv() else { break };
+                        let ok = map.get(&offset).is_some_and(|b| {
+                            b.length as usize == data.len() && blake3::hash(&data).as_bytes() == &b.hash
+                        });
+                        if !ok {
+                            differs.lock().expect("compare results").push(offset);
+                        }
                     }
-                }
-                Ok(0)
-            },
-        )?;
-        for b in map.values().filter(|b| !seen.contains(&b.offset)) {
+                });
+            }
+            let scanned = scan_blocks(
+                reader,
+                bitmap,
+                &excluded,
+                &opts,
+                &mut stats,
+                &mut |p| progress(p.done, p.data_total),
+                &mut |offset, data| {
+                    seen.insert(offset);
+                    tx.send((offset, data.to_vec()))
+                        .map_err(|_| Error::Invalid("the compare workers stopped".into()))?;
+                    Ok(0)
+                },
+            );
+            drop(tx);
+            scanned
+        })?;
+        let mut differs = differs.into_inner().expect("compare results");
+        differs.sort_unstable();
+        let mut bad = differs.len() as u64;
+        let mut problems: Vec<String> = differs
+            .iter()
+            .take(20)
+            .map(|o| format!("{name}: data at {o:#x} differs from the source"))
+            .collect();
+        let mut empty: Vec<u64> = map.values().filter(|b| !seen.contains(&b.offset)).map(|b| b.offset).collect();
+        empty.sort_unstable();
+        for o in empty {
             bad += 1;
             if problems.len() < 20 {
-                problems.push(format!("{name}: data at {:#x} is empty on the source", b.offset));
+                problems.push(format!("{name}: data at {o:#x} is empty on the source"));
             }
         }
         r.blocks = seen.len() as u64;
@@ -958,10 +968,17 @@ impl Archive {
         Ok(r)
     }
 
-    /// Read every block version `id` needs from the disk, bypassing the
-    /// Windows file cache, and check each against its hash. `progress`
-    /// gets blocks done and the total.
-    pub fn reread_version(&self, id: u32, progress: &mut dyn FnMut(u64, u64)) -> Result<CompareReport> {
+    /// Read the blocks of version `id` from the disk, bypassing the
+    /// Windows file cache, and check each against its hash. With
+    /// `only_new`, just the blocks it wrote, not the ones it shares with
+    /// the version before it (checked when that one was written).
+    /// `progress` gets blocks done and the total.
+    pub fn reread_version(
+        &self,
+        id: u32,
+        only_new: bool,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<CompareReport> {
         let v = self.version(id)?;
         let mut unique: HashMap<u64, Block> = HashMap::new();
         for i in 0..v.parts.len() {
@@ -969,13 +986,72 @@ impl Archive {
                 unique.entry(b.pos).or_insert(b);
             }
         }
+        // A version shares blocks only with the one that was latest when
+        // it began: the one before it.
+        let before = self.catalog.versions.iter().take_while(|p| p.id != id).last();
+        if let Some(p) = before.filter(|_| only_new && !v.full) {
+            for i in 0..p.parts.len() {
+                for b in self.part_blocks(p.id, i)? {
+                    unique.remove(&b.pos);
+                }
+            }
+        }
         let mut list: Vec<Block> = unique.into_values().collect();
         list.sort_by_key(|b| b.pos);
-        let mut src = Uncached::open(&self.path)?;
-        let mut r = CompareReport::default();
-        let total = list.len() as u64;
+        let bad = check_stored(&self.path, &list, progress)?;
+        Ok(CompareReport {
+            blocks: list.len() as u64,
+            bytes: list.iter().map(|b| u64::from(b.stored)).sum(),
+            different: bad.len() as u64,
+            problems: bad
+                .iter()
+                .take(20)
+                .map(|(b, e)| format!("stored block for {:#x}: {e}", b.offset))
+                .collect(),
+            ..Default::default()
+        })
+    }
+}
+
+/// Compression and hashing threads: every core but one, which reads.
+fn workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .saturating_sub(1)
+        .clamp(1, 16)
+}
+
+/// Read `list` (sorted by position) off the disk in large uncached reads
+/// on this thread, while workers decompress and re-hash each block.
+/// Returns the blocks that failed, by partition offset. `progress` gets
+/// blocks checked and the total.
+fn check_stored(
+    path: &Path,
+    list: &[Block],
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<Vec<(Block, String)>> {
+    let mut src = Uncached::open(path)?;
+    let total = list.len() as u64;
+    let n = workers();
+    let (tx, rx) = sync_channel::<(Block, Option<Vec<u8>>)>(n * 8);
+    let rx = Mutex::new(rx);
+    let bad: Mutex<Vec<(Block, String)>> = Mutex::new(Vec::new());
+    let done = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..n {
+            s.spawn(|| {
+                loop {
+                    let Ok((b, obj)) = rx.lock().expect("check queue").recv() else { break };
+                    if let Err(e) = check_block(obj.is_some(), obj.as_deref().unwrap_or(&[]), &b) {
+                        bad.lock().expect("check results").push((b, e));
+                    }
+                    done.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
         let mut i = 0;
-        while i < list.len() {
+        'read: while i < list.len() {
             let start = list[i].pos & !(SECTOR - 1);
             // Take in the following blocks while they fit in one read.
             let mut j = i + 1;
@@ -987,22 +1063,21 @@ impl Archive {
             for b in &list[i..j] {
                 let obj = got.as_ref().ok().and_then(|buf| {
                     let at = (b.pos - start) as usize;
-                    buf.get(at..at + b.stored as usize)
+                    buf.get(at..at + b.stored as usize).map(<[u8]>::to_vec)
                 });
-                if let Err(e) = check_block(obj.is_some(), obj.unwrap_or(&[]), b) {
-                    r.different += 1;
-                    if r.problems.len() < 20 {
-                        r.problems.push(format!("stored block for {:#x}: {e}", b.offset));
-                    }
+                if tx.send((*b, obj)).is_err() {
+                    break 'read;
                 }
-                r.blocks += 1;
-                r.bytes += u64::from(b.stored);
             }
             i = j;
-            progress(i as u64, total);
+            progress(done.load(Ordering::Relaxed), total);
         }
-        Ok(r)
-    }
+        drop(tx);
+    });
+    progress(total, total);
+    let mut bad = bad.into_inner().expect("check results");
+    bad.sort_by_key(|(b, _)| b.offset);
+    Ok(bad)
 }
 
 pub(crate) const SECTOR: u64 = 4096;
@@ -1480,11 +1555,7 @@ impl Writer {
         let mut own = file.try_clone().ctx(path)?;
         own.seek(SeekFrom::Start(start)).ctx(path)?;
         let out = BufWriter::with_capacity(IO_BUF, own);
-        let n = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .saturating_sub(1)
-            .clamp(1, 16);
+        let n = workers();
         let (tx, rx) = sync_channel::<Work>(n * 2);
         let (done_tx, done_rx) = sync_channel::<Packed>(n * 4);
         let rx = Arc::new(Mutex::new(rx));
@@ -1912,17 +1983,28 @@ mod tests {
         assert_eq!(r.different, 2, "{:?}", r.problems);
 
         // Every block version 2 needs, including the ones it shares.
-        let rr = a.reread_version(v2.id, &mut |_, _| {}).unwrap();
+        let rr = a.reread_version(v2.id, false, &mut |_, _| {}).unwrap();
         assert!(rr.ok(), "{:?}", rr.problems);
         assert_eq!(rr.blocks, 3);
+        // Only what version 2 wrote: the one block that changed.
+        let rr = a.reread_version(v2.id, true, &mut |_, _| {}).unwrap();
+        assert!(rr.ok(), "{:?}", rr.problems);
+        assert_eq!(rr.blocks, 1);
+        let full = a.reread_version(1, true, &mut |_, _| {}).unwrap();
+        assert_eq!(full.blocks, 3);
 
+        // Damage a block version 2 shares: a whole re-read and a full
+        // verify see it, a re-read of what version 2 wrote does not.
         let b = a.blocks(v2.id).unwrap()[2];
         drop(a);
         let f = OpenOptions::new().write(true).open(&p).unwrap();
         f.seek_write(&[0xAA; 4], b.pos + u64::from(b.stored) / 2).unwrap();
         drop(f);
         let a = Archive::open(&p).unwrap();
-        let rr = a.reread_version(v2.id, &mut |_, _| {}).unwrap();
+        let rr = a.reread_version(v2.id, false, &mut |_, _| {}).unwrap();
         assert_eq!(rr.different, 1, "{:?}", rr.problems);
+        assert!(a.reread_version(v2.id, true, &mut |_, _| {}).unwrap().ok());
+        let vr = a.verify(true, &mut |_, _| {}).unwrap();
+        assert_eq!(vr.damaged, 1, "{:?}", vr.problems);
     }
 }

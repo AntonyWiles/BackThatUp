@@ -133,3 +133,60 @@ fn image_write_speed() {
     drop(repo);
     let _ = std::fs::remove_dir_all(&dest);
 }
+
+/// A partition backup against its verify (read the source again while
+/// reading back what the backup wrote), full and incremental. Same
+/// environment variables as above.
+#[test]
+#[ignore]
+fn backup_verify_speed() {
+    use btu_core::archive::Archive;
+    let dest = PathBuf::from(std::env::var("BTU_BENCH_DEST").expect("set BTU_BENCH_DEST"));
+    let gib: u64 = std::env::var("BTU_BENCH_GIB").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+    let total = gib << 30;
+    let _ = std::fs::remove_dir_all(&dest);
+    std::fs::create_dir_all(&dest).unwrap();
+    let opts = ImageOptions {
+        partition: PartitionInfo {
+            mount: "B:\\".into(),
+            size: total,
+            ..Default::default()
+        },
+        total_bytes: total,
+        block_size: BLOCK as u32,
+        used_clusters_only: false,
+        vss: true,
+        taken_ns: None,
+        ignore: Ignore::new(),
+        excluded_files: 0,
+        excluded_paths: Vec::new(),
+        errors: Vec::new(),
+    };
+    let mut a = Archive::open_for_backup(&dest.join("B.btu")).unwrap();
+    for full in [true, false] {
+        let t = Instant::now();
+        let (v, _) = a
+            .backup(&mut Fake { len: total, pos: 0 }, None, &[], &opts, Compression::DEFAULT, full, &mut |_| {})
+            .unwrap();
+        let b_secs = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let a = &a;
+        let (c, r) = std::thread::scope(|s| {
+            let r = s.spawn(|| a.reread_version(v.id, true, &mut |_, _| {}).unwrap());
+            let c = a
+                .compare_part(v.id, 0, &mut Fake { len: total, pos: 0 }, None, &[], &opts, &mut |_, _| {})
+                .unwrap();
+            (c, r.join().unwrap())
+        });
+        let v_secs = t.elapsed().as_secs_f64();
+        assert!(c.ok() && r.ok());
+        println!(
+            "{}: backup {b_secs:.1}s, verify {v_secs:.1}s ({:.2}x; {} MB read back)",
+            if full { "full" } else { "incremental" },
+            v_secs / b_secs,
+            r.bytes / 1_000_000
+        );
+    }
+    drop(a);
+    let _ = std::fs::remove_dir_all(&dest);
+}
