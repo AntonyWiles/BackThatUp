@@ -1085,6 +1085,25 @@ fn shared_destinations_that_would_mix_are_refused() {
         c.check_destination(&plain_job("f", Kind::Folders, &[&y], &repo), None)
             .is_err()
     );
+    // A partition job's folder holds only its backup file.
+    let c = cfg(vec![plain_job("sys", Kind::Partition, &[&x], &t.0)]);
+    for j in [
+        plain_job("f", Kind::Folders, &[&y], &t.0.join("files")),
+        plain_job("m", Kind::Mirror, &[&y], &t.0.join("m")),
+        plain_job("v", Kind::Versioned, &[&y], &t.0.join("repo")),
+        plain_job("p2", Kind::Partition, &[&y], &t.0),
+    ] {
+        c.check_destination(&j, None).unwrap();
+    }
+    // Same backup file, or the file inside a folder another job owns.
+    let err = c
+        .check_destination(&plain_job("p3", Kind::Partition, &[&y], &t.0.join("sys.btu")), None)
+        .unwrap_err();
+    assert!(err.contains("already writes"), "{err}");
+    let err = c
+        .check_destination(&plain_job("m", Kind::Mirror, &[&y], &t.0), None)
+        .unwrap_err();
+    assert!(err.contains("backup file"), "{err}");
 }
 
 #[test]

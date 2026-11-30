@@ -485,9 +485,10 @@ impl Config {
     /// Refuse `job` (replacing the job named `replacing`, if any) when its
     /// destination would mix with another job's: the same folder, or one
     /// inside the other. Allowed: plain-folder jobs, whose versions carry
-    /// the job's name, in the same folder or inside one another; and
-    /// repository jobs sharing a repository, whose snapshots record their
-    /// source, unless both back up the same folder.
+    /// the job's name, in the same folder or inside one another; repository
+    /// jobs sharing a repository, whose snapshots record their source,
+    /// unless both back up the same folder; and anything next to or inside
+    /// a partition job's folder, which holds only its backup file.
     pub fn check_destination(&self, job: &Job, replacing: Option<&str>) -> Result<(), String> {
         let d = Path::new(&job.destination);
         for o in &self.jobs {
@@ -495,6 +496,31 @@ impl Config {
                 continue;
             }
             let od = Path::new(&o.destination);
+            // A partition job touches only its backup file; it clashes only
+            // with that file, or with a job that owns the folder it sits in.
+            if job.kind == Kind::Partition || o.kind == Kind::Partition {
+                let (p, other) = if job.kind == Kind::Partition { (job, o) } else { (o, job) };
+                let file = p.backup_file();
+                if other.kind == Kind::Partition {
+                    if crate::fsutil::same(&file, &other.backup_file()) {
+                        return Err(format!(
+                            "job '{}' already writes {}",
+                            o.name,
+                            file.display()
+                        ));
+                    }
+                } else if other.kind != Kind::Folders
+                    && crate::fsutil::inside(&file, Path::new(&other.destination))
+                {
+                    return Err(format!(
+                        "the backup file {} is inside job '{}'s destination {}",
+                        file.display(),
+                        other.name,
+                        other.destination
+                    ));
+                }
+                continue;
+            }
             if crate::fsutil::same(d, od) {
                 if job.kind == Kind::Folders && o.kind == Kind::Folders {
                     continue;
