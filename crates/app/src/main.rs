@@ -163,6 +163,13 @@ JOBS (saved backups that can run by themselves):
     job enable <name> | job disable <name>
     run <name> | run --due | run --all
                                     Run a job now / every job that is due / all
+    destination <name> [--check | --full-check | --delete ID,ID | --reclaim]
+                                    A job's destination: reachable, free space, the
+                                    backup file(s), every version and the last checks.
+                                    --check: everything is there and readable;
+                                    --full-check: every byte re-read; --delete:
+                                    remove those versions (IDs as listed);
+                                    --reclaim: give back the space deleted versions left
     mirror <source> <dest> [options]
                                     One-off mirror without saving a job
         --exclude P, --exclude-file F, --max-size SIZE   as for backup
@@ -340,6 +347,8 @@ fn main() -> ExitCode {
         "job" => cmd_job(&store, rest),
         "skip" => cmd_skip(&store, rest),
         "run" => Args::parse(rest, &[], &["--due", "--all", "--progress"]).and_then(|a| cmd_run(&store, &a)),
+        "destination" => Args::parse(rest, &["--delete"], &["--check", "--full-check", "--reclaim"])
+            .and_then(|a| cmd_destination(&store, &a)),
         "mirror" => Args::parse(
             rest,
             &["--exclude", "--exclude-file", "--max-size"],
@@ -2018,6 +2027,115 @@ fn cmd_skip(store: &Store, rest: &[String]) -> Result<(), String> {
     skip.validate()?;
     store.save(&cfg)?;
     println!("Saved the shared skip list in {}", store.config_path.display());
+    Ok(())
+}
+
+fn cmd_destination(store: &Store, a: &Args) -> Result<(), String> {
+    use btu_jobs::dest;
+    let p = a.positional(1, 0, "destination <name> [--check | --full-check | --delete ID,ID | --reclaim]")?;
+    let cfg = store.load()?;
+    let job = cfg
+        .jobs
+        .into_iter()
+        .find(|j| j.name.eq_ignore_ascii_case(&p[0]))
+        .ok_or_else(|| format!("no job called '{}'", p[0]))?;
+    let mut progress = |m: String| eprint!("\r{m}          ");
+    if a.flag("--check") || a.flag("--full-check") {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let r = dest::check(store, &job, a.flag("--full-check"), &cancel, &mut progress);
+        eprintln!();
+        let m = r?;
+        println!("Check OK: {m}");
+        return Ok(());
+    }
+    if let Some(ids) = a.opt("--delete") {
+        let ids: Vec<String> = ids.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        // A snapshot id may be given by its first characters, as listed.
+        let full: Vec<String> = if job.kind == btu_jobs::Kind::Versioned {
+            let items = dest::inspect(&job).items;
+            ids.iter()
+                .map(|i| {
+                    let m: Vec<_> = items.iter().filter(|x| x.id.starts_with(i.as_str())).collect();
+                    match m.as_slice() {
+                        [one] => Ok(one.id.clone()),
+                        [] => Err(format!("no snapshot {i}")),
+                        _ => Err(format!("{i} matches more than one snapshot")),
+                    }
+                })
+                .collect::<Result<_, _>>()?
+        } else {
+            ids
+        };
+        println!("{}", dest::delete(&job, &full)?);
+        return Ok(());
+    }
+    if a.flag("--reclaim") {
+        let r = dest::reclaim(&job, &mut progress);
+        eprintln!();
+        println!("{}", r?);
+        return Ok(());
+    }
+    let d = dest::inspect(&job);
+    println!("{}  ({})", job.name, job.kind.as_str());
+    println!(
+        "Destination  {}  {}{}",
+        d.destination,
+        if d.reachable { "reachable" } else { "NOT REACHABLE" },
+        if d.network { ", network" } else { "" }
+    );
+    if let Some((free, total)) = d.space {
+        println!("Space        {} free of {}", human_bytes(free), human_bytes(total));
+    }
+    for f in &d.files {
+        println!(
+            "{:<12} {}{}{}",
+            if f.dir { "Folder" } else { "File" },
+            f.path.display(),
+            if !f.exists { "  MISSING".to_string() } else { f.bytes.map(|b| format!("  {}", human_bytes(b))).unwrap_or_default() },
+            f.modified.map(|t| format!("  modified {}", time::format(t))).unwrap_or_default()
+        );
+    }
+    if let Some(s) = d.stored {
+        println!("Stored       {}", human_bytes(s));
+    }
+    if let Some(u) = d.unused.filter(|&u| u > 0) {
+        println!("Reclaimable  {}", human_bytes(u));
+    }
+    if let Some(p) = &d.problem {
+        println!("Problem      {p}");
+    }
+    let st = store.load_state();
+    let c = st.checks_of(&job.name);
+    for (word, r) in [("Quick check", &c.quick), ("Full check", &c.full), ("Vs. source", &c.source)] {
+        match r {
+            Some(r) => println!(
+                "{word:<12} {}  {}  {}",
+                if r.ok { "OK    " } else { "FAILED" },
+                time::format(r.time),
+                r.summary
+            ),
+            None => println!("{word:<12} never"),
+        }
+    }
+    if d.others > 0 {
+        println!("Other jobs'  {} snapshots in this repository", d.others);
+    }
+    println!();
+    for i in d.items.iter().rev() {
+        println!(
+            "{:<14} {}  {:<14} {:>11} {:>11}  {}{}",
+            i.short(),
+            time::format(i.time),
+            i.kind.word(),
+            i.data.map(human_bytes).unwrap_or_default(),
+            i.added.map(|b| format!("+{}", human_bytes(b))).unwrap_or_default(),
+            i.holds,
+            if i.errors > 0 { format!("  ({} unreadable)", i.errors) } else { String::new() }
+        );
+    }
+    if d.items.is_empty() {
+        println!("No versions.");
+    }
     Ok(())
 }
 

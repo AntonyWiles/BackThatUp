@@ -9,6 +9,7 @@
 
 pub mod config;
 pub mod coverage;
+pub mod dest;
 pub mod diskmgmt;
 pub mod diskplan;
 pub mod folders;
@@ -23,7 +24,7 @@ pub mod typescan;
 pub mod watch;
 
 pub use config::{
-    Config, Conflict, Job, Kind, PARTITION_DEFAULT_EXCLUDES, Retention, RunRecord,
+    CheckKind, CheckRecord, Checks, Config, Conflict, Job, Kind, PARTITION_DEFAULT_EXCLUDES, Retention, RunRecord,
     SkipList, State, Store, Vss,
 };
 pub use runner::{next_run, on_battery};

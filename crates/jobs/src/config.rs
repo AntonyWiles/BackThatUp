@@ -626,6 +626,60 @@ pub struct State {
     /// When each job's repository last passed a full verify (Unix seconds).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_full_verify: BTreeMap<String, u64>,
+    /// The latest check of each kind on each job's destination.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checks: BTreeMap<String, Checks>,
+}
+
+impl State {
+    /// `job`'s latest checks. A full check from before each check was kept
+    /// shows from the time of the last full verify.
+    pub fn checks_of(&self, job: &str) -> Checks {
+        let mut c = self.checks.get(job).cloned().unwrap_or_default();
+        if c.full.is_none()
+            && let Some(&t) = self.last_full_verify.get(job)
+        {
+            c.full = Some(CheckRecord { time: t, ok: true, summary: String::new() });
+        }
+        if c.source.is_none()
+            && let Some(r) = self.last_ok.get(job)
+            && r.summary.contains("verified against the source")
+        {
+            c.source = Some(CheckRecord { time: r.finished, ok: true, summary: String::new() });
+        }
+        c
+    }
+}
+
+/// One check of a job's destination.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRecord {
+    /// Unix seconds, when it finished.
+    pub time: u64,
+    pub ok: bool,
+    pub summary: String,
+}
+
+/// The latest check of each kind on one job's destination.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checks {
+    /// Everything the backups need is there and readable (no data re-read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick: Option<CheckRecord>,
+    /// Every stored byte re-read and checked against its hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full: Option<CheckRecord>,
+    /// The newest backup read back and compared with the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<CheckRecord>,
+}
+
+/// Which kind of check, for [`Store::record_check`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckKind {
+    Quick,
+    Full,
+    Source,
 }
 
 /// Where the config, state and sync files live.
@@ -687,6 +741,27 @@ impl Store {
             st.last_ok.insert(job.to_string(), rec.clone());
         }
         st.last.insert(job.to_string(), rec);
+        write_json(&self.state_path(), &st)
+    }
+
+    /// Keep the outcome of a check of `job`'s destination. A full check that
+    /// passed also counts as the last full verify.
+    pub fn record_check(&self, job: &str, kind: CheckKind, ok: bool, summary: &str) -> Result<(), String> {
+        let mut st = self.load_state();
+        let rec = CheckRecord {
+            time: crate::runner::now(),
+            ok,
+            summary: summary.to_string(),
+        };
+        if kind == CheckKind::Full && ok {
+            st.last_full_verify.insert(job.to_string(), rec.time);
+        }
+        let c = st.checks.entry(job.to_string()).or_default();
+        match kind {
+            CheckKind::Quick => c.quick = Some(rec),
+            CheckKind::Full => c.full = Some(rec),
+            CheckKind::Source => c.source = Some(rec),
+        }
         write_json(&self.state_path(), &st)
     }
 

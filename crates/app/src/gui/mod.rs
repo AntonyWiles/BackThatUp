@@ -3,6 +3,7 @@
 
 mod api;
 mod archive_view;
+mod backups;
 mod calendar;
 mod clean;
 mod commander;
@@ -98,6 +99,7 @@ enum Tab {
     Skip,
     Schedule,
     Restore,
+    Destinations,
     Map,
     Clean,
     Log,
@@ -154,6 +156,7 @@ pub struct App {
     editor: Option<editor::Editor>,
     picker: Option<picker::Picker>,
     restore: restore::View,
+    backups: backups::View,
     map: map::View,
     clean: clean::View,
     log_repo: String,
@@ -235,6 +238,7 @@ impl App {
             editor: None,
             picker: None,
             restore: restore::View::default(),
+            backups: backups::View::default(),
             map: map::View::default(),
             clean: clean::View::default(),
             log_repo: String::new(),
@@ -378,6 +382,7 @@ impl App {
         if let Some(w) = self.restore.archive.as_mut().and_then(|a| a.whole.as_mut()) {
             w.reread();
         }
+        self.backups.dirty = true;
         self.reload();
     }
 
@@ -683,6 +688,7 @@ impl App {
             Tab::Skip => skiplist::show(self, ui, &ctx),
             Tab::Schedule => calendar::show(self, ui, &ctx),
             Tab::Restore => restore::show(self, ui, &ctx),
+            Tab::Destinations => backups::show(self, ui, &ctx),
             Tab::Map => map::show(self, ui, &ctx),
             Tab::Clean => clean::show(self, ui, &ctx),
             Tab::Log => self.log_tab(ui, &ctx),
@@ -721,6 +727,7 @@ impl App {
                     (Tab::Skip, icon::BLOCK, "Shared exclusions"),
                     (Tab::Schedule, icon::CALENDAR, "Schedule"),
                     (Tab::Restore, icon::HISTORY, "Restore"),
+                    (Tab::Destinations, icon::DRIVE, "Destinations"),
                     (Tab::Map, icon::LAYERS, "PC map"),
                     (Tab::Clean, icon::BROOM, "Cleanup"),
                     (Tab::Log, icon::LIST, "Log"),

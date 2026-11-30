@@ -353,6 +353,25 @@ pub fn prune_undo(root: &Path, days: u32, now: u64) -> (u64, Vec<String>) {
     (removed, errors)
 }
 
+/// The `.btu-deleted\<time>` folders under `root`: name, when (Unix
+/// seconds) and path, oldest first.
+pub fn undo_folders(root: &Path) -> Vec<(String, u64, PathBuf)> {
+    let Ok(rd) = fs::read_dir(root.join(fsutil::RESERVED[0])) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, u64, PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let t = fsutil::local_to_unix(&undo_stamp(&name)?)?;
+            Some((name, t, e.path()))
+        })
+        .collect();
+    out.sort_by_key(|x| x.1);
+    out
+}
+
 /// The local time in a `.btu-deleted` folder name (`YYYYMMDD_HHMMSS`, see
 /// [`trash_dir`]).
 fn undo_stamp(name: &str) -> Option<btu_core::time::Local> {

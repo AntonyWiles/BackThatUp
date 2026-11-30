@@ -51,6 +51,16 @@ no installer, no background bloat.
   the backup disk, bypassing the Windows file cache. For a versioned job,
   every file of the new snapshot is restored in memory and compared with the
   original. A difference fails the run.
+- **Destinations** page: every job's destination, whether it can be
+  reached (and if it is a network share), free space, the backup file or
+  folder itself with its size and date, every version kept there (full or
+  incremental, data, what it added, what it holds), and the last quick
+  check, full check and comparison with the source, with their result.
+  Check or full check it there, tick versions and delete them (a second
+  click confirms), and reclaim the space deleted partition backups leave
+  in their file. For mirror, update and sync jobs the versions are the
+  `.btu-deleted` folders of replaced files. Every check, from a run or by
+  hand, is kept in `state.json`.
 - **Test restore**: restore a random sample to a scratch folder and compare
   byte-for-byte with the original, automatically.
 - **Full machine restore**: boot from recovery media, point at the image, put
@@ -358,6 +368,9 @@ btu job add pc --kind versioned --source C:\Users --dest E:\Backups\repo ^
 btu job add laptop --kind versioned --source C:\Users\me --dest E:\Backups\repo ^
     --schedule "every 1h mon-fri 08:00-18:00" --skip-on-battery
 btu job list                            jobs, schedules, next run, last good run, failures
+btu destination docs                    where docs' backups are: reachable, free space, the
+                                        backup file(s), every version, the last checks
+btu destination docs --check | --full-check | --delete ID,ID | --reclaim
 btu run docs | btu run --due | btu run --all
 btu agent                               keep running; start jobs on schedule and on change
 ```

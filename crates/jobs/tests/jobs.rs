@@ -1378,3 +1378,144 @@ fn partition_job_validation_and_options() {
     j.full_every = 1;
     assert!(btu_jobs::runner::full_due(&j, &[v(true)]));
 }
+
+/// A small partition-like image: `blocks` 64 KiB blocks, `seed` changing
+/// every other one.
+fn image(blocks: usize, seed: u8) -> Vec<u8> {
+    let bs = 64 * 1024;
+    let mut d = vec![0u8; blocks * bs];
+    for (i, b) in d.iter_mut().enumerate() {
+        if (i / bs) % 2 == 0 {
+            *b = ((i % 251) as u8).wrapping_add(seed * ((i / bs) as u8 % 3));
+        }
+    }
+    d
+}
+
+fn add_version(path: &Path, data: &[u8], full: bool) {
+    use btu_core::archive::Archive;
+    let mut a = Archive::open_for_backup(path).unwrap();
+    let o = btu_core::partition::ImageOptions {
+        partition: btu_core::PartitionInfo { mount: "X:\\".into(), size: data.len() as u64, ..Default::default() },
+        total_bytes: data.len() as u64,
+        block_size: 64 * 1024,
+        used_clusters_only: false,
+        vss: true,
+        taken_ns: None,
+        ignore: Ignore::new(),
+        excluded_files: 0,
+        excluded_paths: Vec::new(),
+        errors: Vec::new(),
+    };
+    a.backup(&mut std::io::Cursor::new(data), None, &[], &o, btu_core::Compression::Fast, full, &mut |_| {})
+        .unwrap();
+}
+
+#[test]
+fn destinations_show_check_and_delete_versions() {
+    use btu_jobs::dest::{self, ItemKind};
+    let t = TempDir::new("dest");
+    let store = Store::new(Some(t.0.join("cfg/config.json")));
+    let no = std::sync::atomic::AtomicBool::new(false);
+    let src = t.0.join("src");
+    write(&src.join("a.txt"), "one");
+
+    // Partition backup: a full and two incrementals in one file.
+    let p = plain_job("pc", Kind::Partition, &[&src], &t.0.join("backups"));
+    fs::create_dir_all(t.0.join("backups")).unwrap();
+    let file = p.backup_file();
+    add_version(&file, &image(16, 0), true);
+    add_version(&file, &image(16, 1), false);
+    add_version(&file, &image(16, 2), false);
+    let d = dest::inspect(&p);
+    assert!(d.reachable && d.problem.is_none(), "{:?}", d.problem);
+    assert!(d.files[0].exists && d.files[0].bytes == Some(fs::metadata(&file).unwrap().len()));
+    let kinds: Vec<_> = d.items.iter().map(|i| i.kind).collect();
+    assert_eq!(kinds, [ItemKind::Full, ItemKind::Incremental, ItemKind::Incremental]);
+    // Only the catalogs the later backups replaced.
+    let leftover = d.unused.unwrap();
+    assert!(leftover < 4096);
+    assert!(dest::check(&store, &p, false, &no, &mut |_| {}).is_ok());
+    assert!(dest::check(&store, &p, true, &no, &mut |_| {}).is_ok());
+    let c = store.load_state().checks_of("pc");
+    assert!(c.quick.unwrap().ok && c.full.unwrap().ok && c.source.is_none());
+    // Dropping the full leaves the incrementals whole.
+    dest::delete(&p, &["1".into()]).unwrap();
+    let d = dest::inspect(&p);
+    assert_eq!(d.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["2", "3"]);
+    assert!(d.unused.unwrap() > leftover + 1024, "the full's own blocks are unused");
+    let before = fs::metadata(&file).unwrap().len();
+    dest::reclaim(&p, &mut |_| {}).unwrap();
+    assert!(fs::metadata(&file).unwrap().len() < before);
+    assert_eq!(dest::inspect(&p).unused, Some(0));
+    {
+        use std::io::Read;
+        let a = btu_core::archive::Archive::open(&file).unwrap();
+        for (id, seed) in [(2, 1), (3, 2)] {
+            let mut out = Vec::new();
+            a.reader(id).unwrap().read_to_end(&mut out).unwrap();
+            assert!(out == image(16, seed), "version {id} reads back");
+        }
+    }
+    // Damage shows as a failed check, and is kept as one.
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = fs::OpenOptions::new().write(true).open(&file).unwrap();
+        f.seek(SeekFrom::Start(8192 + 100)).unwrap();
+        f.write_all(&[0xAB; 64]).unwrap();
+    }
+    assert!(dest::check(&store, &p, true, &no, &mut |_| {}).is_err());
+    assert!(!store.load_state().checks_of("pc").full.unwrap().ok);
+
+    // A repository: two snapshots, one deleted.
+    let v = plain_job("docs", Kind::Versioned, &[&src], &t.0.join("repo"));
+    for i in 0..2 {
+        write(&src.join("a.txt"), &format!("v{i}"));
+        let rec = runner::run_job(&store, &v, &mut |_| {});
+        assert!(rec.ok, "{}", rec.summary);
+    }
+    let d = dest::inspect(&v);
+    assert_eq!(d.items.len(), 2);
+    assert!(d.items.iter().all(|i| i.kind == ItemKind::Snapshot && i.files == Some(1)));
+    assert!(dest::check(&store, &v, false, &no, &mut |_| {}).is_ok());
+    dest::delete(&v, &[d.items[0].id.clone()]).unwrap();
+    assert_eq!(dest::inspect(&v).items.len(), 1);
+
+    // Plain folders.
+    let f = plain_job("plain", Kind::Folders, &[&src], &t.0.join("plain"));
+    for _ in 0..2 {
+        let rec = runner::run_job(&store, &f, &mut |_| {});
+        assert!(rec.ok, "{}", rec.summary);
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+    let d = dest::inspect(&f);
+    assert_eq!(d.items.len(), 2);
+    let m = dest::check(&store, &f, true, &no, &mut |_| {}).unwrap();
+    assert!(m.starts_with("2 versions, 2 files"), "{m}");
+    dest::delete(&f, &[d.items[0].id.clone()]).unwrap();
+    assert_eq!(dest::inspect(&f).items.len(), 1);
+
+    // A mirror's replaced files.
+    let mut mj = plain_job("copy", Kind::Mirror, &[&src], &t.0.join("copy"));
+    mj.check_copies = true;
+    runner::run_job(&store, &mj, &mut |_| {});
+    write_later(&src.join("a.txt"), "changed", 2);
+    let rec = runner::run_job(&store, &mj, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    assert!(store.load_state().checks_of("copy").source.unwrap().ok);
+    let d = dest::inspect(&mj);
+    assert_eq!(d.items.len(), 1);
+    assert_eq!((d.items[0].kind, d.items[0].files), (ItemKind::Undo, Some(1)));
+    dest::delete(&mj, &[d.items[0].id.clone()]).unwrap();
+    assert!(dest::inspect(&mj).items.is_empty());
+    assert!(!t.0.join("copy/.btu-deleted").exists());
+
+    // A destination on a drive that isn't there.
+    let gone = (b'D'..=b'Z')
+        .map(|c| format!("{}:\\", c as char))
+        .find(|r| !Path::new(r).exists())
+        .unwrap();
+    let u = plain_job("away", Kind::Mirror, &[&src], Path::new(&format!("{gone}backups")));
+    let d = dest::inspect(&u);
+    assert!(!d.reachable && d.problem.is_some());
+}

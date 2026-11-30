@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{App, Tab, archive_view, clean, commander, editor, job_health, map, menu, now_secs, restore};
+use super::{App, Tab, archive_view, backups, clean, commander, editor, job_health, map, menu, now_secs, restore};
 
 pub struct Request {
     body: Value,
@@ -204,7 +204,7 @@ fn toast_json(app: &App) -> Value {
 fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result<Value, String> {
     match cmd {
         "help" => Ok(json!([
-            "state", "tab tab=dashboard|jobs|skip|schedule|restore|map|clean|log|settings", "reload",
+            "state", "tab tab=dashboard|jobs|skip|schedule|restore|destinations|map|clean|log|settings", "reload",
             "settings_set always_admin=", "service action=install|uninstall|start|stop", "banner_close",
             "run_job name=", "run_all", "job_toggle name=",
             "editor_open [name=] [section=]", "editor_set <field>=... (name kind sources skip skip_types destination exclude max_size schedule watch catch_up skip_on_battery shared_skip section keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly keep_deleted undo_days conflict check_copies test_restore verify full_verify_days compression full_every image_all_sectors vss enabled folder picked show_hidden only_backed_up filter)", "files_pane",
@@ -218,6 +218,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "menu path= action=open|reveal|copy|map|skip|unskip", "menu job= action=run|edit|toggle|open_dest", "menu_items path=",
             "clean_scan", "clean_select id= on=", "clean_delete confirm=true",
             "log_show repo=", "agent on=",
+            "dest_select job=", "dest_pick ids=[...]", "dest_act act=read|check|full_check|delete|reclaim",
             "commander_open [path=]", "commander_rows", "commander_select paths=[...]",
             "commander_key key=up|down|pageup|pagedown|home|end|enter|backspace|back|all|escape|f5 [shift=]",
             "commander_act action=backup|new_job|add_to|exclude|include|run|edit|restore [job=] [paths=[...]]",
@@ -255,6 +256,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
                 "skip" => Tab::Skip,
                 "schedule" => Tab::Schedule,
                 "restore" => Tab::Restore,
+                "destinations" => Tab::Destinations,
                 "map" => Tab::Map,
                 "clean" => Tab::Clean,
                 "log" => Tab::Log,
@@ -582,6 +584,33 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             restore::verify_repo(app, ctx, repo, full);
             Ok(json!("check started (use wait)"))
         }
+        "dest_select" => {
+            let name = arg_str(body, "job")?;
+            let j = app.cfg.jobs.iter().find(|j| j.name.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no job called '{name}'"))?;
+            app.backups.selected = Some(j.name.clone());
+            app.backups.picked.clear();
+            app.backups.confirm = false;
+            Ok(json!(j.name))
+        }
+        "dest_pick" => {
+            let ids = body.get("ids").and_then(Value::as_array).ok_or("'ids' (a list) is required")?;
+            app.backups.picked = ids.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+            app.backups.confirm = false;
+            Ok(json!(app.backups.picked.len()))
+        }
+        "dest_act" => {
+            let name = app.backups.selected.clone().ok_or("no job selected")?;
+            let j = app.cfg.jobs.iter().find(|j| j.name == name).cloned().ok_or("no job selected")?;
+            let a = match arg_str(body, "act")? {
+                "read" => backups::Act::Read,
+                "check" => backups::Act::Check(false),
+                "full_check" => backups::Act::Check(true),
+                "delete" => backups::Act::Delete,
+                "reclaim" => backups::Act::Reclaim,
+                other => return Err(format!("unknown act '{other}' (read, check, full_check, delete, reclaim)")),
+            };
+            backups::act_on(app, ctx, &j, a).map(Value::from)
+        }
         "map_scan" => {
             app.map.root_path = arg_str(body, "path")?.to_string();
             app.tab = Tab::Map;
@@ -780,6 +809,7 @@ fn state(app: &App) -> Value {
         Tab::Skip => "skip",
         Tab::Schedule => "schedule",
         Tab::Restore => "restore",
+        Tab::Destinations => "destinations",
         Tab::Map => "map",
         Tab::Clean => "clean",
         Tab::Log => "log",
@@ -932,6 +962,7 @@ fn state(app: &App) -> Value {
         "verify_restore": app.prefs.settings.as_ref().map_or_else(|| crate::settings::Settings::load(&app.store).verify_restore, |s| s.verify_restore),
         "service": crate::service::status().map(|s| s.describe()),
         "restore": restore,
+        "destinations": backups::state_json(app),
         "map": map,
         "clean": clean,
         "log_chars": app.log_text.len(),

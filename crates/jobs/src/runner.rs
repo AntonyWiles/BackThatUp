@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 use btu_core::archive::Archive;
 use btu_core::{Compression, PartitionInfo, Repo, backup, forget, partition, testrestore, verify};
 
-use crate::config::{Job, Kind, RunRecord, State, Store, Vss};
+use crate::config::{CheckKind, Job, Kind, RunRecord, State, Store, Vss};
 use crate::watch::Watch;
 use crate::{folders, fsutil, mirror, sync};
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -327,15 +327,23 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                             ) {
                                 Ok(t) if t.ok() => {
                                     if job.compare_source {
-                                        parts.push(format!("{src}: verified against the source ({} files)", t.checked));
+                                        let m = format!("{src}: verified against the source ({} files)", t.checked);
+                                        let _ = store.record_check(&job.name, CheckKind::Source, true, &m);
+                                        parts.push(m);
                                     }
                                 }
-                                Ok(t) => failed.push(format!(
-                                    "{src}: {} failed for {} files: {}",
-                                    if job.compare_source { "verify against source" } else { "test restore" },
-                                    t.failures.len(),
-                                    t.failures.iter().take(5).cloned().collect::<Vec<_>>().join("; ")
-                                )),
+                                Ok(t) => {
+                                    let m = format!(
+                                        "{src}: {} failed for {} files: {}",
+                                        if job.compare_source { "verify against source" } else { "test restore" },
+                                        t.failures.len(),
+                                        t.failures.iter().take(5).cloned().collect::<Vec<_>>().join("; ")
+                                    );
+                                    if job.compare_source {
+                                        let _ = store.record_check(&job.name, CheckKind::Source, false, &m);
+                                    }
+                                    failed.push(m)
+                                }
                                 Err(e) => failed.push(format!("{src}: test restore: {e}")),
                             }
                         }
@@ -393,6 +401,9 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                 adopt: !shared_dest,
             };
             let s = folders::run(&job.name, &sources, dest, &opts, &mut |cur| progress(cur))?;
+            if job.check_copies {
+                record_copies(store, job, s.checked, &s.errors);
+            }
             Ok(Outcome::new(s.summary(), 0, &s.errors, "copied"))
         }
         Kind::Mirror | Kind::Update => {
@@ -410,6 +421,9 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                 &opts,
                 &mut |_, cur| progress(cur),
             )?;
+            if job.check_copies {
+                record_copies(store, job, s.checked, &s.errors);
+            }
             let mut summary = s.summary();
             prune_undo(job, &[dest], &mut summary, &mut s.errors);
             Ok(Outcome::new(summary, 0, &s.errors, "copied"))
@@ -436,7 +450,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
 /// A repository job's own snapshots: made on this computer from one of
 /// `sources`. Its retention rules leave the rest of a shared repository
 /// alone.
-fn own_snapshots(sources: &[String]) -> impl Fn(&btu_core::Snapshot) -> bool + '_ {
+pub(crate) fn own_snapshots(sources: &[String]) -> impl Fn(&btu_core::Snapshot) -> bool + '_ {
     let host = std::env::var("COMPUTERNAME").unwrap_or_default();
     move |s| {
         s.host.eq_ignore_ascii_case(&host)
@@ -844,16 +858,18 @@ fn run_partition(
     let mut failed = Vec::new();
     match compared {
         Some(c) if c.ok() => {
+            let m = format!("backup {} verified against the source ({})", v.id, btu_core_human(c.bytes));
+            let _ = store.record_check(&job.name, CheckKind::Source, true, &m);
             parts.push(format!("verified against the source ({})", btu_core_human(c.bytes)));
             if c.changed > 0 {
                 parts.push(c.changed_note());
             }
         }
-        Some(c) => failed.push(format!(
-            "verify FAILED: {} blocks differ: {}",
-            c.different,
-            c.problems.join("; ")
-        )),
+        Some(c) => {
+            let m = format!("verify FAILED: {} blocks differ: {}", c.different, c.problems.join("; "));
+            let _ = store.record_check(&job.name, CheckKind::Source, false, &format!("backup {}: {m}", v.id));
+            failed.push(m)
+        }
         None => {}
     }
 
@@ -889,16 +905,22 @@ fn run_partition(
             }
         }) {
             Ok(r) if r.ok() => {
+                let kind = if check_full { CheckKind::Full } else { CheckKind::Quick };
+                if let Err(e) = store.record_check(&job.name, kind, true, &crate::dest::archive_check_words(&r)) {
+                    progress(&format!("could not save the check time: {e}"));
+                }
                 if check_full {
-                    if let Err(e) = store.record_full_verify(&job.name, now()) {
-                        progress(&format!("could not save the check time: {e}"));
-                    }
                     parts.push(format!("full check OK ({} blocks re-read)", r.blocks));
                 } else {
                     parts.push("check OK".into());
                 }
             }
-            Ok(r) => failed.push(format!("check FAILED: {}", r.problems.join("; "))),
+            Ok(r) => {
+                let m = format!("check FAILED: {}", r.problems.join("; "));
+                let kind = if check_full { CheckKind::Full } else { CheckKind::Quick };
+                let _ = store.record_check(&job.name, kind, false, &m);
+                failed.push(m)
+            }
             Err(e) => failed.push(format!("check: {e}")),
         }
     }
@@ -958,6 +980,19 @@ fn restored_warning(src: &str, files: &[String]) -> String {
     )
 }
 
+/// Keep what reading the copies back after a plain-folder or mirror run
+/// found, as the job's check against the source.
+fn record_copies(store: &Store, job: &Job, checked: u64, errors: &[String]) {
+    let ok = errors.is_empty();
+    let m = if ok {
+        format!("{checked} copies read back, same as the source")
+    } else {
+        let first: Vec<_> = errors.iter().take(3).cloned().collect();
+        format!("{checked} copies read back; {} errors: {}", errors.len(), first.join("; "))
+    };
+    let _ = store.record_check(&job.name, CheckKind::Source, ok, &m);
+}
+
 /// Is a full verify due for `job`, given when it last passed one?
 pub fn full_verify_due(job: &Job, state: &State, now: u64) -> bool {
     job.full_verify_days > 0
@@ -987,6 +1022,8 @@ fn verify_after_run(
         }
     })
     .map_err(|e| format!("verify: {e}"))?;
+    let kind = if full { CheckKind::Full } else { CheckKind::Quick };
+    let _ = store.record_check(&job.name, kind, r.ok(), &crate::dest::repo_check_words(&r));
     if !r.ok() {
         let mut bad = Vec::new();
         if !r.missing.is_empty() {
@@ -1011,9 +1048,6 @@ fn verify_after_run(
         ));
     }
     if full {
-        if let Err(e) = store.record_full_verify(&job.name, now()) {
-            progress(&format!("could not save the verify time: {e}"));
-        }
         Ok(Some(format!("full verify OK ({} chunks re-read)", r.stored)))
     } else {
         Ok(Some("verify OK".into()))
