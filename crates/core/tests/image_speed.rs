@@ -110,6 +110,7 @@ fn image_write_speed() {
         taken_ns: None,
         ignore: Ignore::new(),
         excluded_files: 0,
+        excluded_paths: Vec::new(),
         errors: Vec::new(),
     };
     let t = Instant::now();

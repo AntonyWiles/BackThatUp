@@ -1204,6 +1204,7 @@ fn partition_job_editor_options_exclusions_and_image_restore() {
         taken_ns: Some(1_700_000_000_000_000_000),
         ignore: Ignore::new(),
         excluded_files: 0,
+        excluded_paths: Vec::new(),
         errors: Vec::new(),
     };
     let mut cursor = Cursor::new(&disk);
@@ -1257,6 +1258,7 @@ fn partition_backup_file_browses_and_restores_files() {
         taken_ns: None,
         ignore: Ignore::new(),
         excluded_files: 0,
+        excluded_paths: Vec::new(),
         errors: Vec::new(),
     };
     for _ in 0..2 {

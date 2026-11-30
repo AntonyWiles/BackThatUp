@@ -17,3 +17,7 @@ Do all of these at the end of every task, without asking:
 4. **Commit and push** to `main`.
 
 Keep everything inside `C:\backthatup`: scratch in `.work\`, outputs in `dist\`.
+
+Keep it clean: if a running `btu.exe` (or anything else) locks a file the
+build needs, kill that process. Never rename or move the locked file aside,
+and never leave leftover copies or stray files around; delete scratch when done.

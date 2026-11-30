@@ -252,12 +252,28 @@ systems) sector by sector. Gaps over 64 MiB are read only at their ends.
 Each partition is its own part of the backup, incremental against itself.
 
 Exclusions on a partition backup: the excluded files' clusters are stored
-as zeroes, and each volume keeps the rules it was backed up with. After a
-restore (whole disk, over a partition, or to a new one) the restored volume
-is walked with those rules and everything they match is deleted, so the
-excluded files and folders are gone, not left as empty files. A restore
-into a disk image file keeps them. Backups made before this kept no rules
-for a whole disk, so nothing is deleted when they are restored.
+as zeroes. What Windows needs to start is never excluded, whatever the
+rules say (`crates/core/src/protect.rs` has the list):
+
+- EFI, Recovery and BIOS System Reserved partitions are kept whole.
+- On a volume with a Windows install (a top-level folder holding
+  `System32\ntoskrnl.exe` and `System32\config`): the Windows folder, except
+  Temp, Logs, Panther, System32\LogFiles, System32\winevt\Logs, Prefetch,
+  SoftwareDistribution\Download, Minidump, MEMORY.DMP, LiveKernelReports,
+  WinSxS\Temp, CbsTemp and Installer\$PatchCache$; `bootmgr`, `BOOTNXT`,
+  `Boot\`, `Recovery\WindowsRE\`; the Windows parts of Program Files
+  (Defender, Common Files\System, ink, PowerShell modules, Microsoft
+  WindowsApps packages, EdgeWebView); ProgramData's AppRepository, ClipSVC,
+  Crypto and Defender Platform; each user's registry hives, DPAPI keys,
+  certificates and saved credentials; `Users\Default\`.
+- A file with more than one hard link is never zeroed (its clusters may
+  be a kept file's too).
+
+Everything else follows the rules. Each volume records the files it
+zeroed; after a restore (whole disk, over a partition, or to a new one)
+exactly those are deleted, so they are gone rather than left full of
+zeroes. A restore into a disk image file keeps them. Backups made before
+this recorded no such list, and nothing is deleted when they are restored.
 
 Restore disk puts it all back where it was: same partition table, disk GUID
 (or MBR signature), partition GUIDs and offsets, so the boot manager and

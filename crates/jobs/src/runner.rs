@@ -676,6 +676,7 @@ pub fn back_up_plan(
                         taken_ns: Some(taken_ns),
                         ignore: btu_core::Ignore::new(),
                         excluded_files: 0,
+                        excluded_paths: Vec::new(),
                         errors: Vec::new(),
                     },
                 });

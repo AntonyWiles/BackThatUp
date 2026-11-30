@@ -211,9 +211,9 @@ pub fn restore_to_new_partition(
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
     let a = Archive::open(path).map_err(|e| e.to_string())?;
-    let version = a.version(id).map_err(|e| e.to_string())?;
-    let rules = version.rules(part).clone();
-    let v = version
+    let v = a
+        .version(id)
+        .map_err(|e| e.to_string())?
         .parts
         .get(part)
         .cloned()
@@ -250,7 +250,7 @@ pub fn restore_to_new_partition(
             progress("growing the filesystem to fill the partition");
             partition::extend_filesystem(&vol).map_err(|e| e.to_string())?;
         }
-        let left = remove_excluded(&vol, &rules, progress);
+        let left = remove_zeroed(&vol, &v.zeroed_files, progress);
         if size < make {
             progress(&format!("shrinking to {}", btu_scan::human_bytes(size)));
             let shrunk = supported(disk, made.number).and_then(|(min, _)| {
@@ -299,7 +299,6 @@ pub fn restore_over_partition(
         return Err(format!("the backup file is on {root}; it can't be restored over itself"));
     }
     let a = Archive::open(path).map_err(|e| e.to_string())?;
-    let rules = a.version(id).map_err(|e| e.to_string())?.rules(part).clone();
     let mut src = a.part_reader(id, part).map_err(|e| e.to_string())?;
     write_all(&mut src, &root, progress)?;
     let target = btu_scan::partitions::inspect(&root);
@@ -307,7 +306,7 @@ pub fn restore_over_partition(
         progress("growing the filesystem to fill the partition");
         partition::extend_filesystem(&root).map_err(|e| e.to_string())?;
     }
-    let left = remove_excluded(&root, &rules, progress);
+    let left = remove_zeroed(&root, &src.part.zeroed_files, progress);
     Ok(with_note(root, left))
 }
 
@@ -367,7 +366,7 @@ pub fn restore_whole_disk(
     drop(t);
     drop(say);
     let v = a.version(id).map_err(|e| e.to_string())?;
-    let left = remove_excluded_on_disk(v, disk_id, target, progress);
+    let left = remove_zeroed_on_disk(v, disk_id, target, progress);
     Ok(with_note(format!("disk {target}"), left))
 }
 
@@ -398,29 +397,27 @@ pub fn restore_disk_to_image(
     Ok(out.display().to_string())
 }
 
-/// Delete what the backup left out from the restored volume at `root`:
-/// the backup zeroed their data but kept their entries. Returns what could
-/// not be removed, if anything.
-fn remove_excluded(root: &str, rules: &btu_core::Ignore, progress: &mut dyn FnMut(&str)) -> Option<String> {
-    if rules.is_empty() {
+/// Delete from the restored volume at `root` the excluded files whose
+/// data the backup stored as zeroes. Returns what could not be removed,
+/// if anything.
+fn remove_zeroed(root: &str, files: &[String], progress: &mut dyn FnMut(&str)) -> Option<String> {
+    if files.is_empty() {
         return None;
     }
     let dir = format!("{}\\", root.trim_end_matches('\\'));
-    progress(&format!("removing excluded files from {dir}"));
-    let r = partition::remove_excluded(Path::new(&dir), rules);
+    progress(&format!("removing {} excluded files from {dir}", files.len()));
+    let r = partition::remove_zeroed(Path::new(&dir), files);
     let first = r.errors.first()?;
     Some(format!("{dir}: {} excluded not removed ({first})", r.errors.len()))
 }
 
-/// [`remove_excluded`] on every volume of disk `disk_id` of `v`, just
+/// [`remove_zeroed`] on every volume of disk `disk_id` of `v`, just
 /// written to disk `target`: each found at its offset once Windows has
 /// mounted it.
-fn remove_excluded_on_disk(v: &Version, disk_id: &str, target: u32, progress: &mut dyn FnMut(&str)) -> Option<String> {
+fn remove_zeroed_on_disk(v: &Version, disk_id: &str, target: u32, progress: &mut dyn FnMut(&str)) -> Option<String> {
     let mut notes = Vec::new();
-    for i in 0..v.parts.len() {
-        let p = &v.parts[i];
-        let rules = v.rules(i);
-        if !p.disk.eq_ignore_ascii_case(disk_id) || rules.is_empty() {
+    for p in &v.parts {
+        if !p.disk.eq_ignore_ascii_case(disk_id) || p.zeroed_files.is_empty() {
             continue;
         }
         progress(&format!("waiting for {} to mount", p.name()));
@@ -433,7 +430,7 @@ fn remove_excluded_on_disk(v: &Version, disk_id: &str, target: u32, progress: &m
                 .find(|q| q.disk_number == Some(target) && q.offset == p.partition.offset && !q.filesystem.is_empty())
         });
         match found {
-            Some(q) => notes.extend(remove_excluded(&q.root, rules, progress)),
+            Some(q) => notes.extend(remove_zeroed(&q.root, &p.zeroed_files, progress)),
             None => notes.push(format!("{}: not mounted, excluded files not removed", p.name())),
         }
     }

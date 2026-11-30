@@ -48,6 +48,7 @@ fn backed_up(t: &TempDir, disk: &[u8]) -> Archive {
         taken_ns: None,
         ignore: Ignore::new(),
         excluded_files: 0,
+        excluded_paths: Vec::new(),
         errors: Vec::new(),
     };
     a.backup(&mut Cursor::new(disk), None, &[], &opts, Compression::Fast, false, &mut |_| {})
@@ -150,6 +151,7 @@ fn an_incremental_version_shows_its_own_files() {
         taken_ns: None,
         ignore: Ignore::new(),
         excluded_files: 0,
+        excluded_paths: Vec::new(),
         errors: Vec::new(),
     };
     let (v2, _) = a

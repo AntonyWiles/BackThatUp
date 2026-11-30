@@ -2807,6 +2807,7 @@ fn partition_image_cli_snapshots_ls_verify_test_restore_and_restore() {
         taken_ns: Some(T0 * 1_000_000_000),
         ignore: Ignore::new(),
         excluded_files: 0,
+        excluded_paths: Vec::new(),
         errors: Vec::new(),
     };
     let mut cursor = Cursor::new(&disk);

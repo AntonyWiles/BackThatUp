@@ -139,9 +139,14 @@ pub struct Part {
     /// were excluded). A restore that skips free space must zero these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zeros: Vec<(u64, u64)>,
-    /// What was left out of this volume: removed from it after a restore.
+    /// The rules this volume was backed up with.
     #[serde(default, skip_serializing_if = "Ignore::is_empty")]
     pub ignore: Ignore,
+    /// Excluded files whose data was stored as zeroes (`/` between names):
+    /// deleted from the volume after a restore. Empty in backups made
+    /// before this was kept; nothing is deleted then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zeroed_files: Vec<String>,
     #[serde(default)]
     map_pos: u64,
     #[serde(default)]
@@ -290,18 +295,6 @@ impl Version {
         self.volumes().get(n).copied().unwrap_or(0)
     }
 
-    /// The rules part `i` was backed up with. Backups made before parts
-    /// kept their rules only once, for the first volume.
-    pub fn rules(&self, i: usize) -> &Ignore {
-        static NONE: Ignore = Ignore::new();
-        match self.parts.get(i) {
-            Some(p) if p.kind != PartKind::Volume => &NONE,
-            Some(p) if !p.ignore.is_empty() => &p.ignore,
-            Some(p) if self.parts.iter().all(|q| q.ignore.is_empty()) && p.partition == self.partition => &self.ignore,
-            _ => &NONE,
-        }
-    }
-
     /// Indexes of the parts with a filesystem.
     pub fn volumes(&self) -> Vec<usize> {
         (0..self.parts.len()).filter(|&i| self.parts[i].kind == PartKind::Volume).collect()
@@ -333,6 +326,7 @@ impl Version {
             new_blocks: self.new_blocks,
             zeros: Vec::new(),
             ignore: self.ignore.clone(),
+            zeroed_files: Vec::new(),
             map_pos: self.map_pos,
             map_len: self.map_len,
         });
@@ -1334,6 +1328,7 @@ impl NewVersion<'_> {
             vss: opts.vss,
             total_bytes: opts.total_bytes,
             ignore: if kind == PartKind::Volume { opts.ignore.clone() } else { Ignore::new() },
+            zeroed_files: if kind == PartKind::Volume { opts.excluded_paths.clone() } else { Vec::new() },
             ..Default::default()
         };
         let base = self.base.as_ref().filter(|v| v.block_size == block_size).and_then(|v| {
@@ -1700,6 +1695,7 @@ mod tests {
             taken_ns: None,
             ignore: Ignore::new(),
             excluded_files: 0,
+            excluded_paths: Vec::new(),
             errors: Vec::new(),
         }
     }
@@ -1760,7 +1756,7 @@ mod tests {
     }
 
     #[test]
-    fn each_volume_keeps_its_own_rules() {
+    fn each_volume_keeps_its_rules_and_zeroed_files() {
         let t = TempDir::new("rules");
         let mut a = Archive::open_for_backup(&t.0.join("D.btu")).unwrap();
         let d = disk(2);
@@ -1768,27 +1764,28 @@ mod tests {
         // A whole disk: its table area first, then the volumes.
         let mut gap = opts(d.len() as u64);
         gap.ignore.add("ignored-for-gaps").unwrap();
+        gap.excluded_paths = vec!["not-a-file".into()];
         b.add(PartKind::Gap, "disk-1", &mut Cursor::new(&d), None, &[], &gap, &mut |_| {}).unwrap();
         let mut c = opts(d.len() as u64);
         c.partition.offset = 1 << 20;
         c.ignore.add("pagefile.sys").unwrap();
+        c.excluded_paths = vec!["pagefile.sys".into()];
         b.add(PartKind::Volume, "disk-1", &mut Cursor::new(&d), None, &[], &c, &mut |_| {}).unwrap();
         let mut e = opts(d.len() as u64);
         e.partition.mount = "E:\\".into();
         e.partition.offset = 2 << 20;
         b.add(PartKind::Volume, "disk-1", &mut Cursor::new(&d), None, &[], &e, &mut |_| {}).unwrap();
         let v = b.finish(Vec::new()).unwrap();
-        assert!(v.rules(0).is_empty());
-        assert!(v.rules(1).excluded("pagefile.sys", false, 1));
-        assert!(v.rules(2).is_empty());
+        assert!(v.parts[0].ignore.is_empty());
+        assert!(v.parts[1].ignore.excluded("pagefile.sys", false, 1));
+        assert!(v.parts[2].ignore.is_empty());
         assert_eq!(v.ignore, c.ignore);
-
-        // Made before rules were kept per volume: only the first volume's.
-        let mut old = v.clone();
-        old.parts.iter_mut().for_each(|p| p.ignore = Ignore::new());
-        old.partition = old.parts[1].partition.clone();
-        assert!(old.rules(1).excluded("pagefile.sys", false, 1));
-        assert!(old.rules(2).is_empty());
+        assert_eq!(v.parts[0].zeroed_files, Vec::<String>::new(), "gaps have no files");
+        assert_eq!(v.parts[1].zeroed_files, ["pagefile.sys"]);
+        assert!(v.parts[2].zeroed_files.is_empty());
+        drop(a);
+        let a = Archive::open(&t.0.join("D.btu")).unwrap();
+        assert_eq!(a.version(v.id).unwrap().parts[1].zeroed_files, ["pagefile.sys"]);
     }
 
     struct Failing(Cursor<Vec<u8>>, u64);

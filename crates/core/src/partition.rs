@@ -19,7 +19,7 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, ERROR_MORE_DATA, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_FLAG_SEQUENTIAL_SCAN, FILE_READ_ATTRIBUTES,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_NO_BUFFERING, GetFileInformationByHandle, FILE_FLAG_SEQUENTIAL_SCAN, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -34,6 +34,7 @@ use windows_sys::Win32::System::Ioctl::{
 use crate::container::{ContainerReader, ContainerWriter};
 use crate::error::{Error, IoCtx, Result};
 use crate::ignore::Ignore;
+use crate::protect::Protect;
 use crate::repo::{Repo, now_ns, now_secs};
 use crate::snapshot::{ImageBlock, PartitionImage, PartitionInfo, Snapshot};
 
@@ -251,6 +252,9 @@ pub struct ImageOptions {
     pub taken_ns: Option<u64>,
     pub ignore: Ignore,
     pub excluded_files: u64,
+    /// The excluded files whose data was zeroed (`/` between names), so a
+    /// restore can delete them.
+    pub excluded_paths: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -702,11 +706,13 @@ pub fn open_volume_source(
         }
     };
 
-    let (excluded, excluded_files) = if ignore.is_empty() {
-        (Vec::new(), 0)
+    let (excluded, excluded_paths) = if ignore.is_empty() {
+        (Vec::new(), Vec::new())
     } else {
+        // Never what Windows needs to start, whatever the rules say.
+        let protect = Protect::detect(root, &partition);
         let (ranges, files, mut walk_errs) =
-            collect_excluded_ranges(root, ignore, cluster_size, file_area_offset);
+            collect_excluded_ranges(root, ignore, &protect, cluster_size, file_area_offset);
         errors.append(&mut walk_errs);
         (merge_ranges(ranges), files)
     };
@@ -721,7 +727,8 @@ pub fn open_volume_source(
         vss,
         taken_ns,
         ignore: ignore.clone(),
-        excluded_files,
+        excluded_files: excluded_paths.len() as u64,
+        excluded_paths,
         errors,
     };
     Ok(VolumeSource { file, bitmap, excluded, opts })
@@ -1234,16 +1241,24 @@ fn query_volume_bitmap(
     })
 }
 
-/// Walk `shadow_root` and collect byte ranges on the volume for files matching `ignore`.
+/// Walk `shadow_root` and collect byte ranges on the volume for files
+/// matching `ignore`, never what `protect` keeps. Returns the ranges, the
+/// files whose data they hold (`/` between names) and walk errors. A file
+/// with more than one hard link is kept: its clusters are also another
+/// name's, maybe a kept one (WinSxS and System32 share files this way).
 fn collect_excluded_ranges(
     shadow_root: &Path,
     ignore: &Ignore,
+    protect: &Protect,
     cluster_size: u64,
     file_area_offset: u64,
-) -> (Vec<(u64, u64)>, u64, Vec<String>) {
+) -> (Vec<(u64, u64)>, Vec<String>, Vec<String>) {
     let mut ranges = Vec::new();
-    let mut excluded_files = 0u64;
+    let mut zeroed = Vec::new();
     let mut errors = Vec::new();
+    if protect.whole {
+        return (ranges, zeroed, errors);
+    }
     // (path, rel_path, already_inside_excluded_dir)
     let mut stack: Vec<(PathBuf, String, bool)> = vec![(shadow_root.to_path_buf(), String::new(), false)];
 
@@ -1270,13 +1285,19 @@ fn collect_excluded_ranges(
                 format!("{rel_dir}/{name}")
             };
             let is_dir = md.is_dir();
+            if is_dir && protect.covers(&rel) {
+                continue;
+            }
             let excluded = parent_excluded || ignore.excluded(&rel, is_dir, md.len());
             if is_dir {
                 stack.push((path, rel, excluded));
-            } else if excluded {
-                excluded_files += 1;
+            } else if excluded && !protect.protects(&rel) {
                 match query_file_extents(&path, cluster_size, file_area_offset) {
-                    Ok(ext) => ranges.extend(ext),
+                    Ok(ext) if !ext.is_empty() => {
+                        ranges.extend(ext);
+                        zeroed.push(rel);
+                    }
+                    Ok(_) => {}
                     Err(e) => {
                         // Inaccessible or resident file: skip silently unless unusual.
                         if !e.is_empty() {
@@ -1288,7 +1309,7 @@ fn collect_excluded_ranges(
         }
     }
 
-    (merge_ranges(ranges), excluded_files, errors)
+    (merge_ranges(ranges), zeroed, errors)
 }
 
 /// Root NTFS metafiles (`$MFT`, `$LogFile`, `$Extend`, ...) are never
@@ -1297,60 +1318,48 @@ fn is_metafile(rel_dir: &str, name: &str) -> bool {
     rel_dir.is_empty() && name.starts_with('$') && !name.eq_ignore_ascii_case("$Recycle.Bin")
 }
 
-/// What [`remove_excluded`] did.
+/// What [`remove_zeroed`] did.
 #[derive(Debug, Default, Clone)]
 pub struct Removed {
-    /// Files and folders removed (a folder counts once, with its contents).
+    /// Files removed.
     pub items: u64,
     pub errors: Vec<String>,
 }
 
 /// Delete from the restored volume at `root` (`F:\`, `\\?\Volume{...}\`)
-/// everything `ignore` left out of its backup. The backup only zeroed
-/// their data; their entries came back with the restore. Walks the volume
-/// as the backup did (same rules, reparse points and metafiles skipped),
-/// so it finds the same files.
-pub fn remove_excluded(root: &Path, ignore: &Ignore) -> Removed {
+/// the files its backup zeroed ([`ImageOptions::excluded_paths`]): their
+/// entries came back with the restore, their data did not. Nothing else
+/// is touched.
+pub fn remove_zeroed(root: &Path, files: &[String]) -> Removed {
     let mut out = Removed::default();
-    if ignore.is_empty() {
+    if files.is_empty() {
         return out;
     }
     // Administrators may delete what only SYSTEM may open (System Volume
     // Information).
     enable_privileges(&["SeBackupPrivilege", "SeRestorePrivilege"]);
-    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, rel_dir)) = stack.pop() {
-        let rd = match fs::read_dir(&dir) {
-            Ok(rd) => rd,
+    for rel in files {
+        let path = root.join(rel.replace('/', "\\"));
+        let md = match fs::symlink_metadata(&path) {
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                if !rel_dir.is_empty() {
-                    out.errors.push(format!("{rel_dir}: {e}"));
-                }
+                out.errors.push(format!("{rel}: {e}"));
                 continue;
             }
         };
-        for ent in rd.flatten() {
-            let Ok(md) = ent.metadata() else { continue };
-            if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                continue;
-            }
-            let path = ent.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if is_metafile(&rel_dir, name) {
-                continue;
-            }
-            let rel = if rel_dir.is_empty() { name.to_string() } else { format!("{rel_dir}/{name}") };
-            if ignore.excluded(&rel, md.is_dir(), md.len()) {
-                let before = out.errors.len();
-                remove_tree(&path, &rel, &mut out.errors);
-                if out.errors.len() == before {
-                    out.items += 1;
-                }
-            } else if md.is_dir() {
-                stack.push((path, rel));
-            }
+        if md.is_dir() {
+            continue;
+        }
+        if md.permissions().readonly() {
+            let mut perm = md.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            let _ = fs::set_permissions(&path, perm);
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => out.items += 1,
+            Err(e) => out.errors.push(format!("{rel}: {e}")),
         }
     }
     out
@@ -1382,43 +1391,6 @@ fn enable_privileges(names: &[&str]) {
     unsafe { CloseHandle(token) };
 }
 
-/// Delete `path` and, for a folder, everything in it, read-only or not.
-/// Links inside are removed, never followed.
-fn remove_tree(path: &Path, rel: &str, errors: &mut Vec<String>) {
-    const DIRECTORY: u32 = 0x10;
-    const READONLY: u32 = 0x1;
-    let md = match fs::symlink_metadata(path) {
-        Ok(md) => md,
-        Err(e) => return errors.push(format!("{rel}: {e}")),
-    };
-    let attrs = md.file_attributes();
-    if attrs & READONLY != 0 {
-        let mut perm = md.permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        perm.set_readonly(false);
-        let _ = fs::set_permissions(path, perm);
-    }
-    let r = if attrs & DIRECTORY == 0 {
-        fs::remove_file(path)
-    } else {
-        if attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-            match fs::read_dir(path) {
-                Ok(rd) => {
-                    for ent in rd.flatten() {
-                        let name = ent.file_name();
-                        remove_tree(&ent.path(), &format!("{rel}/{}", name.to_string_lossy()), errors);
-                    }
-                }
-                Err(e) => return errors.push(format!("{rel}: {e}")),
-            }
-        }
-        fs::remove_dir(path)
-    };
-    if let Err(e) = r {
-        errors.push(format!("{rel}: {e}"));
-    }
-}
-
 /// Query non-resident volume byte ranges `[start, end)` for a single file via `FSCTL_GET_RETRIEVAL_POINTERS`.
 fn query_file_extents(
     path: &Path,
@@ -1438,6 +1410,12 @@ fn query_file_extents(
         )
     };
     if h == INVALID_HANDLE_VALUE {
+        return Ok(Vec::new());
+    }
+    // SAFETY: plain data; `h` is open.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 || info.nNumberOfLinks > 1 {
+        unsafe { CloseHandle(h) };
         return Ok(Vec::new());
     }
 
@@ -1533,39 +1511,85 @@ mod tests {
         }
     }
 
+    /// This PC's system drive with a job's skip types (run elevated).
     #[test]
-    fn removes_what_the_backup_left_out() {
-        let t = TempDir::new("prune");
+    #[ignore]
+    fn walk_the_system_drive() {
+        let mut ig = Ignore::new();
+        for t in ["exe", "msi", "cab", "wim", "log", "etl", "tmp", "bak", "old", "dmp", "zip", "iso"] {
+            ig.add_type(t).unwrap();
+        }
+        for r in ["pagefile.sys", "hiberfil.sys", "swapfile.sys", "system volume information/", "$recycle.bin/"] {
+            ig.add(r).unwrap();
+        }
+        let root = Path::new("C:\\");
+        let protect = Protect::detect(root, &PartitionInfo::default());
+        let (_, zeroed, _) = collect_excluded_ranges(root, &ig, &protect, 4096, 0);
+        let lower: Vec<String> = zeroed.iter().map(|z| z.to_lowercase()).collect();
+        let mut tops = std::collections::BTreeMap::<String, usize>::new();
+        for z in &lower {
+            let k: Vec<&str> = z.split('/').take(3).collect();
+            *tops.entry(k.join("/")).or_default() += 1;
+        }
+        println!("{protect:?}: {} files zeroed", zeroed.len());
+        for (k, n) in &tops {
+            println!("  {n:6}  {k}");
+        }
+        for bad in ["windows/system32/ntoskrnl.exe", "windows/system32/smss.exe", "windows/explorer.exe"] {
+            assert!(!lower.iter().any(|z| z == bad), "{bad}");
+        }
+        assert!(lower.iter().all(|z| !z.starts_with("windows/system32/") || z.starts_with("windows/system32/logfiles")
+            || z.starts_with("windows/system32/winevt/logs")));
+    }
+
+    #[test]
+    fn the_walk_keeps_windows_and_hard_linked_files() {
+        let t = TempDir::new("walk");
         let r = &t.0;
-        for d in ["$Recycle.Bin/S-1", "keep/sub", "skip/deep", "System Volume Information"] {
+        for d in ["Windows/System32/config", "Windows/Temp", "Users/bob/Downloads", "Users/bob/AppData/Roaming/Microsoft/Protect"] {
             fs::create_dir_all(r.join(d)).unwrap();
         }
-        for f in ["keep/a.txt", "keep/sub/b.iso", "skip/deep/c.txt", "$Recycle.Bin/S-1/x", "pagefile.sys",
-                  "System Volume Information/tracking.log", "$Secret", "keep/big.bin"] {
-            fs::write(r.join(f), vec![1u8; if f.ends_with("big.bin") { 5000 } else { 10 }]).unwrap();
+        let big = vec![7u8; 64 * 1024];
+        for f in ["Windows/System32/config/SYSTEM", "Windows/System32/ntoskrnl.exe", "Windows/System32/smss.exe",
+                  "Windows/Temp/x.exe", "Users/bob/Downloads/setup.exe", "Users/bob/AppData/Roaming/Microsoft/Protect/k.exe",
+                  "Users/bob/one.exe"] {
+            fs::write(r.join(f), &big).unwrap();
         }
-        let ro = r.join("skip/deep/c.txt");
+        fs::hard_link(r.join("Users/bob/one.exe"), r.join("Users/bob/two.exe")).unwrap();
+        let mut ig = Ignore::new();
+        ig.add_type("exe").unwrap();
+        let protect = Protect::detect(r, &PartitionInfo::default());
+        assert_eq!(protect.windows, ["windows"]);
+        let (ranges, mut zeroed, errors) = collect_excluded_ranges(r, &ig, &protect, 4096, 0);
+        assert!(errors.is_empty(), "{errors:?}");
+        zeroed.sort();
+        assert_eq!(zeroed, ["Users/bob/Downloads/setup.exe", "Windows/Temp/x.exe"]);
+        assert!(!ranges.is_empty());
+        // Nothing on a boot partition.
+        let whole = Protect { whole: true, windows: Vec::new() };
+        let (ranges, zeroed, _) = collect_excluded_ranges(r, &ig, &whole, 4096, 0);
+        assert!(ranges.is_empty() && zeroed.is_empty());
+    }
+
+    #[test]
+    fn removes_only_the_zeroed_files() {
+        let t = TempDir::new("prune");
+        let r = &t.0;
+        fs::create_dir_all(r.join("keep/sub")).unwrap();
+        for f in ["keep/a.txt", "keep/sub/b.iso", "pagefile.sys"] {
+            fs::write(r.join(f), b"x").unwrap();
+        }
+        let ro = r.join("keep/sub/b.iso");
         let mut perm = fs::metadata(&ro).unwrap().permissions();
         perm.set_readonly(true);
         fs::set_permissions(&ro, perm).unwrap();
-
-        let mut ig = Ignore::new();
-        for l in ["pagefile.sys", "system volume information/", "$recycle.bin/", "/skip/", "$Secret"] {
-            ig.add(l).unwrap();
-        }
-        ig.add_type("iso").unwrap();
-        ig.max_size = Some(4096);
-        let got = remove_excluded(r, &ig);
+        let zeroed = vec!["keep/sub/b.iso".to_string(), "pagefile.sys".into(), "gone/already.txt".into(), "keep".into()];
+        let got = remove_zeroed(r, &zeroed);
         assert!(got.errors.is_empty(), "{:?}", got.errors);
-        assert_eq!(got.items, 6);
-        for gone in ["skip", "pagefile.sys", "System Volume Information", "$Recycle.Bin", "keep/sub/b.iso", "keep/big.bin"] {
-            assert!(!r.join(gone).exists(), "{gone}");
-        }
-        // Kept files, and root `$` names, which are filesystem metafiles.
-        for kept in ["keep/a.txt", "keep/sub", "$Secret"] {
-            assert!(r.join(kept).exists(), "{kept}");
-        }
-        assert_eq!(remove_excluded(r, &Ignore::new()).items, 0);
+        assert_eq!(got.items, 2);
+        assert!(!r.join("keep/sub/b.iso").exists() && !r.join("pagefile.sys").exists());
+        assert!(r.join("keep/a.txt").exists(), "folders are never removed");
+        assert_eq!(remove_zeroed(r, &[]).items, 0);
     }
 
     #[test]
@@ -1664,6 +1688,7 @@ mod tests {
             taken_ns: None,
             ignore: Ignore::new(),
             excluded_files: 2,
+            excluded_paths: Vec::new(),
             errors: Vec::new(),
         };
         let excluded = merge_ranges(excluded);
@@ -1745,6 +1770,7 @@ mod tests {
             taken_ns: Some(1_700_000_000_000_000_000),
             ignore: Ignore::new(),
             excluded_files: 1,
+            excluded_paths: Vec::new(),
             errors: Vec::new(),
         };
 
