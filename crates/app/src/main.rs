@@ -68,18 +68,20 @@ BACK UP:
                                     administrator rights
     backups <file.btu> [--version N]
                                     List the backups in a file, and what each holds
-    restore-disk <file.btu> <disk number | file.img> [--version N] [--disk ID] --force
+    restore-disk <file.btu> <disk number | file.img> [--version N] [--disk ID] [--verify] --force
                                     Put a whole disk back: partition table, boot code
                                     and every partition where they were (a disk at
-                                    least as large, or a new raw .img file)
+                                    least as large, or a new raw .img file); --verify
+                                    reads it all back and checks it afterwards
     unmount <E:|file.btu|all>       Detach mounted backups
     mounts                          List mounted backups
     snapshots <repo>                List snapshots and when each source was last backed up
     ls <repo> <snapshot> [path]     List files in a snapshot (or partition image details)
-    restore <repo> <snapshot> <target> [--only path] [--to-partition --force]
+    restore <repo> <snapshot> <target> [--only path] [--to-partition --force] [--verify]
                                     Restore into an empty or new folder; for raw partition
                                     images, writes a .img file (or to a non-system partition
-                                    with --to-partition --force)
+                                    with --to-partition --force); --verify reads everything
+                                    back and checks it afterwards
 
 KEEP IT HEALTHY:
     verify <repo> [--full] [--repair]
@@ -286,7 +288,7 @@ fn main() -> ExitCode {
         .and_then(|a| cmd_partition_backup(&a)),
         "disks" => cmd_disks(),
         "backups" => Args::parse(rest, &["--version"], &[]).and_then(|a| cmd_backups(&a)),
-        "restore-disk" => Args::parse(rest, &["--version", "--disk"], &["--force"]).and_then(|a| cmd_restore_disk(&a)),
+        "restore-disk" => Args::parse(rest, &["--version", "--disk"], &["--force", "--verify"]).and_then(|a| cmd_restore_disk(&a)),
         "mount" => Args::parse(rest, &["--version", "--part", "--trace"], &[]).and_then(|a| cmd_mount(&store, &a)),
         "mount-serve" => Args::parse(rest, &["--record", "--version", "--part", "--trace"], &[]).and_then(|a| {
             hide_own_console();
@@ -315,7 +317,7 @@ fn main() -> ExitCode {
         "snapshots" => Args::parse(rest, &[], &[]).and_then(|a| cmd_snapshots(&a)),
         "ls" => Args::parse(rest, &[], &[]).and_then(|a| cmd_ls(&a)),
         "restore" => {
-            Args::parse(rest, &["--only"], &["--to-partition", "--force"]).and_then(|a| cmd_restore(&a))
+            Args::parse(rest, &["--only"], &["--to-partition", "--force", "--verify"]).and_then(|a| cmd_restore(&a))
         }
         "verify" => Args::parse(rest, &[], &["--full", "--repair"]).and_then(|a| cmd_verify(&a)),
         "test-restore" => Args::parse(rest, &["--sample", "--scratch"], &["--all", "--keep"])
@@ -818,7 +820,8 @@ fn cmd_backups(a: &Args) -> Result<(), String> {
 }
 
 fn cmd_restore_disk(a: &Args) -> Result<(), String> {
-    let usage = "restore-disk <file.btu> <disk number | file.img> [--version N] [--disk ID] --force";
+    let usage = "restore-disk <file.btu> <disk number | file.img> [--version N] [--disk ID] [--verify] --force";
+    let verify = a.flag("--verify");
     let p = a.positional(2, 0, usage)?;
     let file = PathBuf::from(&p[0]);
     let archive = btu_core::archive::Archive::open(&file).map_err(|e| e.to_string())?;
@@ -846,12 +849,12 @@ fn cmd_restore_disk(a: &Args) -> Result<(), String> {
             if !a.flag("--force") {
                 return Err(format!("this erases everything on disk {n}; add --force to go ahead"));
             }
-            btu_jobs::newpart::restore_whole_disk(&file, v.id, &disk.id, n, &mut say)?
+            btu_jobs::newpart::restore_whole_disk(&file, v.id, &disk.id, n, verify, &mut say)?
         }
-        Err(_) => btu_jobs::newpart::restore_disk_to_image(&file, v.id, &disk.id, Path::new(&p[1]), &mut say)?,
+        Err(_) => btu_jobs::newpart::restore_disk_to_image(&file, v.id, &disk.id, Path::new(&p[1]), verify, &mut say)?,
     };
     status.clear();
-    println!("Restored disk {} of backup #{} to {done}", disk.number, v.id);
+    println!("Restored disk {} of backup #{} to {done}{}", disk.number, v.id, if verify { ", verified" } else { "" });
     Ok(())
 }
 
@@ -1025,8 +1028,10 @@ fn cmd_restore(a: &Args) -> Result<(), String> {
     let p = a.positional(
         3,
         0,
-        "restore <repo> <snapshot> <target> [--only path] [--to-partition --force]",
+        "restore <repo> <snapshot> <target> [--only path] [--to-partition --force] [--verify]",
     )?;
+    let verify = a.flag("--verify");
+    let checked = if verify { ", verified" } else { "" };
     let repo = open_repo(&p[0])?;
     let (id, snap) = repo.find_snapshot(&p[1]).map_err(|e| e.to_string())?;
     let target = PathBuf::from(&p[2]);
@@ -1043,8 +1048,12 @@ fn cmd_restore(a: &Args) -> Result<(), String> {
                 &snap,
                 &p[2],
                 a.flag("--force"),
+                verify,
                 &mut |s| {
                     status.show(|| {
+                        if s.verify_total > 0 {
+                            return btu_jobs::newpart::image_verify_line(s);
+                        }
                         format!(
                             "writing {} / {} ({} blocks)",
                             human_bytes(s.bytes_written),
@@ -1057,7 +1066,7 @@ fn cmd_restore(a: &Args) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
             status.clear();
             println!(
-                "Restored partition image {} directly to {}: {} ({} blocks) in {:.1}s",
+                "Restored partition image {} directly to {}: {} ({} blocks){checked} in {:.1}s",
                 &id[..12],
                 p[2],
                 human_bytes(st.total_bytes),
@@ -1066,8 +1075,11 @@ fn cmd_restore(a: &Args) -> Result<(), String> {
             );
             return Ok(());
         }
-        let (out_path, st) = partition::restore_image_to_file(&repo, &snap, &target, &mut |s| {
+        let (out_path, st) = partition::restore_image_to_file(&repo, &snap, &target, verify, &mut |s| {
             status.show(|| {
+                if s.verify_total > 0 {
+                    return btu_jobs::newpart::image_verify_line(s);
+                }
                 format!(
                     "{} blocks ({} data) of {}",
                     s.blocks,
@@ -1079,7 +1091,7 @@ fn cmd_restore(a: &Args) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         status.clear();
         println!(
-            "Restored partition image {} to {}: {} ({} blocks written) in {:.1}s",
+            "Restored partition image {} to {}: {} ({} blocks written){checked} in {:.1}s",
             &id[..12],
             out_path.display(),
             human_bytes(st.total_bytes),
@@ -1092,7 +1104,7 @@ fn cmd_restore(a: &Args) -> Result<(), String> {
         return Err("--to-partition is for raw partition image snapshots".into());
     }
 
-    let st = restore::restore(&repo, &snap, &target, a.opt("--only"), &mut |s, cur| {
+    let st = restore::restore(&repo, &snap, &target, a.opt("--only"), verify, &mut |s, cur| {
         status.show(|| format!("{} files, {}  {cur}", s.files, human_bytes(s.bytes)))
     })
     .map_err(|e| e.to_string())?;
@@ -1106,6 +1118,9 @@ fn cmd_restore(a: &Args) -> Result<(), String> {
         human_bytes(st.bytes),
         t0.elapsed().as_secs_f64()
     );
+    if verify {
+        println!("Verified {} of {} files", st.verified, st.files);
+    }
     if !st.errors.is_empty() {
         println!("\n{} items could not be restored:", st.errors.len());
         for e in st.errors.iter().take(20) {

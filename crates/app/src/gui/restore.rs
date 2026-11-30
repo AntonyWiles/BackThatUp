@@ -415,6 +415,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     // Bottom of the browser: where to restore to, and the buttons.
     let mut do_restore = false;
     let mut do_test = false;
+    let verify_was = super::prefs::verify_restore(app);
+    let mut verify = verify_was;
     egui::Panel::bottom("restore_bar")
         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 8)))
         .show(ui, |ui| {
@@ -434,6 +436,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 } else {
                     format!("'{}'", v.pick.rsplit('/').next().unwrap_or(&v.pick))
                 };
+                ui.checkbox(&mut verify, "Verify");
                 if style::primary(
                     ui,
                     !busy && !v.target.trim().is_empty(),
@@ -467,6 +470,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 app.restore.target = p;
             }
         });
+    super::prefs::keep_verify_restore(app, verify_was, verify);
 
     let v = &mut app.restore;
     let snap = &v.snaps[sel].1;
@@ -770,6 +774,8 @@ fn browser(v: &mut View, sel: usize, ui: &mut egui::Ui) {
 /// Restore the chosen item (or everything) of the selected snapshot into
 /// the target folder, in the background.
 pub fn start_restore(app: &mut App, ctx: &egui::Context) -> Result<String, String> {
+    let verify = super::prefs::verify_restore(app);
+    let checked = if verify { ", verified" } else { "" };
     let v = &app.restore;
     let (Some(repo), Some(sel)) = (v.loaded_repo.clone(), v.selected) else {
         return Err("open a backup destination and select a snapshot first".into());
@@ -791,7 +797,10 @@ pub fn start_restore(app: &mut App, ctx: &egui::Context) -> Result<String, Strin
         let r = (|| {
             let repo = Repo::open(&repo).map_err(|e| e.to_string())?;
             if snap.is_image() {
-                let (out_path, st) = partition::restore_image_to_file(&repo, &snap, &target, &mut |s| {
+                let (out_path, st) = partition::restore_image_to_file(&repo, &snap, &target, verify, &mut |s| {
+                    if s.verify_total > 0 {
+                        return set(btu_jobs::newpart::image_verify_line(s));
+                    }
                     set(format!(
                         "{} blocks ({} written) of {}",
                         s.blocks,
@@ -801,7 +810,7 @@ pub fn start_restore(app: &mut App, ctx: &egui::Context) -> Result<String, Strin
                 })
                 .map_err(|e| e.to_string())?;
                 return Ok(format!(
-                    "Restored partition image {} ({}, {} blocks) to {}",
+                    "Restored partition image {} ({}, {} blocks) to {}{checked}",
                     &snap_id[..8],
                     human_bytes(st.total_bytes),
                     st.blocks,
@@ -809,7 +818,7 @@ pub fn start_restore(app: &mut App, ctx: &egui::Context) -> Result<String, Strin
                 ));
             }
             let only = (!pick.is_empty()).then_some(pick.as_str());
-            let st = restore::restore(&repo, &snap, &target, only, &mut |s, cur| {
+            let st = restore::restore(&repo, &snap, &target, only, verify, &mut |s, cur| {
                 set(format!(
                     "{} files, {}  {cur}",
                     s.files,
@@ -818,11 +827,12 @@ pub fn start_restore(app: &mut App, ctx: &egui::Context) -> Result<String, Strin
             })
             .map_err(|e| e.to_string())?;
             let msg = format!(
-                "Restored {} files ({}) from snapshot {} to {}",
+                "Restored {} files ({}) from snapshot {} to {}{}",
                 st.files,
                 human_bytes(st.bytes),
                 &snap_id[..8],
-                target.display()
+                target.display(),
+                if verify { format!(", {} verified", st.verified) } else { String::new() }
             );
             if st.errors.is_empty() {
                 Ok(msg)

@@ -1005,13 +1005,13 @@ impl Archive {
     }
 }
 
-const SECTOR: u64 = 4096;
+pub(crate) const SECTOR: u64 = 4096;
 const WINDOW: usize = 8 << 20;
 
 /// Reads a file with `FILE_FLAG_NO_BUFFERING`, so the data comes off the
 /// disk and not from memory. Falls back to cached reads where the volume
 /// refuses (sectors larger than 4 KiB).
-struct Uncached {
+pub(crate) struct Uncached {
     path: PathBuf,
     file: File,
     direct: bool,
@@ -1019,7 +1019,7 @@ struct Uncached {
 }
 
 impl Uncached {
-    fn open(path: &Path) -> Result<Uncached> {
+    pub(crate) fn open(path: &Path) -> Result<Uncached> {
         const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
         let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         let direct = OpenOptions::new()
@@ -1036,7 +1036,7 @@ impl Uncached {
 
     /// `len` bytes from `pos` (a multiple of 4 KiB); short at the end of
     /// the file.
-    fn read(&mut self, pos: u64, len: u64) -> Result<&[u8]> {
+    pub(crate) fn read(&mut self, pos: u64, len: u64) -> Result<&[u8]> {
         let want = len.div_ceil(SECTOR) * SECTOR;
         let need = want as usize + SECTOR as usize;
         if self.buf.len() < need {

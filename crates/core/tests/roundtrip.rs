@@ -147,7 +147,7 @@ fn backup_change_restore_verify() {
     for (id, expected) in [(&id1, &before), (&id2, &after)] {
         let (_, snap) = repo.find_snapshot(&id[..8]).unwrap();
         let out = tmp.0.join(format!("restore-{}", &id[..8]));
-        let st = restore::restore(&repo, &snap, &out, None, &mut |_, _| {}).unwrap();
+        let st = restore::restore(&repo, &snap, &out, None, true, &mut |_, _| {}).unwrap();
         assert!(st.errors.is_empty(), "{:?}", st.errors);
         assert_eq!(&tree(&out), expected, "snapshot {}", &id[..8]);
     }
@@ -168,7 +168,7 @@ fn backup_change_restore_verify() {
     // Partial restore of one folder.
     let part = tmp.0.join("partial");
     let (_, snap) = repo.find_snapshot("latest").unwrap();
-    let st = restore::restore(&repo, &snap, &part, Some("docs/deep"), &mut |_, _| {}).unwrap();
+    let st = restore::restore(&repo, &snap, &part, Some("docs/deep"), true, &mut |_, _| {}).unwrap();
     assert_eq!(st.files, 1);
     assert_eq!(
         fs::read(part.join("docs/deep/er/b.txt")).unwrap(),
@@ -176,7 +176,7 @@ fn backup_change_restore_verify() {
     );
 
     // Refuses to restore over existing data.
-    assert!(restore::restore(&repo, &snap, &part, None, &mut |_, _| {}).is_err());
+    assert!(restore::restore(&repo, &snap, &part, None, false, &mut |_, _| {}).is_err());
 
     // A clean repository verifies.
     let r = verify::verify(&mut repo, true, &mut |_, _| {}).unwrap();
@@ -210,7 +210,7 @@ fn backup_change_restore_verify() {
 
     // Restore reports the damaged file instead of silently writing bad data.
     let bad = tmp.0.join("bad");
-    let st = restore::restore(&repo, &snap, &bad, Some("big.bin"), &mut |_, _| {}).unwrap();
+    let st = restore::restore(&repo, &snap, &bad, Some("big.bin"), true, &mut |_, _| {}).unwrap();
     assert_eq!(st.files, 0);
     assert_eq!(st.errors.len(), 1);
 

@@ -127,7 +127,7 @@ fn image_write_speed() {
 
     let t = Instant::now();
     let out = dest.join("restored.img");
-    partition::restore_image_to_file(&repo, &snap, &out, &mut |_| {}).unwrap();
+    partition::restore_image_to_file(&repo, &snap, &out, false, &mut |_| {}).unwrap();
     let r_secs = t.elapsed().as_secs_f64();
     println!("restore to .img:    {gib} GiB in {r_secs:.1}s = {:.0} MB/s", mbps(total, r_secs));
     drop(repo);

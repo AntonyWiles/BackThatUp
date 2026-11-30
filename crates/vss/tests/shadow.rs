@@ -100,7 +100,7 @@ fn backs_up_a_locked_file_from_a_shadow_copy() {
     assert_eq!(paths, ["plain.txt", "sub", "sub/db.bin"]);
 
     let out = t.0.join("out");
-    restore::restore(&repo, &snap, &out, None, &mut |_, _| {}).unwrap();
+    restore::restore(&repo, &snap, &out, None, true, &mut |_, _| {}).unwrap();
     assert_eq!(fs::read(out.join("sub").join("db.bin")).unwrap(), data);
     assert_eq!(fs::read(out.join("plain.txt")).unwrap(), b"plain");
 }

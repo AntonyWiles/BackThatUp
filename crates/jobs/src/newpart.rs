@@ -202,12 +202,15 @@ pub fn size_range(v: &Part, free: u64) -> Option<(u64, u64)> {
 /// partition of `size` bytes on disk `disk`. Larger than the original: the filesystem
 /// is grown to fill it. Smaller: restored at full size, then shrunk by
 /// Windows. Returns the new partition's drive letter (or volume path).
+/// With `verify`, the data is read back and checked right after writing.
+#[allow(clippy::too_many_arguments)]
 pub fn restore_to_new_partition(
     path: &Path,
     id: u32,
     part: usize,
     disk: u32,
     size: u64,
+    verify: bool,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
     let a = Archive::open(path).map_err(|e| e.to_string())?;
@@ -245,7 +248,7 @@ pub fn restore_to_new_partition(
     let r = (|| -> Result<String, String> {
         let vol = made.volume()?;
         let mut src = a.part_reader(id, part).map_err(|e| e.to_string())?;
-        write_all(&mut src, &vol, progress)?;
+        write_all(&mut src, &vol, verify, progress)?;
         if make > full {
             progress("growing the filesystem to fill the partition");
             partition::extend_filesystem(&vol).map_err(|e| e.to_string())?;
@@ -281,12 +284,14 @@ pub fn restore_to_new_partition(
 /// Restore part `part` of version `id` over the partition at `target`
 /// (`F:\`), erasing it.
 /// The partition must be at least as large as the original; any extra
-/// room is added to the filesystem.
+/// room is added to the filesystem. With `verify`, the data is read back
+/// and checked right after writing.
 pub fn restore_over_partition(
     path: &Path,
     id: u32,
     part: usize,
     target: &str,
+    verify: bool,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
     let root = btu_scan::partitions::normalize_root(target)
@@ -300,7 +305,7 @@ pub fn restore_over_partition(
     }
     let a = Archive::open(path).map_err(|e| e.to_string())?;
     let mut src = a.part_reader(id, part).map_err(|e| e.to_string())?;
-    write_all(&mut src, &root, progress)?;
+    write_all(&mut src, &root, verify, progress)?;
     let target = btu_scan::partitions::inspect(&root);
     if target.is_some_and(|p| p.size > round_up(src.part.total_bytes)) {
         progress("growing the filesystem to fill the partition");
@@ -333,11 +338,13 @@ fn disk_progress(progress: &mut dyn FnMut(&str)) -> impl FnMut(&btu_core::disk::
 /// everything on it: the partition table, every partition and the boot
 /// code, at the same places, so it starts as the backed-up disk did.
 /// Refuses the disk running Windows and the disk holding the backup file.
+/// With `verify`, every partition is read back and checked after writing.
 pub fn restore_whole_disk(
     path: &Path,
     id: u32,
     disk_id: &str,
     target: u32,
+    verify: bool,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
     let d = disks()?
@@ -362,7 +369,7 @@ pub fn restore_whole_disk(
     progress(&format!("opening disk {target}"));
     let mut t = btu_core::disk::PhysicalDisk::open(target, &volumes).map_err(|e| e.to_string())?;
     let mut say = disk_progress(progress);
-    btu_core::disk::restore_disk(&a, id, disk_id, &mut t, &mut say).map_err(|e| e.to_string())?;
+    btu_core::disk::restore_disk(&a, id, disk_id, &mut t, verify, &mut say).map_err(|e| e.to_string())?;
     drop(t);
     drop(say);
     let v = a.version(id).map_err(|e| e.to_string())?;
@@ -372,11 +379,13 @@ pub fn restore_whole_disk(
 
 /// Restore disk `disk_id` of version `id` to a new raw disk image file
 /// `out` (the backed-up disk's size; space never written takes none).
+/// With `verify`, the file is read back and checked after writing.
 pub fn restore_disk_to_image(
     path: &Path,
     id: u32,
     disk_id: &str,
     out: &Path,
+    verify: bool,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
     let a = Archive::open(path).map_err(|e| e.to_string())?;
@@ -388,7 +397,7 @@ pub fn restore_disk_to_image(
         .ok_or_else(|| format!("backup {id} holds no disk {disk_id}"))?;
     let mut f = btu_core::disk::ImageFile::create(out, d.size, d.sector_size).map_err(|e| e.to_string())?;
     let mut say = disk_progress(progress);
-    let r = btu_core::disk::restore_disk(&a, id, disk_id, &mut f, &mut say);
+    let r = btu_core::disk::restore_disk(&a, id, disk_id, &mut f, verify, &mut say);
     drop(f);
     if let Err(e) = r {
         let _ = std::fs::remove_file(out);
@@ -437,6 +446,16 @@ fn remove_zeroed_on_disk(v: &Version, disk_id: &str, target: u32, progress: &mut
     (!notes.is_empty()).then(|| notes.join("; "))
 }
 
+/// Progress of reading a restore back: "verifying 40%  2 GB of 5 GB".
+pub fn image_verify_line(s: &RestoreImageStats) -> String {
+    let pct = if s.verify_total > 0 { (s.verified as f64 * 100.0 / s.verify_total as f64).min(100.0) } else { 0.0 };
+    format!(
+        "verifying {pct:.0}%  {} of {}",
+        btu_scan::human_bytes(s.verified),
+        btu_scan::human_bytes(s.verify_total)
+    )
+}
+
 fn with_note(done: String, note: Option<String>) -> String {
     match note {
         Some(n) => format!("{done}; {n}"),
@@ -444,8 +463,17 @@ fn with_note(done: String, note: Option<String>) -> String {
     }
 }
 
-fn write_all(src: &mut dyn partition::BlockSource, target: &str, progress: &mut dyn FnMut(&str)) -> Result<RestoreImageStats, String> {
-    partition::write_blocks_to_volume(src, target, true, &mut |s| {
+fn write_all(
+    src: &mut dyn partition::BlockSource,
+    target: &str,
+    verify: bool,
+    progress: &mut dyn FnMut(&str),
+) -> Result<RestoreImageStats, String> {
+    partition::write_blocks_to_volume(src, target, true, verify, &mut |s| {
+        if s.verify_total > 0 {
+            progress(&image_verify_line(s));
+            return;
+        }
         let pct = if s.total_bytes > 0 { s.bytes_written as f64 * 100.0 / s.total_bytes as f64 } else { 0.0 };
         progress(&format!(
             "{pct:.0}%  {} of {} written",

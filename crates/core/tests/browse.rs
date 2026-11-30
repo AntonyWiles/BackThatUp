@@ -97,14 +97,14 @@ fn copies_files_folders_and_everything_out() {
     let mut b = Browser::open(&a, 1).unwrap();
 
     let out = t.0.join("one");
-    let st = b.copy_out("1000-bytes-file", &out, &mut |_, _| {}).unwrap();
+    let st = b.copy_out("1000-bytes-file", &out, true, &mut |_, _| {}).unwrap();
     assert_eq!((st.files, st.bytes), (1, 1000));
     assert_eq!(fs::read(out.join("1000-bytes-file")).unwrap(), b"12345".repeat(200));
     // Never overwrites.
-    assert!(b.copy_out("1000-bytes-file", &out, &mut |_, _| {}).is_err());
+    assert!(b.copy_out("1000-bytes-file", &out, true, &mut |_, _| {}).is_err());
 
     let sparse = fs::read({
-        b.copy_out("sparse-file", &out, &mut |_, _| {}).unwrap();
+        b.copy_out("sparse-file", &out, true, &mut |_, _| {}).unwrap();
         out.join("sparse-file")
     })
     .unwrap();
@@ -115,14 +115,14 @@ fn copies_files_folders_and_everything_out() {
 
     // The image has one damaged file record (folder 187): it is reported,
     // the rest is copied.
-    let st = b.copy_out("many_subdirs", &out, &mut |_, _| {}).unwrap();
+    let st = b.copy_out("many_subdirs", &out, true, &mut |_, _| {}).unwrap();
     assert_eq!(st.dirs, 512);
     assert_eq!(st.errors.len(), 1, "{:?}", st.errors);
     assert!(st.errors[0].starts_with(r"many_subdirs\187: damaged in the backup"), "{:?}", st.errors);
     assert!(out.join("many_subdirs").join("512").is_dir());
 
     let all = t.0.join("all");
-    let st = b.copy_out("", &all, &mut |_, _| {}).unwrap();
+    let st = b.copy_out("", &all, true, &mut |_, _| {}).unwrap();
     assert_eq!(st.errors.len(), 1, "{:?}", st.errors);
     assert_eq!(fs::read(all.join("file-with-12345")).unwrap(), b"12345");
     assert_eq!(fs::read(all.join("empty-file")).unwrap(), b"");
@@ -161,7 +161,7 @@ fn an_incremental_version_shows_its_own_files() {
 
     let read = |id: u32| {
         let out = t.0.join(format!("v{id}"));
-        Browser::open(&a, id).unwrap().copy_out("file-with-12345", &out, &mut |_, _| {}).unwrap();
+        Browser::open(&a, id).unwrap().copy_out("file-with-12345", &out, true, &mut |_, _| {}).unwrap();
         fs::read(out.join("file-with-12345")).unwrap()
     };
     assert_eq!(read(1), b"12345");

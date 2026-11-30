@@ -115,6 +115,31 @@ pub fn set_always_admin(app: &mut App, on: bool) -> Result<String, String> {
     })
 }
 
+/// Whether restores are read back and checked afterwards.
+pub fn verify_restore(app: &mut App) -> bool {
+    if app.prefs.settings.is_none() {
+        app.prefs.settings = Some(Settings::load(&app.store));
+    }
+    app.prefs.settings.as_ref().is_some_and(|s| s.verify_restore)
+}
+
+pub fn set_verify_restore(app: &mut App, on: bool) -> Result<(), String> {
+    // From the file: the window place is saved there behind our back.
+    let mut s = Settings::load(&app.store);
+    s.verify_restore = on;
+    app.prefs.settings = Some(s.clone());
+    s.save(&app.store)
+}
+
+/// Save the "Verify" checkbox if it was changed from `was`.
+pub fn keep_verify_restore(app: &mut App, was: bool, now: bool) {
+    if was != now
+        && let Err(e) = set_verify_restore(app, now)
+    {
+        app.toast(e, false);
+    }
+}
+
 /// The banner at the top of the window when it has no administrator rights.
 pub fn banner(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if app.prefs.elevated || app.prefs.banner_closed {

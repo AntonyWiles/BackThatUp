@@ -12,7 +12,7 @@
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{FileExt, MetadataExt};
 use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -35,6 +35,8 @@ use crate::container::{ContainerReader, ContainerWriter};
 use crate::error::{Error, IoCtx, Result};
 use crate::ignore::Ignore;
 use crate::protect::Protect;
+use crate::archive::Uncached;
+use crate::readback::{WriteLog, read_uncached};
 use crate::repo::{Repo, now_ns, now_secs};
 use crate::snapshot::{ImageBlock, PartitionImage, PartitionInfo, Snapshot};
 
@@ -757,6 +759,10 @@ pub struct RestoreImageStats {
     pub blocks: u64,
     pub bytes_written: u64,
     pub total_bytes: u64,
+    /// Verify: bytes read back so far, of `verify_total` (zero while
+    /// writing, and without verify).
+    pub verified: u64,
+    pub verify_total: u64,
 }
 
 /// Stored blocks of a partition backup, in offset order.
@@ -781,6 +787,7 @@ pub fn restore_image_to_file(
     repo: &Repo,
     snap: &Snapshot,
     target: &Path,
+    verify: bool,
     progress: &mut dyn FnMut(&RestoreImageStats),
 ) -> Result<(PathBuf, RestoreImageStats)> {
     let out_path = if target.is_dir() {
@@ -795,14 +802,16 @@ pub fn restore_image_to_file(
         target.to_path_buf()
     };
     let mut src = ImageData::open(repo, snap)?;
-    let st = write_blocks_to_file(&mut src, &out_path, progress)?;
+    let st = write_blocks_to_file(&mut src, &out_path, verify, progress)?;
     Ok((out_path, st))
 }
 
 /// Write a whole partition to a new file `out_path` (refuses an existing one).
+/// With `verify`, read the file back afterwards and check it.
 pub fn write_blocks_to_file(
     src: &mut dyn BlockSource,
     out_path: &Path,
+    verify: bool,
     progress: &mut dyn FnMut(&RestoreImageStats),
 ) -> Result<RestoreImageStats> {
     if out_path.exists() {
@@ -828,10 +837,10 @@ pub fn write_blocks_to_file(
         f.set_len(src.total_bytes()).ctx(&tmp)?;
 
         let mut stats = RestoreImageStats {
-            blocks: 0,
-            bytes_written: 0,
             total_bytes: src.total_bytes(),
+            ..Default::default()
         };
+        let mut log = verify.then(WriteLog::new);
         // Gaps are already zero; blocks are in offset order, so this writes
         // front to back.
         let mut f = BufWriter::with_capacity(8 << 20, f);
@@ -843,6 +852,9 @@ pub fn write_blocks_to_file(
                 f.seek(SeekFrom::Start(offset)).ctx(&tmp)?;
             }
             f.write_all(&data).ctx(&tmp)?;
+            if let Some(l) = log.as_mut() {
+                l.data(offset, &data);
+            }
             at = offset + data.len() as u64;
             stats.blocks += 1;
             stats.bytes_written += data.len() as u64;
@@ -850,6 +862,21 @@ pub fn write_blocks_to_file(
         }
         let f = f.into_inner().map_err(|e| Error::io(&tmp, e.into_error()))?;
         f.sync_all().ctx(&tmp)?;
+        drop(f);
+        if let Some(log) = &log {
+            let mut u = Uncached::open(&tmp)?;
+            let r = log.check(
+                &out_path.display().to_string(),
+                u64::from(src.block_size()),
+                &mut |p, n| read_uncached(&mut u, p, n),
+                &mut |d, t| {
+                    stats.verified = d;
+                    stats.verify_total = t;
+                    progress(&stats);
+                },
+            );
+            stats.verified = r.into_result()?;
+        }
         Ok(stats)
     })();
 
@@ -871,10 +898,11 @@ pub fn restore_image_to_volume(
     snap: &Snapshot,
     target_root: &str,
     force: bool,
+    verify: bool,
     progress: &mut dyn FnMut(&RestoreImageStats),
 ) -> Result<RestoreImageStats> {
     let mut src = ImageData::open(repo, snap)?;
-    write_blocks_to_volume(&mut src, target_root, force, progress)
+    write_blocks_to_volume(&mut src, target_root, force, verify, progress)
 }
 
 /// Write a whole partition onto the partition at `target_root` (e.g. `F:\`
@@ -885,10 +913,14 @@ pub fn restore_image_to_volume(
 /// - Refuses to overwrite the Windows system drive (`SystemDrive`, typically `C:\`).
 /// - Refuses if the target partition is smaller than the backup.
 /// - Locks and dismounts the target volume before writing.
+///
+/// With `verify`, everything written is read back off the partition while
+/// it is still locked, before anything else can change it.
 pub fn write_blocks_to_volume(
     src: &mut dyn BlockSource,
     target_root: &str,
     force: bool,
+    verify: bool,
     progress: &mut dyn FnMut(&RestoreImageStats),
 ) -> Result<RestoreImageStats> {
     if !force {
@@ -984,10 +1016,10 @@ pub fn write_blocks_to_volume(
     let mut block_idx = 0usize;
     let mut offset = 0u64;
     let mut stats = RestoreImageStats {
-        blocks: 0,
-        bytes_written: 0,
         total_bytes: total,
+        ..Default::default()
     };
+    let mut log = verify.then(WriteLog::new);
 
     let write_res = (|| -> Result<()> {
         while offset < total {
@@ -1004,8 +1036,14 @@ pub fn write_blocks_to_volume(
                 buf.copy_from_slice(&data);
                 block_idx += 1;
                 stats.blocks += 1;
+                if let Some(l) = log.as_mut() {
+                    l.data(offset, buf);
+                }
             } else {
                 buf.fill(0);
+                if let Some(l) = log.as_mut() {
+                    l.zero(offset, len as u64);
+                }
             }
             file.write_all(buf).ctx(Path::new(&dev))?;
             stats.bytes_written += len as u64;
@@ -1013,6 +1051,31 @@ pub fn write_blocks_to_volume(
             progress(&stats);
         }
         file.sync_all().ctx(Path::new(&dev))?;
+        if let Some(log) = &log {
+            // Same handle (unbuffered) and same pieces as written.
+            let r = log.check(
+                &shown,
+                block_size,
+                &mut |p, n| {
+                    let buf = &mut raw[shift..shift + n];
+                    let mut done = 0;
+                    while done < n {
+                        let k = file.seek_read(&mut buf[done..], p + done as u64).ctx(Path::new(&dev))?;
+                        if k == 0 {
+                            break;
+                        }
+                        done += k;
+                    }
+                    Ok(buf[..done].to_vec())
+                },
+                &mut |d, t| {
+                    stats.verified = d;
+                    stats.verify_total = t;
+                    progress(&stats);
+                },
+            );
+            stats.verified = r.into_result()?;
+        }
         Ok(())
     })();
 
@@ -1821,7 +1884,7 @@ mod tests {
 
         // Restore to .img file and verify exact reconstructed bytes!
         let out_img = dir.0.join("restored.img");
-        let (path, rstats) = restore_image_to_file(&repo, &snap1, &out_img, &mut |_| {}).unwrap();
+        let (path, rstats) = restore_image_to_file(&repo, &snap1, &out_img, true, &mut |_| {}).unwrap();
         assert_eq!(path, out_img);
         assert_eq!(rstats.blocks, 2);
         assert_eq!(rstats.total_bytes, total_bytes);
@@ -1842,7 +1905,7 @@ mod tests {
         assert!(vq.ok(), "the index is intact: {vq:?}");
         let vf = verify::verify(&mut repo, true, &mut |_, _| {}).unwrap();
         assert_eq!(vf.damaged_images.len(), 1, "{vf:?}");
-        assert!(restore_image_to_file(&repo, &snap1, &dir.0.join("bad.img"), &mut |_| {}).is_err());
+        assert!(restore_image_to_file(&repo, &snap1, &dir.0.join("bad.img"), false, &mut |_| {}).is_err());
         raw[100] ^= 0xFF;
         fs::write(&file1, &raw).unwrap();
         fs::rename(&file1, file1.with_extension("moved")).unwrap();

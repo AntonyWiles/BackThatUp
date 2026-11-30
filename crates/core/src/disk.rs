@@ -27,7 +27,8 @@ use windows_sys::Win32::System::Ioctl::{
     IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_UPDATE_PROPERTIES,
 };
 
-use crate::archive::{Archive, DiskInfo};
+use crate::archive::{Archive, DiskInfo, Uncached};
+use crate::readback::{WriteLog, read_uncached};
 use crate::error::{Error, IoCtx, Result};
 
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -162,6 +163,15 @@ pub trait DiskTarget {
     fn fresh(&self) -> bool;
     fn write_at(&mut self, pos: u64, data: &[u8]) -> Result<()>;
     fn read_at(&mut self, pos: u64, len: usize) -> Result<Vec<u8>>;
+    /// Make what was written reach the device.
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Read what was written back off the device (not from a cache), to
+    /// verify a restore.
+    fn read_back(&mut self, pos: u64, len: usize) -> Result<Vec<u8>> {
+        self.read_at(pos, len)
+    }
     fn finish(&mut self) -> Result<()>;
     fn name(&self) -> String;
 }
@@ -172,6 +182,7 @@ pub struct ImageFile {
     path: PathBuf,
     size: u64,
     sector: u32,
+    uncached: Option<Uncached>,
 }
 
 impl ImageFile {
@@ -197,7 +208,7 @@ impl ImageFile {
             );
         }
         file.set_len(size).ctx(path)?;
-        Ok(ImageFile { file, path: path.to_path_buf(), size, sector: sector.max(512) })
+        Ok(ImageFile { file, path: path.to_path_buf(), size, sector: sector.max(512), uncached: None })
     }
 }
 
@@ -229,6 +240,15 @@ impl DiskTarget for ImageFile {
             done += n;
         }
         Ok(buf)
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.file.sync_all().ctx(&self.path)
+    }
+    fn read_back(&mut self, pos: u64, len: usize) -> Result<Vec<u8>> {
+        if self.uncached.is_none() {
+            self.uncached = Some(Uncached::open(&self.path)?);
+        }
+        read_uncached(self.uncached.as_mut().expect("just opened"), pos, len)
     }
     fn finish(&mut self) -> Result<()> {
         self.file.sync_all().ctx(&self.path)
@@ -345,6 +365,11 @@ impl DiskTarget for PhysicalDisk {
         let at = (pos - a) as usize;
         Ok(buf[at..at + len].to_vec())
     }
+    fn flush(&mut self) -> Result<()> {
+        self.file
+            .sync_all()
+            .map_err(|e| Error::Invalid(format!("disk {}: {e}", self.number)))
+    }
     fn finish(&mut self) -> Result<()> {
         self.file
             .sync_all()
@@ -377,6 +402,8 @@ pub struct DiskProgress {
     pub total: u64,
     /// The part being written.
     pub part: String,
+    /// Verify: bytes read back and checked (when done, all written).
+    pub verified: u64,
 }
 
 /// Why `disk` of a version can't go onto a target of `size` bytes with
@@ -397,12 +424,15 @@ pub fn unfit(disk: &DiskInfo, size: u64, sector: u32) -> Option<String> {
     None
 }
 
-/// Write disk `disk_id` of version `id` onto `target`.
+/// Write disk `disk_id` of version `id` onto `target`. With `verify`,
+/// every partition's data is read back and checked afterwards (before the
+/// partition table is fitted to the disk, which changes it on purpose).
 pub fn restore_disk(
     archive: &Archive,
     id: u32,
     disk_id: &str,
     target: &mut dyn DiskTarget,
+    verify: bool,
     progress: &mut dyn FnMut(&DiskProgress),
 ) -> Result<DiskProgress> {
     let v = archive.version(id)?.clone();
@@ -438,6 +468,7 @@ pub fn restore_disk(
         target.write_at(from, &zero)?;
     }
     let zero = vec![0u8; v.block_size.max(4096) as usize];
+    let mut log = verify.then(WriteLog::new);
     for &i in &parts {
         let part = &v.parts[i];
         let base = part.partition.offset;
@@ -452,6 +483,9 @@ pub fn restore_disk(
             }
             let data = crate::partition::BlockSource::read(&mut r, n)?;
             target.write_at(at, &data[..len as usize])?;
+            if let Some(l) = log.as_mut() {
+                l.data(at, &data[..len as usize]);
+            }
             st.done += u64::from(b.length);
             progress(&st);
         }
@@ -463,6 +497,9 @@ pub fn restore_disk(
                     let len = clip(base + p, n);
                     if len > 0 {
                         target.write_at(base + p, &zero[..len as usize])?;
+                        if let Some(l) = log.as_mut() {
+                            l.zero(base + p, len);
+                        }
                     }
                     p += n;
                     st.done += n;
@@ -470,6 +507,25 @@ pub fn restore_disk(
                 }
             }
         }
+    }
+    if let Some(log) = &log {
+        target.flush()?;
+        st.part = "verifying".into();
+        st.done = 0;
+        st.total = log.bytes();
+        progress(&st);
+        let name = target.name();
+        let r = log.check(
+            &name,
+            u64::from(v.block_size.max(4096)),
+            &mut |p, n| target.read_back(p, n),
+            &mut |d, t| {
+                st.done = d;
+                st.total = t;
+                progress(&st);
+            },
+        );
+        st.verified = r.into_result()?;
     }
     if disk.style.eq_ignore_ascii_case("GPT") {
         st.part = "partition table".into();
@@ -582,6 +638,39 @@ mod tests {
         }
         fn name(&self) -> String {
             "memory".into()
+        }
+    }
+
+    /// Drops the third data write after 1 MiB (a partition block).
+    struct Lossy(Mem, u32);
+
+    impl DiskTarget for Lossy {
+        fn size(&self) -> u64 {
+            self.0.size()
+        }
+        fn sector_size(&self) -> u32 {
+            self.0.sector_size()
+        }
+        fn fresh(&self) -> bool {
+            false
+        }
+        fn write_at(&mut self, pos: u64, data: &[u8]) -> Result<()> {
+            if (MIB..3 * MIB).contains(&pos) && data.iter().any(|&b| b != 0) {
+                self.1 += 1;
+                if self.1 == 3 {
+                    return Ok(());
+                }
+            }
+            self.0.write_at(pos, data)
+        }
+        fn read_at(&mut self, pos: u64, len: usize) -> Result<Vec<u8>> {
+            self.0.read_at(pos, len)
+        }
+        fn finish(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn name(&self) -> String {
+            "lossy".into()
         }
     }
 
@@ -765,7 +854,7 @@ mod tests {
 
         // A bigger disk full of old data.
         let mut big = Mem(vec![0x5Au8; 8 * MIB as usize], 512);
-        restore_disk(&a, 2, "disk-1", &mut big, &mut |_| {}).unwrap();
+        restore_disk(&a, 2, "disk-1", &mut big, true, &mut |_| {}).unwrap();
         // The primary header and protective MBR now name the bigger disk.
         assert_eq!(big.0[..446], d[..446], "boot code");
         assert_eq!(big.0[1024..3 * MIB as usize], d[1024..3 * MIB as usize], "table and partitions");
@@ -774,14 +863,22 @@ mod tests {
         // A sparse image the same size as the disk: byte for byte.
         let img = dir.join("D.img");
         let mut f = ImageFile::create(&img, d.len() as u64, 512).unwrap();
-        restore_disk(&a, 2, "disk-1", &mut f, &mut |_| {}).unwrap();
+        restore_disk(&a, 2, "disk-1", &mut f, true, &mut |_| {}).unwrap();
         drop(f);
         assert_eq!(std::fs::read(&img).unwrap(), d);
         assert!(ImageFile::create(&img, 1, 512).is_err(), "never overwrites");
 
+        // A disk that silently loses one write: verify catches it, and a
+        // restore without verify doesn't notice.
+        let mut lossy = Lossy(Mem(vec![0x5Au8; 8 * MIB as usize], 512), 0);
+        let e = restore_disk(&a, 2, "disk-1", &mut lossy, true, &mut |_| {}).unwrap_err().to_string();
+        assert!(e.contains("differ from the backup"), "{e}");
+        let mut lossy = Lossy(Mem(vec![0x5Au8; 8 * MIB as usize], 512), 0);
+        restore_disk(&a, 2, "disk-1", &mut lossy, false, &mut |_| {}).unwrap();
+
         // Too small for the second partition.
         let mut small = Mem(vec![0u8; 2 * MIB as usize], 512);
-        assert!(restore_disk(&a, 2, "disk-1", &mut small, &mut |_| {}).is_err());
+        assert!(restore_disk(&a, 2, "disk-1", &mut small, false, &mut |_| {}).is_err());
         drop(a);
         let _ = std::fs::remove_dir_all(&dir);
     }

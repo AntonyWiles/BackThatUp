@@ -12,6 +12,7 @@ use ntfs::{Ntfs, NtfsAttributeFlags, NtfsFile, NtfsReadSeek};
 
 use crate::archive::{Archive, VersionReader};
 use crate::error::{Error, IoCtx, Result};
+use crate::readback::{FileCheck, FileHasher};
 
 /// NTFS metadata files ($MFT, $Bitmap, $Extend...) have the first records.
 const FIRST_USER_RECORD: u64 = 16;
@@ -38,6 +39,8 @@ pub struct CopyStats {
     pub bytes: u64,
     /// Files that could not be copied, with why.
     pub errors: Vec<String>,
+    /// Verify: files read back and found the same as the backup.
+    pub verified: u64,
 }
 
 struct Child {
@@ -173,11 +176,14 @@ impl Browser {
     }
 
     /// Copy the file or folder at `path` (all of it for "") into the folder
-    /// `target`. Files that can't be copied are listed, not fatal.
+    /// `target`. Files that can't be copied are listed, not fatal. With
+    /// `verify`, every file is read back afterwards and compared with what
+    /// was copied; files that differ are listed as errors.
     pub fn copy_out(
         &mut self,
         path: &str,
         target: &Path,
+        verify: bool,
         progress: &mut dyn FnMut(&CopyStats, &str),
     ) -> Result<CopyStats> {
         let rec = self.find(path)?;
@@ -191,7 +197,17 @@ impl Browser {
         if dest != target && dest.exists() {
             return Err(Error::Invalid(format!("{} already exists", dest.display())));
         }
-        self.copy_rec(rec, path, &dest, &mut st, progress)?;
+        let mut checks = verify.then(Vec::new);
+        self.copy_rec(rec, path, &dest, &mut st, &mut checks, progress)?;
+        if let Some(c) = checks {
+            let r = crate::readback::check_files(&c, &mut |_, _, cur| progress(&st, cur));
+            st.verified = c.len() as u64 - r.different;
+            let more = r.different - r.problems.len() as u64;
+            st.errors.extend(r.problems);
+            if more > 0 {
+                st.errors.push(format!("{more} more files read back different"));
+            }
+        }
         Ok(st)
     }
 
@@ -201,6 +217,7 @@ impl Browser {
         shown: &str,
         dest: &Path,
         st: &mut CopyStats,
+        checks: &mut Option<Vec<FileCheck>>,
         progress: &mut dyn FnMut(&CopyStats, &str),
     ) -> Result<()> {
         let is_dir = match self.ntfs.file(&mut self.fs, rec) {
@@ -212,8 +229,14 @@ impl Browser {
             }
         };
         if !is_dir {
-            match self.copy_file(rec, dest, st) {
-                Ok(()) => st.files += 1,
+            let mut h = checks.is_some().then(FileHasher::default);
+            match self.copy_file(rec, dest, st, &mut h) {
+                Ok(()) => {
+                    st.files += 1;
+                    if let (Some(c), Some(h)) = (checks.as_mut(), h) {
+                        c.push(h.finish(dest, shown));
+                    }
+                }
                 Err(e) => st.errors.push(format!("{shown}: {e}")),
             }
             progress(st, shown);
@@ -231,12 +254,12 @@ impl Browser {
         for k in kids {
             let name = k.entry.name;
             let child = if shown.is_empty() { name.clone() } else { format!("{shown}\\{name}") };
-            self.copy_rec(k.record, &child, &dest.join(&name), st, progress)?;
+            self.copy_rec(k.record, &child, &dest.join(&name), st, checks, progress)?;
         }
         Ok(())
     }
 
-    fn copy_file(&mut self, rec: u64, dest: &Path, st: &mut CopyStats) -> Result<()> {
+    fn copy_file(&mut self, rec: u64, dest: &Path, st: &mut CopyStats, hash: &mut Option<FileHasher>) -> Result<()> {
         let f = self.ntfs.file(&mut self.fs, rec).map_err(|e| ntfs_err("file", e))?;
         let modified = f.info().ok().map(|i| i.modification_time().nt_timestamp());
         let mut out = File::create(dest).ctx(dest)?;
@@ -264,6 +287,9 @@ impl Browser {
                     break;
                 }
                 out.write_all(&buf[..n]).ctx(dest)?;
+                if let Some(h) = hash.as_mut() {
+                    h.update(&buf[..n]);
+                }
                 st.bytes += n as u64;
             }
         }

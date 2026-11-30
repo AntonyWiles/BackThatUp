@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
 
 use crate::error::{Error, IoCtx, Result};
+use crate::readback::FileHasher;
 use crate::repo::Repo;
 use crate::snapshot::{Entry, Kind, Snapshot};
 
@@ -20,16 +21,21 @@ pub struct Stats {
     pub dirs: u64,
     pub bytes: u64,
     pub errors: Vec<String>,
+    /// Verify: files read back and found the same as the backup.
+    pub verified: u64,
 }
 
 /// Restore `snap` into `target`, which must not exist or be empty.
 /// `only` restricts it to one file or folder inside the snapshot
-/// (a `/`-separated path relative to the snapshot source).
+/// (a `/`-separated path relative to the snapshot source). With `verify`,
+/// every file is read back afterwards and compared with what was written;
+/// files that differ are listed as errors.
 pub fn restore(
     repo: &Repo,
     snap: &Snapshot,
     target: &Path,
     only: Option<&str>,
+    verify: bool,
     progress: &mut dyn FnMut(&Stats, &str),
 ) -> Result<Stats> {
     if target.exists() && fs::read_dir(target).ctx(target)?.next().is_some() {
@@ -49,6 +55,7 @@ pub fn restore(
     let mut stats = Stats::default();
     let mut dirs: Vec<(PathBuf, &Entry)> = Vec::new();
     let mut matched = 0usize;
+    let mut checks = verify.then(Vec::new);
 
     for entry in snap.entries.iter().filter(|e| selected(e)) {
         matched += 1;
@@ -66,10 +73,16 @@ pub fn restore(
                 stats.dirs += 1;
                 dirs.push((dest.clone(), entry));
             }),
-            Kind::File => restore_file(repo, entry, &dest).map(|_| {
-                stats.files += 1;
-                stats.bytes += entry.size;
-            }),
+            Kind::File => {
+                let mut h = checks.is_some().then(FileHasher::default);
+                write_file(repo, entry, &dest, h.as_mut()).map(|_| {
+                    stats.files += 1;
+                    stats.bytes += entry.size;
+                    if let (Some(c), Some(h)) = (checks.as_mut(), h) {
+                        c.push(h.finish(&dest, &entry.path));
+                    }
+                })
+            }
         };
         if let Err(e) = result {
             stats.errors.push(e.to_string());
@@ -85,6 +98,16 @@ pub fn restore(
         set_attrs(dest, entry.attrs);
     }
 
+    if let Some(c) = checks {
+        let r = crate::readback::check_files(&c, &mut |_, _, cur| progress(&stats, cur));
+        stats.verified = c.len() as u64 - r.different;
+        let more = r.different - r.problems.len() as u64;
+        stats.errors.extend(r.problems);
+        if more > 0 {
+            stats.errors.push(format!("{more} more files read back different"));
+        }
+    }
+
     if matched == 0 && only.is_some() {
         return Err(Error::Invalid(format!(
             "'{}' is not in this snapshot",
@@ -95,6 +118,10 @@ pub fn restore(
 }
 
 pub(crate) fn restore_file(repo: &Repo, entry: &Entry, dest: &Path) -> Result<()> {
+    write_file(repo, entry, dest, None)
+}
+
+fn write_file(repo: &Repo, entry: &Entry, dest: &Path, mut hash: Option<&mut FileHasher>) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).ctx(parent)?;
     }
@@ -103,6 +130,9 @@ pub(crate) fn restore_file(repo: &Repo, entry: &Entry, dest: &Path) -> Result<()
     for id in &entry.chunks {
         let data = repo.get_chunk(id)?;
         f.write_all(&data).ctx(dest)?;
+        if let Some(h) = hash.as_deref_mut() {
+            h.update(&data);
+        }
         written += data.len() as u64;
     }
     if written != entry.size {

@@ -27,6 +27,7 @@ pub mod ignore;
 pub mod object;
 pub mod partition;
 pub mod protect;
+pub mod readback;
 pub mod repo;
 pub mod restore;
 pub mod snapshot;

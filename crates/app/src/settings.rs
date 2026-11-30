@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use btu_jobs::Store;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     /// Start the window as administrator (asking Windows first), so backups
@@ -16,6 +16,14 @@ pub struct Settings {
     /// Where the window was when it was last closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowPlace>,
+    /// Read every restore back afterwards and check it against the backup.
+    pub verify_restore: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings { always_admin: false, window: None, verify_restore: true }
+    }
 }
 
 /// The window's normal (not maximized) place on screen, in physical
@@ -72,6 +80,7 @@ mod tests {
         let s = Settings {
             always_admin: true,
             window: Some(WindowPlace { x: 10, y: 20, width: 1600, height: 900, maximized: true }),
+            verify_restore: false,
         };
         s.save(&st).unwrap();
         assert_eq!(Settings::load(&st), s);
@@ -89,6 +98,7 @@ mod tests {
         assert_eq!(Settings::load(&st), Settings::default());
         fs::write(path(&st), br#"{"always_admin": true, "later_setting": 3}"#).unwrap();
         assert!(Settings::load(&st).always_admin);
+        assert!(Settings::load(&st).verify_restore, "on unless turned off");
         fs::write(path(&st), b"{}").unwrap();
         assert!(!Settings::load(&st).always_admin);
         let _ = fs::remove_dir_all(&dir);

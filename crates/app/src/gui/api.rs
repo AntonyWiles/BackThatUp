@@ -213,7 +213,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "editor_save", "editor_cancel", "editor_delete",
             "tree_tick path= on=", "tree_open path= [open=] [files=]",
             "restore_open repo= (a folder, or a .btu backup file)", "restore_select index= (or id= in a .btu)", "restore_cd path=", "restore_pick path=",
-            "restore_target path=", "restore_start", "restore_image file= (a .btu backup to a .img file)", "restore_disks", "restore_new_partition disk= size=", "restore_over root=", "restore_partition_panel on=", "restore_part index=", "restore_disk_panel on=", "restore_disk target= | file= [disk=]", "restore_mount", "restore_unmount", "test_restore", "verify full=",
+            "restore_target path=", "restore_start", "restore_image file= (a .btu backup to a .img file)", "restore_disks", "restore_new_partition disk= size=", "restore_over root=", "restore_partition_panel on=", "restore_part index=", "restore_disk_panel on=", "restore_disk target= | file= [disk=]", "restore_mount", "restore_unmount", "test_restore", "verify full=", "restore_verify on=",
             "map_scan path=", "map_zoom path=[names...]", "map_tab tab=all|largest",
             "menu path= action=open|reveal|copy|map|skip|unskip", "menu job= action=run|edit|toggle|open_dest", "menu_items path=",
             "clean_scan", "clean_select id= on=", "clean_delete confirm=true",
@@ -405,6 +405,10 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
                 .as_bool()
                 .ok_or("'always_admin' must be true or false")?;
             super::prefs::set_always_admin(app, on).map(|m| json!(m))
+        }
+        "restore_verify" => {
+            let on = arg(body, "on")?.as_bool().ok_or("'on' must be true or false")?;
+            super::prefs::set_verify_restore(app, on).map(|()| json!(on))
         }
         "service" => super::prefs::service_action(app, arg_str(body, "action")?).map(|m| json!(m)),
         "banner_close" => {
@@ -925,6 +929,7 @@ fn state(app: &App) -> Value {
         "elevated": app.prefs.elevated,
         "banner": !app.prefs.elevated && !app.prefs.banner_closed,
         "always_admin": crate::settings::Settings::load(&app.store).always_admin,
+        "verify_restore": app.prefs.settings.as_ref().map_or_else(|| crate::settings::Settings::load(&app.store).verify_restore, |s| s.verify_restore),
         "service": crate::service::status().map(|s| s.describe()),
         "restore": restore,
         "map": map,

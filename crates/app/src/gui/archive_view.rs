@@ -314,6 +314,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     // Bottom, for files: the folder they go to.
     let mut restore: Option<String> = None;
     let mut drive: Option<DriveAction> = None;
+    let verify_was = super::prefs::verify_restore(app);
+    let mut verify = verify_was;
     if !whole_on {
         egui::Panel::bottom("archive_restore_bar")
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 8)))
@@ -333,6 +335,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     } else {
                         format!("'{}'", av.pick.rsplit('\\').next().unwrap_or(&av.pick))
                     };
+                    ui.checkbox(&mut verify, "Verify");
                     if style::primary(
                         ui,
                         !busy && !app.restore.target.trim().is_empty(),
@@ -382,7 +385,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let av = app.restore.archive.as_mut().expect("open");
     let mut whole_job = None;
     if let Some(w) = av.whole.as_mut() {
-        let (job, pick) = whole_panel(w, &v, part_ix, &av.path, elevated, busy, &mut app.picker, ui);
+        let (job, pick) = whole_panel(w, &v, part_ix, &av.path, elevated, busy, &mut verify, &mut app.picker, ui);
         whole_job = job;
         if let Some(p) = pick {
             av.select_part(p);
@@ -397,6 +400,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             restore = Some(p);
         }
     }
+    super::prefs::keep_verify_restore(app, verify_was, verify);
     if let Some(job) = whole_job {
         start_whole(app, ctx, job);
         return;
@@ -610,6 +614,7 @@ fn files(av: &mut ArchiveView, v: &Version, ui: &mut egui::Ui) -> Option<String>
 /// Copy `item` ("" = everything) of the selected version into the target
 /// folder, in the background.
 pub fn start_restore(app: &mut App, ctx: &egui::Context, item: &str) -> Result<String, String> {
+    let verify = super::prefs::verify_restore(app);
     let Some(av) = app.restore.archive.as_ref() else {
         return Err("open a backup file first".into());
     };
@@ -634,17 +639,18 @@ pub fn start_restore(app: &mut App, ctx: &egui::Context, item: &str) -> Result<S
             let mut b = Browser::open_part(&a, id, part).map_err(|e| e.to_string())?;
             let target = PathBuf::from(&target);
             let st = b
-                .copy_out(&item, &target, &mut |s, cur| {
+                .copy_out(&item, &target, verify, &mut |s, cur| {
                     if !cancel.load(Ordering::Relaxed) {
                         set(format!("{} files, {}  {cur}", s.files, human_bytes(s.bytes)))
                     }
                 })
                 .map_err(|e| e.to_string())?;
             let msg = format!(
-                "Restored {} files ({}) from backup #{id} to {}",
+                "Restored {} files ({}) from backup #{id} to {}{}",
                 st.files,
                 human_bytes(st.bytes),
-                target.display()
+                target.display(),
+                if verify { format!(", {} verified", st.verified) } else { String::new() }
             );
             if st.errors.is_empty() {
                 Ok(msg)
@@ -855,6 +861,7 @@ fn whole_panel(
     backup_file: &Path,
     elevated: bool,
     busy: bool,
+    verify: &mut bool,
     pick: &mut Option<picker::Picker>,
     ui: &mut egui::Ui,
 ) -> (Option<WholeJob>, Option<usize>) {
@@ -933,6 +940,10 @@ fn whole_panel(
                     .and_then(|d| d.iter().find(|d| d.number == n))
                     .cloned()
             };
+            if w.sel.is_some() {
+                ui.checkbox(verify, "Verify");
+                ui.add_space(4.0);
+            }
             match w.sel.clone() {
                 None => {}
                 Some(Sel::Over(root)) => {
@@ -1215,6 +1226,8 @@ pub fn start_image(app: &mut App, ctx: &egui::Context, file: PathBuf) {
 }
 
 fn start_whole(app: &mut App, ctx: &egui::Context, job: WholeJob) {
+    let verify = super::prefs::verify_restore(app);
+    let checked = if verify { ", verified" } else { "" };
     let Some(av) = app.restore.archive.as_ref() else { return };
     let Some(id) = av.selected else { return };
     let path = av.path.clone();
@@ -1228,22 +1241,31 @@ fn start_whole(app: &mut App, ctx: &egui::Context, job: WholeJob) {
     app.spawn(ctx, title, None, move |set, _| {
         let mut say = |m: &str| set(m.to_string());
         let r = match job {
-            WholeJob::New { disk, size } => btu_jobs::newpart::restore_to_new_partition(&path, id, part, disk, size, &mut say)
-                .map(|at| format!("Restored backup #{id} to {at}")),
-            WholeJob::Replace { root } => btu_jobs::newpart::restore_over_partition(&path, id, part, &root, &mut say)
-                .map(|at| format!("Restored backup #{id} over {at}")),
-            WholeJob::Disk { disk, target } => btu_jobs::newpart::restore_whole_disk(&path, id, &disk, target, &mut say)
-                .map(|at| format!("Restored backup #{id} to {at}")),
-            WholeJob::DiskImage { disk, file } => btu_jobs::newpart::restore_disk_to_image(&path, id, &disk, &file, &mut say)
-                .map(|at| format!("Restored backup #{id} to {at}")),
+            WholeJob::New { disk, size } => {
+                btu_jobs::newpart::restore_to_new_partition(&path, id, part, disk, size, verify, &mut say)
+                    .map(|at| format!("Restored backup #{id} to {at}{checked}"))
+            }
+            WholeJob::Replace { root } => btu_jobs::newpart::restore_over_partition(&path, id, part, &root, verify, &mut say)
+                .map(|at| format!("Restored backup #{id} over {at}{checked}")),
+            WholeJob::Disk { disk, target } => {
+                btu_jobs::newpart::restore_whole_disk(&path, id, &disk, target, verify, &mut say)
+                    .map(|at| format!("Restored backup #{id} to {at}{checked}"))
+            }
+            WholeJob::DiskImage { disk, file } => {
+                btu_jobs::newpart::restore_disk_to_image(&path, id, &disk, &file, verify, &mut say)
+                    .map(|at| format!("Restored backup #{id} to {at}{checked}"))
+            }
             WholeJob::Image { file } => (|| {
                 let a = Archive::open(&path).map_err(|e| e.to_string())?;
                 let mut src = a.part_reader(id, part).map_err(|e| e.to_string())?;
-                btu_core::partition::write_blocks_to_file(&mut src, &file, &mut |s| {
+                btu_core::partition::write_blocks_to_file(&mut src, &file, verify, &mut |s| {
+                    if s.verify_total > 0 {
+                        return say(&btu_jobs::newpart::image_verify_line(s));
+                    }
                     say(&format!("{} of {} written", human_bytes(s.bytes_written), human_bytes(s.total_bytes)))
                 })
                 .map_err(|e| e.to_string())?;
-                Ok(format!("Wrote backup #{id} to {}", file.display()))
+                Ok(format!("Wrote backup #{id} to {}{checked}", file.display()))
             })(),
         };
         Done::Message(r)
