@@ -5,6 +5,7 @@ mod applog;
 mod elevate;
 mod gui;
 mod mount;
+mod netsession;
 mod service;
 mod settings;
 
@@ -2161,6 +2162,30 @@ fn cmd_run(store: &Store, a: &Args) -> Result<(), String> {
         println!("Nothing to run.");
         return Ok(());
     }
+    // The service: jobs on mapped network drives run in a logon session
+    // of their own, where those letters can be mapped for them alone.
+    match netsession::rerun_in_own_session(&jobs) {
+        None => {}
+        Some(Ok(code)) => std::process::exit(code),
+        Some(Err(e)) => {
+            // Each job fails with the reason, as if it had run.
+            for job in &jobs {
+                let t = now_secs();
+                let rec = btu_jobs::RunRecord {
+                    started: t,
+                    finished: t,
+                    summary: e.clone(),
+                    sources: job.sources.clone(),
+                    ..Default::default()
+                };
+                let _ = store.record(&job.name, rec.clone());
+                if a.flag("--progress") {
+                    println!("R {}", serde_json::to_string(&rec).unwrap_or_default());
+                }
+            }
+            return Err(e);
+        }
+    }
     if a.flag("--progress") {
         // Machine-readable, for the window: "P <status>" lines, then
         // "R <record json>" per job.
@@ -2311,8 +2336,13 @@ fn relaunched_as_admin(store: &Store, given: &[String]) -> bool {
 
 /// `btu service status|install|uninstall|start|stop|run`.
 fn cmd_service(store: &Store, rest: &[String]) -> Result<(), String> {
-    const USE: &str = "usage: btu service status | install | uninstall | start | stop | run";
+    const USE: &str = "usage: btu service status | install | uninstall | start | stop | run | shares \
+                       | sign-in <T: | \\\\server\\share> [--unc \\\\server\\share] [--user NAME] \
+                       | sign-out <T: | \\\\server\\share>";
     let (sub, more) = rest.split_first().ok_or(USE)?;
+    if matches!(sub.as_str(), "shares" | "sign-in" | "sign-out") {
+        return cmd_service_shares(store, sub, more);
+    }
     Args::parse(more, &[], &[])?;
     let msg = match sub.as_str() {
         "status" => {
@@ -2333,6 +2363,77 @@ fn cmd_service(store: &Store, rest: &[String]) -> Result<(), String> {
     };
     println!("{msg}");
     Ok(())
+}
+
+/// `btu service shares | sign-in | sign-out`: the network shares the service
+/// signs in to by itself. All need administrator rights.
+fn cmd_service_shares(store: &Store, sub: &str, rest: &[String]) -> Result<(), String> {
+    use btu_jobs::netshares::{self, Place};
+    let a = Args::parse(rest, &["--unc", "--user"], &[])?;
+    match sub {
+        "shares" => {
+            let stored = netshares::load()?;
+            for s in &stored {
+                println!("{:<4}{}  {}", s.letter.map(|l| format!("{l}:")).unwrap_or_default(), s.unc, s.user);
+            }
+            let jobs = store.load()?.jobs;
+            for (l, u) in netsession::unsigned(&jobs, &stored) {
+                println!("{:<4}{u}  (not signed in)", l.map(|l| format!("{l}:")).unwrap_or_default());
+            }
+            if stored.is_empty() && netsession::used(&jobs).is_empty() {
+                println!("No network shares.");
+            }
+            Ok(())
+        }
+        "sign-in" => {
+            let p = a.positional(1, 1, "service sign-in <T: | \\\\server\\share>")?;
+            let (letter, unc) = match netsession::parse_place(&p[0])? {
+                Place::Letter(l) => {
+                    let unc = a
+                        .opt("--unc")
+                        .map(str::to_string)
+                        .or_else(|| netsession::mapped_unc(l))
+                        .ok_or_else(|| format!("{l}: is not a network drive here; give its share with --unc \\\\server\\share"))?;
+                    (Some(l), unc)
+                }
+                Place::Unc(_) => (None, p[0].trim_end_matches('\\').to_string()),
+            };
+            // With --user and a password piped in: no prompt (for scripts).
+            let given = match a.opt("--user") {
+                Some(u) if !std::io::IsTerminal::is_terminal(&std::io::stdin()) => {
+                    let mut pass = String::new();
+                    std::io::stdin().read_line(&mut pass).map_err(|e| format!("reading the password: {e}"))?;
+                    Some((u.to_string(), pass.trim_end_matches(['\r', '\n']).to_string()))
+                }
+                _ => None,
+            };
+            let given = match (given, a.opt("--user")) {
+                (Some(g), _) => Some(g),
+                (None, Some(u)) => match netsession::prompt(&unc, Some(u), None)? {
+                    Some(c) => Some(c),
+                    None => return Err("cancelled".into()),
+                },
+                (None, None) => None,
+            };
+            match netsession::sign_in(letter, &unc, given, None)? {
+                Some(m) => {
+                    println!("The service signs in to {m}.");
+                    Ok(())
+                }
+                None => Err("cancelled".into()),
+            }
+        }
+        _ => {
+            let p = a.positional(1, 1, "service sign-out <T: | \\\\server\\share>")?;
+            let place = netsession::parse_place(&p[0])?;
+            if netshares::remove(&place)? {
+                println!("Removed the service's sign-in for {}.", p[0]);
+            } else {
+                println!("The service has no sign-in for {}.", p[0]);
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Started by double-clicking (the console was created just for us): hide

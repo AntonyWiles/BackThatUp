@@ -8,13 +8,27 @@ use egui::{self, Color32, Margin, RichText};
 
 use super::{App, Done};
 use super::style::{self, AMBER, GREEN, MUTED, icon};
+use crate::netsession;
 use crate::service::{self, State};
 use crate::settings::Settings;
+use btu_jobs::netshares;
+
+/// A network share the jobs use, and whether the service can sign in to it.
+#[derive(Clone)]
+struct ShareRow {
+    letter: Option<char>,
+    unc: String,
+    /// The account the service signs in with; None: no sign-in. Always None
+    /// without administrator rights (the sign-ins can't be read then).
+    user: Option<String>,
+}
 
 pub struct View {
     pub settings: Option<Settings>,
     /// The service's state, and when it was asked.
     service: Option<(Result<State, String>, Instant)>,
+    /// Network shares for the service, and when they were looked up.
+    shares: Option<(Vec<ShareRow>, Instant)>,
     /// The banner was closed for this session.
     pub banner_closed: bool,
     pub elevated: bool,
@@ -27,6 +41,7 @@ impl Default for View {
         View {
             settings: None,
             service: None,
+            shares: None,
             banner_closed: false,
             elevated: crate::elevate::is_elevated(),
             iso: String::new(),
@@ -49,6 +64,82 @@ impl View {
 
     pub fn forget_service_state(&mut self) {
         self.service = None;
+        self.shares = None;
+    }
+
+    /// The shares enabled jobs use plus those the service has a sign-in
+    /// for, looked up again every few seconds.
+    fn shares(&mut self, store: &btu_jobs::Store) -> Vec<ShareRow> {
+        let stale = self
+            .shares
+            .as_ref()
+            .is_none_or(|(_, at)| at.elapsed() > Duration::from_secs(5));
+        if stale {
+            let jobs = store.load().map(|c| c.jobs).unwrap_or_default();
+            let stored = if self.elevated { netshares::load().unwrap_or_default() } else { Vec::new() };
+            let mut rows: Vec<ShareRow> = stored
+                .iter()
+                .map(|s| ShareRow { letter: s.letter, unc: s.unc.clone(), user: Some(s.user.clone()) })
+                .collect();
+            for (letter, unc) in netsession::unsigned(&jobs, &stored) {
+                rows.push(ShareRow { letter, unc, user: None });
+            }
+            rows.sort_by(|a, b| (a.letter.is_none(), a.letter, a.unc.to_lowercase()).cmp(&(b.letter.is_none(), b.letter, b.unc.to_lowercase())));
+            self.shares = Some((rows, Instant::now()));
+        }
+        self.shares.as_ref().map(|(r, _)| r.clone()).unwrap_or_default()
+    }
+}
+
+/// Sign the service in to network shares, one Windows prompt each, on a
+/// background thread. `rows`: (letter, share).
+fn sign_in_shares(app: &mut App, ctx: &egui::Context, rows: Vec<(Option<char>, String)>) {
+    app.prefs.forget_service_state();
+    let owner = super::folder_dialog::owner_hwnd();
+    app.spawn(ctx, "Network sign-in", None, move |_, _| {
+        let mut done = Vec::new();
+        for (letter, unc) in rows {
+            match netsession::sign_in(letter, &unc, None, (owner != 0).then_some(owner)) {
+                Ok(Some(m)) => done.push(m),
+                Ok(None) => {}
+                Err(e) => return Done::Message(Err(e)),
+            }
+        }
+        Done::Message(Ok(if done.is_empty() { "No change".into() } else { format!("Service: {}", done.join(", ")) }))
+    });
+}
+
+/// Sign in to, or forget, a share, as administrator: here when elevated,
+/// else through an elevated `btu service sign-in|sign-out`.
+fn share_action(app: &mut App, ctx: &egui::Context, row: &ShareRow, sign_in: bool) {
+    let place = match row.letter {
+        Some(l) => format!("{l}:"),
+        None => row.unc.clone(),
+    };
+    if !app.prefs.elevated {
+        let mut args = vec!["service".to_string(), if sign_in { "sign-in" } else { "sign-out" }.to_string(), place];
+        if sign_in && row.letter.is_some() {
+            args.extend(["--unc".to_string(), row.unc.clone()]);
+        }
+        args.extend(["--config".to_string(), app.store.config_path.to_string_lossy().into_owned()]);
+        app.prefs.forget_service_state();
+        if let Err(e) = crate::elevate::relaunch_elevated(&args) {
+            app.toast(e, false);
+        }
+        return;
+    }
+    if sign_in {
+        sign_in_shares(app, ctx, vec![(row.letter, row.unc.clone())]);
+        return;
+    }
+    app.prefs.forget_service_state();
+    let p = match row.letter {
+        Some(l) => netshares::Place::Letter(l),
+        None => netshares::Place::Unc(netshares::unc_root(&row.unc).unwrap_or_default()),
+    };
+    match netshares::remove(&p) {
+        Ok(_) => app.toast(format!("Removed: {place}"), true),
+        Err(e) => app.toast(e, false),
     }
 }
 
@@ -191,6 +282,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut restart = false;
     let mut always_changed = false;
     let mut make_iso = false;
+    let shares = if matches!(svc, Ok(State::NotInstalled)) { Vec::new() } else { app.prefs.shares(&app.store) };
+    let mut share_act: Option<(ShareRow, bool)> = None;
 
     style::page_header(ui, icon::SETTINGS, "Settings", |_| {});
     egui::ScrollArea::vertical().id_salt("settings_scroll").show(ui, |ui| {
@@ -259,6 +352,38 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     Err(_) => {}
                 }
             });
+            if !shares.is_empty() {
+                ui.add_space(8.0);
+                egui::Grid::new("service_shares").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
+                    for row in &shares {
+                        ui.label(RichText::new(row.letter.map(|l| format!("{l}:")).unwrap_or_default()).family(style::semibold()));
+                        ui.label(&row.unc);
+                        ui.horizontal(|ui| match &row.user {
+                            Some(u) => {
+                                style::dot(ui, GREEN, 4.0);
+                                ui.label(u);
+                            }
+                            None if elevated => {
+                                style::dot(ui, AMBER, 4.0);
+                                ui.label(RichText::new("Not signed in").color(AMBER));
+                            }
+                            None => {
+                                ui.label(RichText::new("?").color(MUTED));
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let label = if row.user.is_some() { "Change" } else { "Sign in" };
+                            if style::button(ui, icon::KEY, label).clicked() {
+                                share_act = Some((row.clone(), true));
+                            }
+                            if (row.user.is_some() || !elevated) && style::icon_button(ui, icon::DELETE, "Sign out").clicked() {
+                                share_act = Some((row.clone(), false));
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+            }
         });
         ui.add_space(10.0);
 
@@ -327,9 +452,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if make_iso {
         start_iso(app, ctx);
     }
+    if let Some((row, sign_in)) = share_act {
+        share_action(app, ctx, &row, sign_in);
+    }
     if let Some(a) = act {
         match service_action(app, a) {
-            Ok(m) => app.toast(m, true),
+            Ok(m) => {
+                app.toast(m, true);
+                // Just installed: sign it in to the shares the jobs use.
+                if a == "install" && elevated {
+                    let jobs = app.store.load().map(|c| c.jobs).unwrap_or_default();
+                    let stored = netshares::load().unwrap_or_default();
+                    let missing = netsession::unsigned(&jobs, &stored);
+                    if !missing.is_empty() {
+                        sign_in_shares(app, ctx, missing);
+                    }
+                }
+            }
             Err(e) => app.toast(e, false),
         }
     }

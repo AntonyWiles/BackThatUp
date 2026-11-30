@@ -485,6 +485,12 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut windows_sys::core::
         env!("CARGO_PKG_VERSION"),
         store.config_path.display()
     ));
+    // Each job in a process of its own: one can be stopped alone, and a job
+    // on a network drive can move to a logon session of its own (see
+    // `netsession`).
+    if let Ok(exe) = std::env::current_exe() {
+        runner::use_child_process(exe);
+    }
     // The scheduler runs on its own thread; this one waits for it.
     let s = store.clone();
     let worker = std::thread::spawn(move || run_scheduler(&s));

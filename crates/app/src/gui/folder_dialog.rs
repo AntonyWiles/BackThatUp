@@ -34,6 +34,11 @@ pub fn set_owner(hwnd: isize) {
     OWNER.store(hwnd, Ordering::Relaxed);
 }
 
+/// The main window, for dialogs shown from other threads.
+pub fn owner_hwnd() -> isize {
+    OWNER.load(Ordering::Relaxed)
+}
+
 fn owner() -> *mut c_void {
     match OWNER.load(Ordering::Relaxed) {
         0 => unsafe { GetActiveWindow() },

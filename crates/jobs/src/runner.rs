@@ -26,7 +26,8 @@ pub type Progress<'a> = &'a mut dyn FnMut(&str);
 /// Run one job now and record the result. Returns the record.
 pub fn run_job(store: &Store, job: &Job, progress: Progress) -> RunRecord {
     let started = now();
-    let (ok, summary, warnings, unreadable) = match run_inner(store, job, progress) {
+    let result = crate::netshares::connect(job).and_then(|()| run_inner(store, job, progress));
+    let (ok, summary, warnings, unreadable) = match result {
         Ok(o) => (true, o.summary, o.warnings, o.unreadable),
         Err(e) => (false, e, 0, 0),
     };

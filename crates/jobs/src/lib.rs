@@ -15,6 +15,7 @@ pub mod diskplan;
 pub mod folders;
 pub mod fsutil;
 pub mod mirror;
+pub mod netshares;
 pub mod newpart;
 pub mod runner;
 pub mod schedule;
