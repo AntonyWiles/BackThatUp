@@ -1,0 +1,8 @@
+[package]
+name = "btu-vdisk"
+description = "Read .vhd and .vhdx virtual disks (with checkpoint chains) and the partitions inside them"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

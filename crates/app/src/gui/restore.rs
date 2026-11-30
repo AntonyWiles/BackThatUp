@@ -783,6 +783,9 @@ pub fn start_restore(app: &mut App, ctx: &egui::Context) -> Result<String, Strin
     if v.target.trim().is_empty() {
         return Err("choose a folder to restore to".into());
     }
+    if btu_jobs::vdisk::is_virtual(v.target.trim()) {
+        return Err("files can't be restored into a virtual disk; choose a folder outside it".into());
+    }
     let (snap_id, snap) = v.snaps[sel].clone();
     let target = PathBuf::from(v.target.trim());
     let pick = v.pick.clone();

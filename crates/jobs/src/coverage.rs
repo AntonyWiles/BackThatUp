@@ -216,6 +216,8 @@ pub fn partition_roots(job: &Job, mounts: &HashMap<String, Vec<String>>) -> Vec<
         .filter_map(|s| btu_scan::partitions::normalize_root(s))
         .filter(|r| !r.starts_with(r"\\"))
         .collect();
+    // In a disk file: the whole disk, or the partition.
+    roots.extend(job.sources.iter().filter_map(|s| crate::vdisk::split(s)).map(|v| v.part_source()));
     if job.sources.iter().any(|s| btu_scan::partitions::parse_disk_source(s).is_some()) {
         for m in mounts.get(&job.name).into_iter().flatten() {
             if !roots.iter().any(|r| r.eq_ignore_ascii_case(m)) {

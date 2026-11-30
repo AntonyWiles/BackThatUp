@@ -24,7 +24,7 @@ struct Fake {
 }
 
 fn fill_block(index: u64, buf: &mut [u8]) {
-    if index % 2 == 0 {
+    if index.is_multiple_of(2) {
         let text = b"the quick brown fox jumps over the lazy dog 0123456789 ";
         for (i, b) in buf.iter_mut().enumerate() {
             *b = text[(i + index as usize) % text.len()];

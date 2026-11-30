@@ -175,6 +175,7 @@ dependencies = [
  "btu-mount",
  "btu-recovery",
  "btu-scan",
+ "btu-vdisk",
  "btu-vss",
  "egui",
  "egui-winit",
@@ -207,12 +208,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "btu-exfat"
+version = "0.1.0"
+
+[[package]]
+name = "btu-ext4"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "btu-jobs"
 version = "0.1.0"
 dependencies = [
  "blake3",
  "btu-core",
+ "btu-exfat",
+ "btu-ext4",
+ "btu-mount",
  "btu-scan",
+ "btu-vdisk",
  "btu-vss",
  "serde",
  "serde_json",
@@ -238,6 +254,10 @@ version = "0.1.0"
 dependencies = [
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "btu-vdisk"
+version = "0.1.0"
 
 [[package]]
 name = "btu-vss"

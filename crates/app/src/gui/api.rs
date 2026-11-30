@@ -742,7 +742,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
         },
         "stop_job" => {
             let name = arg_str(body, "name")?;
-            Ok(json!(btu_jobs::runner::stop_job(&name)))
+            Ok(json!(btu_jobs::runner::stop_job(name)))
         }
         "pointer_click" => {
             // A real click, in points, through egui's input: for checking

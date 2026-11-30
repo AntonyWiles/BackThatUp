@@ -10,7 +10,7 @@ use ntfs::indexes::NtfsFileNameIndex;
 use ntfs::structured_values::{NtfsFileAttributeFlags, NtfsFileNamespace};
 use ntfs::{Ntfs, NtfsAttributeFlags, NtfsFile, NtfsReadSeek};
 
-use crate::archive::{Archive, VersionReader};
+use crate::archive::Archive;
 use crate::error::{Error, IoCtx, Result};
 use crate::readback::{FileCheck, FileHasher};
 
@@ -50,9 +50,13 @@ struct Child {
 
 /// A version of a backup, opened to browse its files.
 pub struct Browser {
-    fs: VersionReader,
+    fs: Box<dyn ReadSeek>,
     ntfs: Ntfs,
 }
+
+/// What a [`Browser`] reads the NTFS from.
+pub trait ReadSeek: std::io::Read + std::io::Seek + Send {}
+impl<T: std::io::Read + std::io::Seek + Send> ReadSeek for T {}
 
 fn ntfs_err(what: &str, e: ntfs::NtfsError) -> Error {
     Error::Corrupt(format!("{what}: {e}"))
@@ -95,6 +99,15 @@ impl Browser {
                 ntfs_err("not a readable NTFS partition", e)
             }
         })?;
+        ntfs.read_upcase_table(&mut fs)
+            .map_err(|e| ntfs_err("reading the partition's name table", e))?;
+        Ok(Browser { fs: Box::new(fs), ntfs })
+    }
+
+    /// Browse the NTFS in `fs`: a partition read some other way (inside a
+    /// virtual disk, say).
+    pub fn open_reader(mut fs: Box<dyn ReadSeek>) -> Result<Browser> {
+        let mut ntfs = Ntfs::new(&mut fs).map_err(|e| ntfs_err("not a readable NTFS partition", e))?;
         ntfs.read_upcase_table(&mut fs)
             .map_err(|e| ntfs_err("reading the partition's name table", e))?;
         Ok(Browser { fs, ntfs })
@@ -310,7 +323,7 @@ pub fn restore_target(target: &str) -> Result<PathBuf> {
     Ok(t)
 }
 
-fn describe(fs: &mut VersionReader, f: &NtfsFile, name: String) -> Entry {
+fn describe(fs: &mut Box<dyn ReadSeek>, f: &NtfsFile, name: String) -> Entry {
     let (modified, attrs) = match f.info() {
         Ok(i) => (nt_time(i.modification_time().nt_timestamp()), i.file_attributes()),
         Err(_) => (0, NtfsFileAttributeFlags::empty()),

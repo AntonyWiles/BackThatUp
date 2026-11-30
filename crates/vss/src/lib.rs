@@ -70,9 +70,26 @@ pub struct Shadow {
     pub device: String,
 }
 
+/// What Hyper-V did for a VM whose disks were in the copy.
+#[derive(Debug, Clone)]
+pub struct VmCopy {
+    /// The VM's name, as Hyper-V gives it.
+    pub name: String,
+    /// The guest flushed its writes for the copy (a clean copy), rather
+    /// than the copy being taken under it (as after a power cut).
+    pub clean: bool,
+    /// Why not, when not.
+    pub why: String,
+}
+
 /// Shadow copies of the volumes some folders are on. Deleted on drop.
 pub struct ShadowSet {
     shadows: Vec<Shadow>,
+    /// VMs Hyper-V was asked about ([`ShadowSet::create_with`]).
+    pub vms: Vec<VmCopy>,
+    /// Hyper-V was asked and couldn't (no Hyper-V writer, or it failed):
+    /// the copy was taken without it.
+    pub hyperv_declined: Option<String>,
     /// Folders whose volume can't be shadow-copied (network shares, FAT
     /// drives), with the reason. [`ShadowSet::map`] returns `None` for them.
     pub unsupported: Vec<(String, String)>,
@@ -86,6 +103,19 @@ impl ShadowSet {
     /// Take shadow copies of the volumes `paths` are on, one per volume,
     /// all at the same instant. Fails if none of them can be copied.
     pub fn create<P: AsRef<Path>>(paths: &[P]) -> Result<ShadowSet, String> {
+        Self::create_with(paths, &[])
+    }
+
+    /// [`ShadowSet::create`], also asking Hyper-V to have the guests whose
+    /// disk files are among `vm_disks` flush their writes for the copy.
+    ///
+    /// Only VMs Hyper-V can copy while they run ("Online" in its
+    /// metadata) are asked: the others would be put in a saved state for
+    /// a moment, so they are left alone and copied as they are. If Hyper-V
+    /// can't do it (no Hyper-V, a VM with a GPU partition that can't have
+    /// checkpoints), the copy is taken without it.
+    pub fn create_with<P: AsRef<Path>>(paths: &[P], vm_disks: &[PathBuf]) -> Result<ShadowSet, String> {
+        let vm_disks: Vec<String> = vm_disks.iter().map(|p| plain(p).to_string_lossy().to_lowercase()).collect();
         let mut volumes: Vec<String> = Vec::new();
         let mut by_path: Vec<(String, String)> = Vec::new();
         let mut unsupported = Vec::new();
@@ -113,13 +143,13 @@ impl ShadowSet {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let worker = std::thread::Builder::new()
             .name("vss".into())
-            .spawn(move || worker(volumes, res_tx, stop_rx))
+            .spawn(move || worker(volumes, vm_disks, res_tx, stop_rx))
             .map_err(|e| format!("could not start the shadow copy thread: {e}"))?;
         let created = match res_rx.recv() {
             Ok(r) => r,
             Err(_) => Err("the shadow copy thread stopped unexpectedly".into()),
         };
-        let (shadows, refused, taken_ns) = match created {
+        let (shadows, refused, taken_ns, vms, hyperv_declined) = match created {
             Ok(c) => c,
             Err(e) => {
                 drop(stop_tx);
@@ -134,6 +164,8 @@ impl ShadowSet {
         }
         Ok(ShadowSet {
             shadows,
+            vms,
+            hyperv_declined,
             unsupported,
             taken_ns,
             stop: Some(stop_tx),
@@ -171,9 +203,9 @@ impl Drop for ShadowSet {
     }
 }
 
-type Created = (Vec<Shadow>, Vec<(String, String)>, u64);
+type Created = (Vec<Shadow>, Vec<(String, String)>, u64, Vec<VmCopy>, Option<String>);
 
-fn worker(volumes: Vec<String>, res: mpsc::Sender<Result<Created, String>>, stop: mpsc::Receiver<()>) {
+fn worker(volumes: Vec<String>, vm_disks: Vec<String>, res: mpsc::Sender<Result<Created, String>>, stop: mpsc::Receiver<()>) {
     unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
         if hr < 0 {
@@ -193,33 +225,88 @@ fn worker(volumes: Vec<String>, res: mpsc::Sender<Result<Created, String>>, stop
             EOAC_DYNAMIC_CLOAKING as u32,
             std::ptr::null(),
         );
-        match Backup::create() {
-            Ok(bc) => {
-                match bc.snapshot(&volumes) {
-                    Ok(created) => {
-                        let _ = res.send(Ok(created));
-                        // Hold the copies until the set is dropped.
-                        let _ = stop.recv();
-                        bc.complete();
-                    }
-                    Err(e) => {
-                        bc.abort();
-                        let _ = res.send(Err(e));
-                    }
+        // With Hyper-V first, if asked; without it if that fails.
+        let mut declined: Option<String> = None;
+        let tries: &[bool] = if vm_disks.is_empty() { &[false] } else { &[true, false] };
+        for &with_vms in tries {
+            let bc = match Backup::create() {
+                Ok(bc) => bc,
+                Err(e) => {
+                    let _ = res.send(Err(e));
+                    break;
                 }
-                // Releasing the object deletes the (non-persistent) copies.
-                drop(bc);
-            }
-            Err(e) => {
-                let _ = res.send(Err(e));
+            };
+            let disks: &[String] = if with_vms { &vm_disks } else { &[] };
+            match bc.snapshot(&volumes, disks) {
+                Ok((sh, refused, t, vms, _)) => {
+                    let _ = res.send(Ok((sh, refused, t, vms, declined.take())));
+                    // Hold the copies until the set is dropped.
+                    let _ = stop.recv();
+                    bc.complete();
+                    // Releasing the object deletes the (non-persistent) copies.
+                    drop(bc);
+                    break;
+                }
+                Err(e) if with_vms => {
+                    bc.abort();
+                    drop(bc);
+                    declined = Some(e);
+                }
+                Err(e) => {
+                    bc.abort();
+                    let _ = res.send(Err(e));
+                    break;
+                }
             }
         }
         CoUninitialize();
     }
 }
 
-/// An `IVssBackupComponents` pointer.
-struct Backup(*mut c_void);
+/// An `IVssBackupComponents` pointer, and the Hyper-V components added
+/// to it (to report as backed up when done).
+struct Backup(*mut c_void, std::cell::RefCell<Vec<Component>>);
+
+/// A writer component to back up.
+struct Component {
+    instance: GUID,
+    writer: GUID,
+    kind: i32,
+    logical: Vec<u16>,
+    name: Vec<u16>,
+}
+
+fn same_guid(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+/// The Hyper-V VSS writer.
+const HYPERV_WRITER: GUID = GUID::from_u128(0x66841cd4_6ded_4f4b_8f17_fd23f8ddc3de);
+
+/// `VSS_COMPONENTINFO`.
+#[repr(C)]
+struct ComponentInfo {
+    kind: i32,
+    logical_path: *mut u16,
+    component_name: *mut u16,
+    caption: *mut u16,
+    icon: *mut u8,
+    icon_len: u32,
+    restore_metadata: u8,
+    notify_on_backup_complete: u8,
+    selectable: u8,
+    selectable_for_restore: u8,
+    flags: u32,
+    files: u32,
+    databases: u32,
+    log_files: u32,
+    dependencies: u32,
+}
+
+#[link(name = "oleaut32")]
+unsafe extern "system" {
+    fn SysFreeString(s: *mut u16);
+}
 
 /// Vtable slots of `IVssBackupComponents` (after IUnknown's 0-2).
 mod slot {
@@ -227,6 +314,22 @@ mod slot {
     pub const INITIALIZE_FOR_BACKUP: usize = 5;
     pub const SET_BACKUP_STATE: usize = 6;
     pub const GATHER_WRITER_METADATA: usize = 9;
+    pub const GET_WRITER_METADATA_COUNT: usize = 10;
+    pub const GET_WRITER_METADATA: usize = 11;
+    pub const FREE_WRITER_METADATA: usize = 12;
+    pub const ADD_COMPONENT: usize = 13;
+    pub const SET_BACKUP_SUCCEEDED: usize = 20;
+    // IVssExamineWriterMetadata
+    pub const WM_GET_IDENTITY: usize = 3;
+    pub const WM_GET_FILE_COUNTS: usize = 4;
+    pub const WM_GET_COMPONENT: usize = 7;
+    // IVssWMComponent
+    pub const C_GET_INFO: usize = 3;
+    pub const C_FREE_INFO: usize = 4;
+    pub const C_GET_FILE: usize = 5;
+    // IVssWMFiledesc
+    pub const F_GET_PATH: usize = 3;
+    pub const F_GET_FILESPEC: usize = 4;
     pub const PREPARE_FOR_BACKUP: usize = 14;
     pub const ABORT_BACKUP: usize = 15;
     pub const BACKUP_COMPLETE: usize = 27;
@@ -260,7 +363,151 @@ impl Backup {
         if hr < 0 || p.is_null() {
             return Err(format!("could not start a shadow copy: {}", describe(hr)));
         }
-        Ok(Backup(p))
+        Ok(Backup(p, std::cell::RefCell::new(Vec::new())))
+    }
+
+    /// Add the Hyper-V components (VMs) whose files include one of
+    /// `disks` (lowercase paths). Only VMs it can copy while running
+    /// ("Online\\..." captions) are added; the rest are listed as not.
+    unsafe fn add_vms(&self, disks: &[String]) -> Result<Vec<VmCopy>, String> {
+        unsafe {
+            let p = self.0;
+            let mut out = Vec::new();
+            let mut count: u32 = 0;
+            let hr = method::<unsafe extern "system" fn(*mut c_void, *mut u32) -> Hresult>(p, slot::GET_WRITER_METADATA_COUNT)(p, &mut count);
+            self.check("count writers", hr)?;
+            let mut found = false;
+            for i in 0..count {
+                let mut instance = GUID_NULL;
+                let mut wm: *mut c_void = null_mut();
+                let hr = method::<unsafe extern "system" fn(*mut c_void, u32, *mut GUID, *mut *mut c_void) -> Hresult>(
+                    p,
+                    slot::GET_WRITER_METADATA,
+                )(p, i, &mut instance, &mut wm);
+                if hr < 0 || wm.is_null() {
+                    continue;
+                }
+                let mut inst2 = GUID_NULL;
+                let mut writer = GUID_NULL;
+                let mut wname: *mut u16 = null_mut();
+                let (mut usage, mut source) = (0i32, 0i32);
+                let hr = method::<
+                    unsafe extern "system" fn(*mut c_void, *mut GUID, *mut GUID, *mut *mut u16, *mut i32, *mut i32) -> Hresult,
+                >(wm, slot::WM_GET_IDENTITY)(wm, &mut inst2, &mut writer, &mut wname, &mut usage, &mut source);
+                if !wname.is_null() {
+                    SysFreeString(wname);
+                }
+                if hr < 0 || !same_guid(&writer, &HYPERV_WRITER) {
+                    method::<FnThis>(wm, slot::RELEASE)(wm);
+                    continue;
+                }
+                found = true;
+                let (mut inc, mut exc, mut comps) = (0u32, 0u32, 0u32);
+                let hr = method::<unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32, *mut u32) -> Hresult>(
+                    wm,
+                    slot::WM_GET_FILE_COUNTS,
+                )(wm, &mut inc, &mut exc, &mut comps);
+                if hr >= 0 {
+                    for c in 0..comps {
+                        let mut comp: *mut c_void = null_mut();
+                        let hr = method::<unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> Hresult>(
+                            wm,
+                            slot::WM_GET_COMPONENT,
+                        )(wm, c, &mut comp);
+                        if hr < 0 || comp.is_null() {
+                            continue;
+                        }
+                        if let Some(v) = self.consider(comp, instance, writer, disks) {
+                            out.push(v);
+                        }
+                        method::<FnThis>(comp, slot::RELEASE)(comp);
+                    }
+                }
+                method::<FnThis>(wm, slot::RELEASE)(wm);
+            }
+            method::<FnThis>(p, slot::FREE_WRITER_METADATA)(p);
+            if !found {
+                return Err("Hyper-V isn't running on this PC".into());
+            }
+            Ok(out)
+        }
+    }
+
+    /// One Hyper-V component: does it hold one of `disks`? Add it if it
+    /// can be copied online.
+    unsafe fn consider(&self, comp: *mut c_void, instance: GUID, writer: GUID, disks: &[String]) -> Option<VmCopy> {
+        unsafe {
+            let mut info: *mut ComponentInfo = null_mut();
+            let hr = method::<unsafe extern "system" fn(*mut c_void, *mut *mut ComponentInfo) -> Hresult>(comp, slot::C_GET_INFO)(comp, &mut info);
+            if hr < 0 || info.is_null() {
+                return None;
+            }
+            let ci = &*info;
+            let caption = from_wide(ci.caption);
+            let logical = from_wide(ci.logical_path);
+            let name = from_wide(ci.component_name);
+            let kind = ci.kind;
+            let nfiles = ci.files;
+            method::<unsafe extern "system" fn(*mut c_void, *mut ComponentInfo) -> Hresult>(comp, slot::C_FREE_INFO)(comp, info);
+            let mut ours = false;
+            for f in 0..nfiles {
+                let mut fd: *mut c_void = null_mut();
+                let hr = method::<unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> Hresult>(comp, slot::C_GET_FILE)(comp, f, &mut fd);
+                if hr < 0 || fd.is_null() {
+                    continue;
+                }
+                let mut path: *mut u16 = null_mut();
+                let mut spec: *mut u16 = null_mut();
+                method::<unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> Hresult>(fd, slot::F_GET_PATH)(fd, &mut path);
+                method::<unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> Hresult>(fd, slot::F_GET_FILESPEC)(fd, &mut spec);
+                let full = format!("{}\\{}", from_wide(path).trim_end_matches('\\'), from_wide(spec)).to_lowercase();
+                if !path.is_null() {
+                    SysFreeString(path);
+                }
+                if !spec.is_null() {
+                    SysFreeString(spec);
+                }
+                method::<FnThis>(fd, slot::RELEASE)(fd);
+                if disks.contains(&full) {
+                    ours = true;
+                }
+            }
+            if !ours {
+                return None;
+            }
+            let (online, vm) = match caption.split_once('\\') {
+                Some((how, vm)) => (
+                    how.eq_ignore_ascii_case("Online") || how.eq_ignore_ascii_case("Backup Using Child Partition Snapshot"),
+                    vm.to_string(),
+                ),
+                None => (false, caption.clone()),
+            };
+            if !online {
+                return Some(VmCopy {
+                    name: vm,
+                    clean: false,
+                    why: "Hyper-V would have to pause it (saved state), so it wasn't asked".into(),
+                });
+            }
+            let logical_w = wide(&logical);
+            let name_w = wide(&name);
+            let hr = method::<unsafe extern "system" fn(*mut c_void, GUID, GUID, i32, *const u16, *const u16) -> Hresult>(
+                self.0,
+                slot::ADD_COMPONENT,
+            )(
+                self.0,
+                instance,
+                writer,
+                kind,
+                if logical.is_empty() { std::ptr::null() } else { logical_w.as_ptr() },
+                name_w.as_ptr(),
+            );
+            if hr < 0 {
+                return Some(VmCopy { name: vm, clean: false, why: format!("Hyper-V refused it ({})", describe(hr)) });
+            }
+            self.1.borrow_mut().push(Component { instance, writer, kind, logical: logical_w, name: name_w });
+            Some(VmCopy { name: vm, clean: true, why: String::new() })
+        }
     }
 
     unsafe fn check(&self, what: &str, hr: Hresult) -> Result<(), String> {
@@ -305,7 +552,7 @@ impl Backup {
         }
     }
 
-    unsafe fn snapshot(&self, volumes: &[String]) -> Result<Created, String> {
+    unsafe fn snapshot(&self, volumes: &[String], vm_disks: &[String]) -> Result<Created, String> {
         unsafe {
             let p = self.0;
             let hr = method::<unsafe extern "system" fn(*mut c_void, *const u16) -> Hresult>(
@@ -323,9 +570,10 @@ impl Backup {
             let hr = method::<unsafe extern "system" fn(*mut c_void, u8, u8, i32, u8) -> Hresult>(
                 p,
                 slot::SET_BACKUP_STATE,
-            )(p, 0, 0, VSS_BT_COPY, 0);
+            )(p, u8::from(!vm_disks.is_empty()), 0, VSS_BT_COPY, 0);
             self.check("set backup state", hr)?;
             self.run_async("ask writers", slot::GATHER_WRITER_METADATA)?;
+            let vms = if vm_disks.is_empty() { Vec::new() } else { self.add_vms(vm_disks)? };
 
             let mut set_id = GUID_NULL;
             let hr = method::<unsafe extern "system" fn(*mut c_void, *mut GUID) -> Hresult>(
@@ -386,12 +634,26 @@ impl Backup {
                 }
                 shadows.push(Shadow { volume, device });
             }
-            Ok((shadows, refused, taken_ns))
+            Ok((shadows, refused, taken_ns, vms, None))
         }
     }
 
     unsafe fn complete(&self) {
         unsafe {
+            for c in self.1.borrow().iter() {
+                method::<unsafe extern "system" fn(*mut c_void, GUID, GUID, i32, *const u16, *const u16, u8) -> Hresult>(
+                    self.0,
+                    slot::SET_BACKUP_SUCCEEDED,
+                )(
+                    self.0,
+                    c.instance,
+                    c.writer,
+                    c.kind,
+                    if c.logical.len() <= 1 { std::ptr::null() } else { c.logical.as_ptr() },
+                    c.name.as_ptr(),
+                    1,
+                );
+            }
             let _ = self.run_async("complete", slot::BACKUP_COMPLETE);
         }
     }
@@ -511,6 +773,8 @@ mod tests {
                     device: d.to_string(),
                 })
                 .collect(),
+            vms: Vec::new(),
+            hyperv_declined: None,
             unsupported: Vec::new(),
             taken_ns: 0,
             stop: None,

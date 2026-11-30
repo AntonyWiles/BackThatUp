@@ -20,12 +20,45 @@ struct Listing {
     error: Option<String>,
 }
 
+/// A folder inside a virtual disk, or the disk file's partitions.
+fn read_virtual(dir: &str, l: &mut Listing) {
+    let named = |key: &str| -> String {
+        let Some(v) = btu_jobs::vdisk::split(dir) else { return key.to_string() };
+        match btu_jobs::vdisk::layout(&v.file) {
+            Ok((_, layout)) if v.part.is_none() => layout.get(key).map_or_else(|| key.to_string(), btu_jobs::vdisk::part_title),
+            _ => key.to_string(),
+        }
+    };
+    match btu_jobs::vdisk::list(dir) {
+        Ok(entries) => {
+            let parts = btu_jobs::vdisk::split(dir).is_some_and(|v| v.part.is_none());
+            for e in entries {
+                let full = norm(&format!("{}\\{}", dir.trim_end_matches('\\'), e.name));
+                if e.dir {
+                    l.dirs.push((if parts { named(&e.name) } else { e.name }, full));
+                } else {
+                    l.files.push((e.name, full, e.size));
+                }
+            }
+            if !parts {
+                l.dirs.sort_by_key(|d| d.0.to_lowercase());
+            }
+            l.files.sort_by_key(|f| f.0.to_lowercase());
+        }
+        Err(e) => l.error = Some(e),
+    }
+}
+
 fn read(dir: &str) -> Listing {
     let mut l = Listing {
         dirs: Vec::new(),
         files: Vec::new(),
         error: None,
     };
+    if btu_jobs::vdisk::is_virtual(dir) {
+        read_virtual(dir, &mut l);
+        return l;
+    }
     match std::fs::read_dir(dir) {
         Ok(rd) => {
             for e in rd.flatten() {
@@ -33,6 +66,8 @@ fn read(dir: &str) -> Listing {
                 let full = norm(&Path::new(dir).join(&name).to_string_lossy());
                 match e.metadata() {
                     Ok(m) if m.is_dir() => l.dirs.push((name, full)),
+                    // A virtual disk opens like a folder: its partitions.
+                    Ok(_) if btu_vdisk::is_disk_file(Path::new(&name)) => l.dirs.push((name, full)),
                     Ok(m) => l.files.push((name, full, m.len())),
                     Err(_) => l.files.push((name, full, 0)),
                 }
@@ -43,6 +78,11 @@ fn read(dir: &str) -> Listing {
         Err(e) => l.error = Some(e.to_string()),
     }
     l
+}
+
+/// The folders in `dir` (name as shown, full path), for trees.
+pub fn dirs_of(dir: &str) -> Vec<(String, String)> {
+    read(dir).dirs
 }
 
 /// Full paths of everything in `dir` (for [`Selection::set`]).

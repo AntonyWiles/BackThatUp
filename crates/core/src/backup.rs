@@ -167,7 +167,8 @@ fn run(
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<(String, Snapshot)> {
     let source = std::path::absolute(source).map_err(|e| Error::io(source, e))?;
-    let source_md = fs::metadata(&source).map_err(|e| Error::io(&source, e))?;
+    // A source read only from elsewhere (inside a virtual disk) needn't exist itself.
+    let source_md = fs::metadata(opts.read_from.as_deref().unwrap_or(&source)).map_err(|e| Error::io(&source, e))?;
     if !source_md.is_dir() {
         return Err(Error::Invalid(format!(
             "{} is not a folder",
@@ -299,7 +300,7 @@ fn run(
                 continue;
             }
 
-            let size = md.len();
+            let mut size = md.len();
             // Chunks the previous snapshot's copy of this file needs that
             // are gone from the repository. If this run stores any of them
             // again (same content, same chunk), the repository had lost
@@ -331,7 +332,11 @@ fn run(
                     c
                 }
                 None => match store_file(repo, &path, &shown(&path), size, params, stats) {
-                    Ok(c) => {
+                    Ok((c, read)) => {
+                        // What was read is what was stored. A folder's
+                        // listing can be behind the file itself (NTFS
+                        // caught mid-write inside a virtual disk).
+                        size = read;
                         if lost.iter().any(|l| c.contains(l)) {
                             stats.restored_files += 1;
                             snap.restored.push(rel.clone());
@@ -393,7 +398,8 @@ impl From<Error> for StoreError {
     }
 }
 
-/// Store the file at `path`; errors name it `shown`.
+/// Store the file at `path`; errors name it `shown`. Returns its chunks
+/// and how many bytes it had.
 fn store_file(
     repo: &mut Repo,
     path: &Path,
@@ -401,7 +407,7 @@ fn store_file(
     size: u64,
     params: crate::repo::ChunkerParams,
     stats: &mut Stats,
-) -> std::result::Result<Vec<ChunkId>, StoreError> {
+) -> std::result::Result<(Vec<ChunkId>, u64), StoreError> {
     let mut file = File::open(path).map_err(|e| Error::io(shown, e))?;
     let mut chunks = Vec::new();
     let mut read = 0u64;
@@ -439,7 +445,7 @@ fn store_file(
         }
     }
     stats.bytes_read += read;
-    Ok(chunks)
+    Ok((chunks, read))
 }
 
 /// `path` relative to `base`, `/`-separated. `None` if not valid Unicode.

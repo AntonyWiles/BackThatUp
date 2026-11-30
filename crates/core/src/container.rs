@@ -357,8 +357,10 @@ impl ContainerReader {
             return Err(bad("the index is damaged"));
         }
         let index: Vec<IndexEntry> = tail[..index_len as usize]
-            .chunks_exact(ENTRY)
-            .map(IndexEntry::decode)
+            .as_chunks::<ENTRY>()
+            .0
+            .iter()
+            .map(|c| IndexEntry::decode(c))
             .collect();
         if index
             .iter()

@@ -1,9 +1,11 @@
-//! A minimal read-only iSCSI target (RFC 7143): one LUN, no authentication,
-//! no digests, error recovery level 0. Enough for the Windows initiator to
-//! log in over loopback and read the disk. Writes are refused as
-//! write-protected, so Windows mounts the volume read-only.
+//! A minimal iSCSI target (RFC 7143): one LUN, no authentication, no
+//! digests, error recovery level 0. Enough for the Windows initiator to log
+//! in over loopback and read the disk. Writes are refused as
+//! write-protected, so Windows mounts the volume read-only, unless the
+//! device takes writes ([`Scratch`]: they go to memory, never to the
+//! source), which lets Windows replay an NTFS log while mounting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +18,62 @@ use crate::gpt::{SECTOR, Source, VirtualDisk};
 pub trait Device: Send + Sync {
     fn sectors(&self) -> u64;
     fn read(&self, lba: u64, buf: &mut [u8]) -> io::Result<()>;
+    /// Whether [`Device::write`] works; otherwise the disk is write-protected.
+    fn writable(&self) -> bool {
+        false
+    }
+    fn write(&self, _lba: u64, _data: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "write-protected"))
+    }
+}
+
+/// A device whose writes are kept in memory, a sector at a time, and read
+/// back over it; the device itself is never written. Refuses writes past
+/// `limit` bytes of them.
+pub struct Scratch<D> {
+    inner: D,
+    sectors: std::sync::Mutex<HashMap<u64, Box<[u8]>>>,
+    limit: usize,
+}
+
+impl<D: Device> Scratch<D> {
+    pub fn new(inner: D, limit: usize) -> Scratch<D> {
+        Scratch { inner, sectors: std::sync::Mutex::new(HashMap::new()), limit }
+    }
+}
+
+impl<D: Device> Device for Scratch<D> {
+    fn sectors(&self) -> u64 {
+        self.inner.sectors()
+    }
+    fn read(&self, lba: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.inner.read(lba, buf)?;
+        let map = self.sectors.lock().expect("scratch lock");
+        if !map.is_empty() {
+            for (i, chunk) in buf.chunks_mut(SECTOR as usize).enumerate() {
+                if let Some(d) = map.get(&(lba + i as u64)) {
+                    chunk.copy_from_slice(&d[..chunk.len()]);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn writable(&self) -> bool {
+        true
+    }
+    fn write(&self, lba: u64, data: &[u8]) -> io::Result<()> {
+        let mut map = self.sectors.lock().expect("scratch lock");
+        let n = data.len().div_ceil(SECTOR as usize);
+        if (map.len() + n) * SECTOR as usize > self.limit {
+            return Err(io::Error::new(io::ErrorKind::OutOfMemory, "scratch space is full"));
+        }
+        for (i, chunk) in data.chunks(SECTOR as usize).enumerate() {
+            let mut b = vec![0u8; SECTOR as usize];
+            b[..chunk.len()].copy_from_slice(chunk);
+            map.insert(lba + i as u64, b.into_boxed_slice());
+        }
+        Ok(())
+    }
 }
 
 impl<S: Source> Device for Mutex<VirtualDisk<S>> {
@@ -133,6 +191,10 @@ struct Conn {
     /// Text of a login request continued over several PDUs.
     pending: Vec<u8>,
     first: bool,
+    /// PDUs that came in while waiting for a write's data.
+    queued: VecDeque<Pdu>,
+    /// The next R2T's target transfer tag.
+    ttt: u32,
 }
 
 /// Key=value pairs, NUL-separated, in order.
@@ -175,6 +237,8 @@ impl Conn {
             declared: false,
             pending: Vec::new(),
             first: true,
+            queued: VecDeque::new(),
+            ttt: 1,
         })
     }
 
@@ -241,7 +305,14 @@ impl Conn {
     }
 
     fn run(&mut self) -> io::Result<()> {
-        while let Some(p) = self.recv()? {
+        loop {
+            let p = match self.queued.pop_front() {
+                Some(p) => p,
+                None => match self.recv()? {
+                    Some(p) => p,
+                    None => break,
+                },
+            };
             if !p.immediate() && matches!(p.op(), 0x00 | 0x01 | 0x04 | 0x06) && self.logged_in {
                 let sn = be32(&p.bhs[24..28]);
                 // Serial-number arithmetic: only move forward.
@@ -260,7 +331,7 @@ impl Conn {
                 0x01 => self.command(&p)?,
                 0x02 => self.task_mgmt(&p)?,
                 0x04 => self.text(&p)?,
-                0x05 => {} // Data-Out: never asked for (no R2T is sent).
+                0x05 => {} // Data-Out for a write already given up on.
                 0x06 => {
                     self.info.trace(|| "logout".into());
                     let mut b = [0u8; 48];
@@ -448,10 +519,80 @@ impl Conn {
         self.send(b, &out)
     }
 
+    /// Take a write's data: ask for it a burst at a time (R2T), gather the
+    /// Data-Out PDUs, then write it all.
+    fn take_write(&mut self, p: &Pdu, lba: u64, blocks: u64) -> io::Result<Outcome> {
+        let want = (blocks * SECTOR) as usize;
+        if blocks == 0 {
+            return Ok(Outcome::Good);
+        }
+        if lba.checked_add(blocks).is_none_or(|e| e > self.dev.sectors()) || want > MAX_READ as usize {
+            return Ok(Outcome::Check(ILLEGAL, 0x21, 0x00));
+        }
+        let mut buf = vec![0u8; want];
+        let mut got = p.data.len().min(want);
+        buf[..got].copy_from_slice(&p.data[..got]);
+        let lun: [u8; 8] = p.bhs[8..16].try_into().expect("8 bytes");
+        let mut r2tsn = 0u32;
+        while got < want {
+            let len = (want - got).min(self.max_burst);
+            let ttt = self.ttt;
+            self.ttt = self.ttt.wrapping_add(1).max(1);
+            let mut b = [0u8; 48];
+            b[0] = 0x31;
+            b[1] = 0x80;
+            b[8..16].copy_from_slice(&lun);
+            b[16..20].copy_from_slice(&p.itt());
+            b[20..24].copy_from_slice(&ttt.to_be_bytes());
+            self.seq(&mut b, false);
+            b[36..40].copy_from_slice(&r2tsn.to_be_bytes());
+            b[40..44].copy_from_slice(&(got as u32).to_be_bytes());
+            b[44..48].copy_from_slice(&(len as u32).to_be_bytes());
+            self.send(b, &[])?;
+            r2tsn += 1;
+            let end = got + len;
+            // Data-Out PDUs for this burst; anything else waits its turn.
+            loop {
+                let Some(d) = self.recv()? else {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                };
+                if d.op() != 0x05 || d.itt() != p.itt() {
+                    self.queued.push_back(d);
+                    continue;
+                }
+                let off = be32(&d.bhs[40..44]) as usize;
+                let n = d.data.len();
+                if off < got || off + n > end {
+                    return Ok(Outcome::Check(ILLEGAL, 0x24, 0x00));
+                }
+                buf[off..off + n].copy_from_slice(&d.data);
+                got = got.max(off + n);
+                if d.bhs[1] & 0x80 != 0 {
+                    break;
+                }
+            }
+            got = end;
+        }
+        Ok(match self.dev.write(lba, &buf) {
+            Ok(()) => Outcome::Good,
+            // MEDIUM ERROR, write error.
+            Err(_) => Outcome::Check(0x03, 0x0C, 0x00),
+        })
+    }
+
     fn command(&mut self, p: &Pdu) -> io::Result<()> {
         let edtl = be32(&p.bhs[20..24]) as usize;
         let cdb: [u8; 16] = p.bhs[32..48].try_into().expect("16 bytes");
-        let outcome = self.scsi(&cdb, edtl);
+        let write = match cdb[0] {
+            0x2A | 0x2E => Some((u64::from(be32(&cdb[2..6])), u64::from(be16(&cdb[7..9])))),
+            0xAA => Some((u64::from(be32(&cdb[2..6])), u64::from(be32(&cdb[6..10])))),
+            0x8A | 0x8E => Some((be64(&cdb[2..10]), u64::from(be32(&cdb[10..14])))),
+            _ => None,
+        };
+        let outcome = match write {
+            Some((lba, n)) if self.dev.writable() => self.take_write(p, lba, n)?,
+            _ => self.scsi(&cdb, edtl),
+        };
         self.info.trace(|| {
             let what = match &outcome {
                 Outcome::Data(d) => format!("data {}", d.len()),
@@ -619,14 +760,15 @@ impl Conn {
                     _ => return invalid_field(),
                 }
                 // Device-specific parameter 80h: write-protected.
+                let wp = if self.dev.writable() { 0 } else { 0x80 };
                 let d = if ten {
                     let mut h = vec![0u8; 8];
                     h[..2].copy_from_slice(&((6 + pages.len()) as u16).to_be_bytes());
-                    h[3] = 0x80;
+                    h[3] = wp;
                     h.extend_from_slice(&pages);
                     h
                 } else {
-                    let mut h = vec![(3 + pages.len()) as u8, 0, 0x80, 0];
+                    let mut h = vec![(3 + pages.len()) as u8, 0, wp, 0];
                     h.extend_from_slice(&pages);
                     h
                 };
@@ -658,8 +800,9 @@ impl Conn {
             0x28 => self.read(u64::from(be32(&cdb[2..6])), u64::from(be16(&cdb[7..9]))),
             0xA8 => self.read(u64::from(be32(&cdb[2..6])), u64::from(be32(&cdb[6..10]))),
             0x88 => self.read(be64(&cdb[2..10]), u64::from(be32(&cdb[10..14]))),
-            // Writes of any kind: DATA PROTECT, write protected.
-            0x0A | 0x2A | 0xAA | 0x8A | 0x2E | 0x8E | 0x41 | 0x93 | 0x42 | 0x89 => {
+            // Writes of any kind: DATA PROTECT, write protected (writes to
+            // a writable device are taken before this).
+            0x0A | 0x2A | 0xAA | 0x8A | 0x2E | 0x8E | 0x41 | 0x93 | 0x42 | 0x89 if !self.dev.writable() => {
                 Outcome::Check(0x07, 0x27, 0x00)
             }
             _ => invalid_opcode(),
@@ -950,6 +1093,106 @@ mod tests {
             &keys(&[("InitiatorName", "i"), ("SessionType", "Normal"), ("TargetName", "iqn.other"), ("AuthMethod", "None")]),
         );
         assert_eq!((h[36], h[37]), (0x02, 0x03));
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    fn login_normal(c: &mut Client) {
+        let (h, _) = c.login(
+            0x80 | 0x01,
+            &keys(&[
+                ("InitiatorName", "iqn.test:init"),
+                ("SessionType", "Normal"),
+                ("TargetName", "iqn.2026-11.org.backthatup:test"),
+                ("AuthMethod", "None"),
+            ]),
+        );
+        assert_eq!(h[36], 0);
+        let (h, _) = c.login(
+            0x80 | 0x04 | 0x03,
+            &keys(&[("MaxRecvDataSegmentLength", "65536"), ("MaxBurstLength", "131072"), ("ImmediateData", "Yes")]),
+        );
+        assert_eq!(h[36], 0);
+    }
+
+    #[test]
+    fn a_scratch_disk_takes_writes_in_memory() {
+        let disk: Vec<u8> = (0..512 * 2000u32).map(|i| (i % 251) as u8).collect();
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let info = Info { name: "iqn.2026-11.org.backthatup:test".into(), serial: "SERIAL1".into(), trace: None };
+        let st = stop.clone();
+        let dev: Arc<dyn Device> = Arc::new(Scratch::new(Ram(disk.clone()), 1 << 20));
+        std::thread::spawn(move || serve(l, info, dev, st));
+        let s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut c = Client { s, cmd_sn: 1, itt: 1 };
+        login_normal(&mut c);
+
+        // Not write-protected.
+        let (st0, d, _) = c.scsi(&[0x1A, 0, 0x3F, 0, 255, 0], 255);
+        assert_eq!(st0, 0);
+        assert_eq!(d[2] & 0x80, 0);
+
+        // WRITE(10) of 300 sectors at LBA 100: more than one burst.
+        let n = 300u32;
+        let data: Vec<u8> = (0..512 * n).map(|i| (i % 7) as u8 ^ 0x5A).collect();
+        c.itt += 1;
+        let mut b = [0u8; 48];
+        b[0] = 0x01;
+        b[1] = 0x80 | 0x20;
+        b[16..20].copy_from_slice(&c.itt.to_be_bytes());
+        b[20..24].copy_from_slice(&(512 * n).to_be_bytes());
+        b[24..28].copy_from_slice(&c.cmd_sn.to_be_bytes());
+        c.cmd_sn += 1;
+        let mut cdb = [0u8; 10];
+        cdb[0] = 0x2A;
+        cdb[2..6].copy_from_slice(&100u32.to_be_bytes());
+        cdb[7..9].copy_from_slice(&(n as u16).to_be_bytes());
+        b[32..42].copy_from_slice(&cdb);
+        c.send(b, &[]);
+        let mut r2ts = 0;
+        loop {
+            let (h, _) = c.recv();
+            match h[0] & 0x3F {
+                0x31 => {
+                    r2ts += 1;
+                    let (off, len) = (be32(&h[40..44]) as usize, be32(&h[44..48]) as usize);
+                    let mut sent = 0;
+                    let mut sn = 0u32;
+                    while sent < len {
+                        let k = (len - sent).min(65536);
+                        let mut o = [0u8; 48];
+                        o[0] = 0x05;
+                        o[1] = if sent + k == len { 0x80 } else { 0 };
+                        o[16..20].copy_from_slice(&h[16..20]);
+                        o[20..24].copy_from_slice(&h[20..24]);
+                        o[36..40].copy_from_slice(&sn.to_be_bytes());
+                        o[40..44].copy_from_slice(&((off + sent) as u32).to_be_bytes());
+                        c.send(o, &data[off + sent..off + sent + k]);
+                        sent += k;
+                        sn += 1;
+                    }
+                }
+                0x21 => {
+                    assert_eq!(h[3], 0, "write status");
+                    break;
+                }
+                op => panic!("unexpected opcode {op:#x}"),
+            }
+        }
+        assert_eq!(r2ts, 2);
+
+        // Read back across the written stretch and its edges.
+        let mut rd = [0u8; 10];
+        rd[0] = 0x28;
+        rd[2..6].copy_from_slice(&99u32.to_be_bytes());
+        rd[7..9].copy_from_slice(&302u16.to_be_bytes());
+        let (st1, got, _) = c.scsi(&rd, 512 * 302);
+        assert_eq!(st1, 0);
+        assert_eq!(&got[..512], &disk[99 * 512..100 * 512]);
+        assert_eq!(&got[512..512 + data.len()], &data[..]);
+        assert_eq!(&got[512 + data.len()..], &disk[400 * 512..401 * 512]);
         stop.store(true, Ordering::Relaxed);
     }
 }

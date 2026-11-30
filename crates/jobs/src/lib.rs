@@ -22,6 +22,8 @@ pub mod schedule;
 pub mod selection;
 pub mod sync;
 pub mod typescan;
+pub mod vdisk;
+mod vext;
 pub mod watch;
 
 pub use config::{

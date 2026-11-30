@@ -1,0 +1,11 @@
+[package]
+name = "btu-ext4"
+description = "Read-only ext2/3/4 reader with in-memory journal replay"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = "1.0.154"

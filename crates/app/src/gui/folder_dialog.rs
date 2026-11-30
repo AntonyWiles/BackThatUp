@@ -19,6 +19,7 @@ const IID_IFILE_DIALOG: GUID = GUID::from_u128(0x42f85136_db7e_439c_85f1_e4075d1
 const IID_ISHELL_ITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
 
 const FOS_PICKFOLDERS: u32 = 0x20;
+const FOS_FILEMUSTEXIST: u32 = 0x1000;
 const FOS_FORCEFILESYSTEM: u32 = 0x40;
 const FOS_PATHMUSTEXIST: u32 = 0x800;
 const SIGDN_FILESYSPATH: i32 = 0x8005_8000_u32 as i32;
@@ -54,7 +55,7 @@ struct FileDialogVtbl {
     add_ref: usize,
     release: unsafe extern "system" fn(Unk) -> u32,
     show: unsafe extern "system" fn(Unk, *mut c_void) -> HRESULT,
-    set_file_types: usize,
+    set_file_types: unsafe extern "system" fn(Unk, u32, *const FilterSpec) -> HRESULT,
     set_file_type_index: usize,
     get_file_type_index: usize,
     advise: usize,
@@ -71,6 +72,13 @@ struct FileDialogVtbl {
     set_ok_button_label: usize,
     set_file_name_label: usize,
     get_result: unsafe extern "system" fn(Unk, *mut Unk) -> HRESULT,
+}
+
+/// COMDLG_FILTERSPEC: a name and a pattern list (`*.vhd;*.vhdx`).
+#[repr(C)]
+struct FilterSpec {
+    name: PCWSTR,
+    spec: PCWSTR,
 }
 
 /// IShellItem's vtable, as far as GetDisplayName.
@@ -101,7 +109,7 @@ pub fn pick_folder(title: &str, start: &str) -> Option<PathBuf> {
             std::ptr::null(),
             (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
         );
-        let result = show(title, start);
+        let result = show(title, start, None);
         if init >= 0 {
             CoUninitialize();
         }
@@ -109,7 +117,23 @@ pub fn pick_folder(title: &str, start: &str) -> Option<PathBuf> {
     }
 }
 
-unsafe fn show(title: &str, start: &str) -> Option<PathBuf> {
+/// The same dialog picking a file of the kind `filter` names (a name and
+/// `*.a;*.b`).
+pub fn pick_file(title: &str, start: &str, filter: (&str, &str)) -> Option<PathBuf> {
+    unsafe {
+        let init = CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        let result = show(title, start, Some(filter));
+        if init >= 0 {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+unsafe fn show(title: &str, start: &str, filter: Option<(&str, &str)>) -> Option<PathBuf> {
     unsafe {
         let mut dlg: Unk = null_mut();
         if CoCreateInstance(
@@ -126,7 +150,13 @@ unsafe fn show(title: &str, start: &str) -> Option<PathBuf> {
         let v = vtbl::<FileDialogVtbl>(dlg);
         let mut opts = 0u32;
         (v.get_options)(dlg, &mut opts);
-        (v.set_options)(dlg, opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        let pick = if filter.is_some() { FOS_FILEMUSTEXIST } else { FOS_PICKFOLDERS };
+        (v.set_options)(dlg, opts | pick | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        let (fname, fspec) = filter.map(|(n, s)| (wide(n), wide(s))).unwrap_or_default();
+        if filter.is_some() {
+            let spec = FilterSpec { name: fname.as_ptr(), spec: fspec.as_ptr() };
+            (v.set_file_types)(dlg, 1, &spec);
+        }
         let t = wide(title);
         (v.set_title)(dlg, t.as_ptr());
 

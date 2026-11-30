@@ -28,6 +28,18 @@ no installer, no background bloat.
 | **Plain folders** | A dated, ordinary copy per run, unchanged files hard-linked; readable without the app |
 | **Full OS image** | Whole system volume via Volume Shadow Copy (VSS), restorable to bare metal |
 
+- **Virtual disks** (`.vhd`, `.vhdx`, with `.avhdx` checkpoints): partitions
+  and folders inside a VM's disk file are backed up like any drive, whether
+  the VM is running or not. Each run reads the disk file from a shadow copy
+  (nothing asks the VM anything; the copy is as after a power cut, unless the
+  job's *Hyper-V clean copy* option is on and Hyper-V can have the guest
+  flush first without pausing it). The app reads VHD/VHDX itself (replaying a
+  VHDX log in memory), and GPT, MBR, LVM, NTFS and ext4 inside them. Partition
+  jobs read the partitions straight from the file (free space skipped where
+  that's safe); file jobs see each partition as a read-only drive (ext4 shown
+  to Windows as exFAT). A job names them as `D:\VMs\win.vhdx` (whole disk),
+  `D:\VMs\win.vhdx\p3` (a partition) or `D:\VMs\win.vhdx\p3\Users` (a
+  folder); the Backup commander shows each disk a job uses as a drive.
 - **File watcher**: picks up changes as they happen (NTFS change journal +
   directory notifications) so backups are incremental and near-instant.
 - **Ignore rules**: folders, files, glob patterns, extensions, size limits.
@@ -584,6 +596,13 @@ restored, and compared file by file with SHA-256: no differences.
   `tools\recovery-vm.ps1 -Iso X.iso [-Bios] [-Backups B.vhd]` boots it in
   QEMU's software emulation (WinPE takes 2-3 minutes), and `tools\qmp.py`
   takes screenshots, clicks and types into it.
+- **Virtual disks in QEMU**: `tools\vdisk-*` build test guests (Alpine on
+  ext4 with BIOS, UEFI and LVM; WinPE on NTFS with BIOS and UEFI; checkpoint
+  chains made with diskpart; a BitLocker data disk; WSL-style ext4) and boot
+  them from their disk files with `tools\vdisk-guest.ps1 -Writer`, which
+  keeps the guest writing numbered files while it is backed up;
+  `tools\vdisk-check.py` checks what was restored. `btu vdisk <file>` shows
+  what the app reads in a disk file.
 - **Then a real machine**, once a feature has passed in the VM and the owner
   says so.
 - Destructive tests (cleanup, mirror deletions, image restore) refuse to run

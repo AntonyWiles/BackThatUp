@@ -84,7 +84,7 @@ impl View {
             for (letter, unc) in netsession::unsigned(&jobs, &stored) {
                 rows.push(ShareRow { letter, unc, user: None });
             }
-            rows.sort_by(|a, b| (a.letter.is_none(), a.letter, a.unc.to_lowercase()).cmp(&(b.letter.is_none(), b.letter, b.unc.to_lowercase())));
+            rows.sort_by_key(|a| (a.letter.is_none(), a.letter, a.unc.to_lowercase()));
             self.shares = Some((rows, Instant::now()));
         }
         self.shares.as_ref().map(|(r, _)| r.clone()).unwrap_or_default()

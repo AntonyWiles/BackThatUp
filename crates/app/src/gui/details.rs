@@ -103,16 +103,34 @@ fn unix(ft: u64) -> u64 {
 }
 
 pub fn list(dir: &str) -> Result<Vec<Entry>, String> {
+    if btu_jobs::vdisk::is_virtual(dir) {
+        let base = dir.trim_end_matches('\\');
+        return Ok(btu_jobs::vdisk::list(dir)?
+            .into_iter()
+            .map(|e| Entry {
+                full: norm(&format!("{base}\\{}", e.name)),
+                name: e.name,
+                dir: e.dir,
+                size: e.size,
+                modified: e.modified.max(0) as u64,
+                created: 0,
+                accessed: 0,
+                attrs: if e.hidden { HIDDEN } else { 0 } | if e.system { SYSTEM } else { 0 },
+            })
+            .collect());
+    }
     let rd = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let full = norm(&Path::new(dir).join(&name).to_string_lossy());
         let Ok(m) = e.metadata() else { continue };
+        // A virtual disk opens like a folder (its partitions).
+        let disk = !m.is_dir() && btu_vdisk::is_disk_file(Path::new(&name));
         out.push(Entry {
             name,
             full,
-            dir: m.is_dir(),
+            dir: m.is_dir() || disk,
             size: if m.is_dir() { 0 } else { m.len() },
             modified: unix(m.last_write_time()),
             created: unix(m.creation_time()),

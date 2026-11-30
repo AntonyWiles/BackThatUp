@@ -25,6 +25,9 @@ pub enum Read {
     Volume(Box<Partition>),
     /// Raw sectors of disk `number`.
     Disk { number: u32, offset: u64, len: u64 },
+    /// Inside the disk file `file` (see [`crate::vdisk`]): part `part`,
+    /// or with `None` the stretch `offset`, `len` of the disk.
+    Virtual { file: String, part: Option<String>, offset: u64, len: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +50,13 @@ impl PlanPart {
                 Some(n) => format!("Disk {number}, Part {n}"),
                 None => format!("Disk {number}"),
             },
+            Read::Virtual { file, part, offset, .. } => {
+                let name = Path::new(file).file_name().map_or_else(|| file.clone(), |n| n.to_string_lossy().into_owned());
+                match part {
+                    Some(k) => format!("{name} {k}"),
+                    None => format!("{name} at {}", btu_scan::human_bytes(*offset)),
+                }
+            }
         }
     }
 }
@@ -55,6 +65,8 @@ impl PlanPart {
 pub struct Plan {
     pub parts: Vec<PlanPart>,
     pub disks: Vec<DiskInfo>,
+    /// The virtual disks it reads, opened from a shadow copy.
+    pub virt: Option<std::sync::Arc<crate::vdisk::Frozen>>,
 }
 
 impl Plan {
@@ -64,7 +76,7 @@ impl Plan {
             .iter()
             .filter_map(|p| match &p.read {
                 Read::Volume(v) => Some(v.as_ref()),
-                Read::Disk { .. } => None,
+                Read::Disk { .. } | Read::Virtual { .. } => None,
             })
             .collect()
     }
@@ -106,6 +118,109 @@ fn style_name(s: &str) -> String {
 
 /// Turn a job's sources into the parts to read.
 pub fn plan(sources: &[String]) -> Result<Plan, String> {
+    plan_with(sources, false)
+}
+
+/// [`plan`], with `hyperv` as in [`crate::vdisk::Frozen::take`].
+pub fn plan_with(sources: &[String], hyperv: bool) -> Result<Plan, String> {
+    let (virt, sources): (Vec<String>, Vec<String>) = sources.iter().cloned().partition(|s| crate::vdisk::is_virtual(s));
+    let mut plan = if sources.is_empty() { Plan::default() } else { plan_real(&sources)? };
+    if !virt.is_empty() {
+        plan_virtual(&virt, hyperv, &mut plan)?;
+    }
+    if plan.parts.is_empty() {
+        return Err("nothing to back up".into());
+    }
+    Ok(plan)
+}
+
+/// Add what the disk-file sources `virt` name to `plan`: a whole disk as
+/// its partitions and the space around them (like a physical disk), or
+/// single partitions and logical volumes.
+fn plan_virtual(virt: &[String], hyperv: bool, plan: &mut Plan) -> Result<(), String> {
+    let files = crate::vdisk::disk_files(virt);
+    let frozen = crate::vdisk::Frozen::take(&files, hyperv)?;
+    for f in &files {
+        let o = frozen.get(f).ok_or_else(|| format!("{f}: not opened"))?;
+        let whole = virt.iter().filter_map(|s| crate::vdisk::split(s)).any(|v| v.file.eq_ignore_ascii_case(f) && v.part.is_none());
+        let keys: Vec<String> = if whole {
+            // Partitions themselves; logical volumes come with their partition.
+            o.layout.parts.iter().filter(|p| matches!(p.place, btu_vdisk::parts::Place::Range { .. })).map(|p| p.key.clone()).collect()
+        } else {
+            let mut k: Vec<String> = Vec::new();
+            for v in virt.iter().filter_map(|s| crate::vdisk::split(s)).filter(|v| v.file.eq_ignore_ascii_case(f)) {
+                let key = v.part.unwrap_or_default();
+                o.part(&key)?;
+                if !k.contains(&key) {
+                    k.push(key);
+                }
+            }
+            k
+        };
+        let disk_id = o.disk_id();
+        let mut parts = Vec::new();
+        for key in keys {
+            let p = o.part(&key)?;
+            let kind = if p.fs.windows_reads() { PartKind::Volume } else { PartKind::Raw };
+            parts.push(PlanPart {
+                kind,
+                disk: if whole { disk_id.clone() } else { String::new() },
+                info: o.info(p, 0),
+                read: Read::Virtual { file: f.clone(), part: Some(key.clone()), offset: p.start(&o.layout), len: p.len },
+            });
+        }
+        if whole {
+            let size = btu_vdisk::ReadAt::size(&*o.disk);
+            let mut used: Vec<(u64, u64)> = parts.iter().map(|p| (p.info.offset, p.info.offset + p.info.size)).collect();
+            used.sort_unstable();
+            let mut at = 0;
+            let mut gaps_found = Vec::new();
+            for (a, b) in &used {
+                if *a > at {
+                    gaps_found.push((at, *a));
+                }
+                at = at.max(*b);
+            }
+            if at < size {
+                gaps_found.push((at, size));
+            }
+            for (a, b) in gaps_found {
+                for (x, y) in gap_reads(a, b, &[]) {
+                    let info = PartitionInfo {
+                        style: o.layout.style.to_string(),
+                        offset: x,
+                        size: y - x,
+                        sector_size: o.disk.sector_size(),
+                        ..Default::default()
+                    };
+                    parts.push(PlanPart {
+                        kind: PartKind::Gap,
+                        disk: disk_id.clone(),
+                        info,
+                        read: Read::Virtual { file: f.clone(), part: None, offset: x, len: y - x },
+                    });
+                }
+            }
+            parts.sort_by_key(|p| p.info.offset);
+            plan.disks.push(DiskInfo {
+                id: disk_id.clone(),
+                number: 0,
+                style: o.layout.style.to_uppercase(),
+                size,
+                sector_size: o.disk.sector_size(),
+                model: o.name(),
+                bus: "Virtual disk".into(),
+                complete: true,
+                used_end: used.iter().map(|u| u.1).max().unwrap_or(0),
+            });
+        }
+        plan.parts.extend(parts);
+    }
+    plan.virt = Some(std::sync::Arc::new(frozen));
+    Ok(())
+}
+
+fn plan_real(sources: &[String]) -> Result<Plan, String> {
     let all = partitions::list();
     let mut chosen: Vec<Partition> = Vec::new();
     let mut whole: Vec<u32> = Vec::new();
@@ -270,6 +385,7 @@ pub fn holding(plan: &Plan, path: &Path) -> Option<String> {
         {
             Some(p.name())
         }
+        // A backup file can't be inside a disk file.
         _ => None,
     })
 }

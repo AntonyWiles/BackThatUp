@@ -409,11 +409,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         drive_action(app, ctx, d);
         return;
     }
-    if let Some(item) = restore {
-        if let Err(e) = start_restore(app, ctx, &item) {
+    if let Some(item) = restore
+        && let Err(e) = start_restore(app, ctx, &item) {
             app.toast(e, false);
         }
-    }
 }
 
 /// What a version holds: its whole disks, then any other partitions.

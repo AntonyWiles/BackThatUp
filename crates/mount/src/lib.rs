@@ -69,8 +69,23 @@ pub fn mount(path: &Path, id: u32, part: Option<usize>, trace: Option<&Path>) ->
         return Err(format!("{} is not a partition with files", reader.part.name()));
     }
     let ident = ident(path, id, reader.version.time_ns, part);
+    mount_source(Partition(reader), &ident, None, trace)
+}
+
+/// Serve `source` (one partition's bytes) as a read-only disk and mount
+/// it. `ident` makes the disk's IDs: the same `ident` gets the same disk
+/// and partition IDs (and so usually the same letter). With `scratch`,
+/// Windows may write to the disk: up to that many bytes, kept in memory and
+/// never written to `source` (so it can replay a file system's log as it
+/// mounts it). Needs administrator rights.
+pub fn mount_source<S: gpt::Source + 'static>(
+    source: S,
+    ident: &str,
+    scratch: Option<usize>,
+    trace: Option<&Path>,
+) -> Result<Mounted, String> {
     let hash = blake3::hash(ident.as_bytes()).to_hex();
-    let disk = gpt::VirtualDisk::new(Partition(reader), &ident, "BackThatUp");
+    let disk = gpt::VirtualDisk::new(source, ident, "BackThatUp");
     let info = iscsi::Info {
         name: format!("iqn.2026-11.org.backthatup:mount-{}-{}", &hash[..12], std::process::id()),
         serial: hash[..20].to_uppercase(),
@@ -84,7 +99,10 @@ pub fn mount(path: &Path, id: u32, part: Option<usize>, trace: Option<&Path>) ->
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| format!("listening on 127.0.0.1: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let stop = Arc::new(AtomicBool::new(false));
-    let dev: Arc<dyn iscsi::Device> = Arc::new(Mutex::new(disk));
+    let dev: Arc<dyn iscsi::Device> = match scratch {
+        Some(limit) => Arc::new(iscsi::Scratch::new(Mutex::new(disk), limit)),
+        None => Arc::new(Mutex::new(disk)),
+    };
     let server = {
         let (info, stop) = (info.clone(), stop.clone());
         std::thread::spawn(move || iscsi::serve(listener, info, dev, stop))

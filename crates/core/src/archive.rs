@@ -1779,7 +1779,7 @@ mod tests {
         let mut d = vec![0u8; (blocks * u64::from(BS)) as usize];
         for (i, b) in d.iter_mut().enumerate() {
             // Every other block stays zero.
-            if (i / BS as usize) % 2 == 0 {
+            if (i / BS as usize).is_multiple_of(2) {
                 *b = (i % 251) as u8;
             }
         }

@@ -298,6 +298,10 @@ pub struct Job {
     /// Also leave out what the shared skip list ([`Config::skip`]) names.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub shared_skip: bool,
+    /// Sources in virtual disks: ask Hyper-V to have the VMs flush their
+    /// writes for the shadow copy (only VMs it can copy without pausing).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hyperv: bool,
 }
 
 fn yes() -> bool {
@@ -405,10 +409,31 @@ impl Job {
         if self.destination.trim().is_empty() {
             return Err("a job needs a destination".into());
         }
+        let virt: Vec<crate::vdisk::VPath> = self.sources.iter().filter_map(|s| crate::vdisk::split(s)).collect();
+        if !virt.is_empty() {
+            if self.kind == Kind::Sync {
+                return Err("a sync job can't write into a virtual disk; use a mirror or update job".into());
+            }
+            if self.watch {
+                return Err("changes inside a virtual disk can't be watched; run it on a schedule".into());
+            }
+            for v in &virt {
+                if self.kind != Kind::Partition && v.part.is_none() {
+                    return Err(format!("{}: pick a partition of the disk, or folders in one", v.file));
+                }
+                if self.kind == Kind::Partition && !v.inner.is_empty() {
+                    return Err(format!("{}: a partition job backs up whole partitions, not folders", v.part_source()));
+                }
+                if crate::fsutil::inside(Path::new(&self.destination), Path::new(&v.file)) {
+                    return Err(format!("the destination {} is inside the disk file {}", self.destination, v.file));
+                }
+            }
+        }
         if self.kind == Kind::Partition {
             for s in &self.sources {
                 if btu_scan::partitions::normalize_root(s).is_none()
                     && btu_scan::partitions::parse_disk_source(s).is_none()
+                    && !crate::vdisk::is_virtual(s)
                 {
                     return Err(format!("{s} is not a partition root or disk (pick a drive such as C:\\)"));
                 }
@@ -435,7 +460,11 @@ impl Job {
         }
         if self.kind == Kind::Partition {
             let dst = Path::new(&self.destination);
-            for s in self.sources.iter().filter(|s| btu_scan::partitions::parse_disk_source(s).is_none()) {
+            for s in self
+                .sources
+                .iter()
+                .filter(|s| btu_scan::partitions::parse_disk_source(s).is_none() && !crate::vdisk::is_virtual(s))
+            {
                 let src = Path::new(s);
                 if crate::fsutil::inside(dst, src) || crate::fsutil::inside(src, dst) {
                     return Err(format!(
@@ -456,7 +485,7 @@ impl Job {
                     ));
                 }
             }
-        } else if self.kind.one_source() {
+        } else if self.kind.one_source() && !crate::vdisk::is_virtual(&self.sources[0]) {
             crate::fsutil::check_pair(Path::new(&self.sources[0]), Path::new(&self.destination))?;
         } else {
             for s in &self.sources {

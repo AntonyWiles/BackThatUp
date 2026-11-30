@@ -36,6 +36,9 @@ LOOK AROUND:
     partitions                      List local partitions with disk/partition layout and VSS support
     disks                           List disks, their partition style and id (disk:<id>)
     scan <path> [--top N]           Folder size, biggest children, largest files
+    vdisk <file.vhdx>[\\<part>[\\<folder>]]
+                                    A virtual disk (.vhd, .vhdx): its files, partitions
+                                    and file systems; or a folder in a partition
 
 BACK UP:
     init <repo> [--compression C]   Create an empty repository in <repo>
@@ -50,11 +53,13 @@ BACK UP:
         --vss MODE                  auto (default): read from a shadow copy when
                                     running as administrator, so open and locked
                                     files are included | off | require
-    partition-backup <file.btu> <drive|disk:N>... [options]
+    partition-backup <file.btu> <drive|disk:N|file.vhdx[\\part]>... [options]
                                     Back up partitions (read from one shadow copy set)
                                     into one backup file: full the first time, then
                                     incremental. disk:N is a whole disk: every
-                                    partition, the partition table and boot code
+                                    partition, the partition table and boot code.
+                                    A .vhd/.vhdx (or one of its parts, see vdisk) is
+                                    read from a shadow copy, so its VM can be running
         --full                      Make a full backup even if the file has one
         --all-sectors               Include free space
         --verify                    When done, compare the backup with the source
@@ -280,6 +285,7 @@ fn main() -> ExitCode {
         "ctl" => cmd_ctl(&store, rest),
         "drives" => cmd_drives(),
         "partitions" => cmd_partitions(),
+        "vdisk" => Args::parse(rest, &["--copy-to"], &[]).and_then(|a| cmd_vdisk(&a)),
         "scan" => Args::parse(rest, &["--top"], &[]).and_then(|a| cmd_scan(&a)),
         "init" => Args::parse(rest, &["--compression"], &[]).and_then(|a| cmd_init(&a)),
         "backup" => Args::parse(
@@ -678,6 +684,9 @@ fn vss_mode(a: &Args) -> Result<btu_jobs::Vss, String> {
 /// A partition job source from the command line: a drive, a volume
 /// path, `disk:N` (disk number) or `disk:<id>`.
 fn partition_source(s: &str) -> Result<String, String> {
+    if btu_jobs::vdisk::is_virtual(s) {
+        return Ok(s.trim().to_string());
+    }
     if let Some(rest) = partitions::parse_disk_source(s) {
         if let Ok(n) = rest.parse::<u32>() {
             let l = partitions::layout(n)
@@ -690,6 +699,40 @@ fn partition_source(s: &str) -> Result<String, String> {
         return Ok(s.trim().to_string());
     }
     partitions::normalize_root(s).ok_or_else(|| format!("{s} is not a partition root or disk (try C:\\ or disk:0)"))
+}
+
+fn cmd_vdisk(a: &Args) -> Result<(), String> {
+    let p = a.positional(1, 1, r"vdisk <file.vhdx>[\<part>[\<folder>]]")?;
+    let v = btu_jobs::vdisk::split(&p[0]).ok_or_else(|| format!("{} is not a .vhd or .vhdx file, or a path in one", p[0]))?;
+    if let Some(to) = a.opt("--copy-to") {
+        let n = btu_jobs::vdisk::copy_out(&p[0], Path::new(to))?;
+        println!("Copied {n} files to {to}");
+        return Ok(());
+    }
+    if v.part.is_none() {
+        let (what, layout) = btu_jobs::vdisk::layout(&v.file)?;
+        println!("{}: {what}, {} partition table{}", v.file, layout.style, if layout.disk_id.is_empty() { String::new() } else { format!(" {}", layout.disk_id) });
+        for part in &layout.parts {
+            println!("  {}", btu_jobs::vdisk::part_title(part));
+        }
+        for n in &layout.notes {
+            println!("  note: {n}");
+        }
+        return Ok(());
+    }
+    let mut entries = btu_jobs::vdisk::list(&p[0])?;
+    entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    for e in entries {
+        let when = btu_core::time::Local::of(e.modified.max(0) as u64)
+            .map(|l| format!("{:04}-{:02}-{:02} {:02}:{:02}", l.year, l.month, l.day, l.hour, l.minute))
+            .unwrap_or_default();
+        if e.dir {
+            println!("{when:16}  {:>10}  {}\\", "", e.name);
+        } else {
+            println!("{when:16}  {:>10}  {}", human_bytes(e.size), e.name);
+        }
+    }
+    Ok(())
 }
 
 fn cmd_partition_backup(a: &Args) -> Result<(), String> {
@@ -1774,6 +1817,7 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 catch_up: !a.flag("--no-catch-up"),
                 skip_on_battery: a.flag("--skip-on-battery"),
                 shared_skip: !a.flag("--no-shared-skip"),
+                hyperv: false,
                 undo_days: a.num("--undo-days")?.unwrap_or(0),
                 conflict,
                 check_copies: a.flag("--check-copies"),

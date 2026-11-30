@@ -338,6 +338,9 @@ fn name_of(p: &str) -> String {
 
 /// The subfolders of `dir`, sorted, for the tree.
 fn subdirs(dir: &str) -> Result<Vec<(String, String)>, String> {
+    if btu_jobs::vdisk::is_virtual(dir) {
+        return Ok(files::dirs_of(dir));
+    }
     let rd = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
     let mut v: Vec<(String, String)> = rd
         .flatten()
@@ -1478,8 +1481,13 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
     if v.drives.is_empty() {
         v.drives = drives::list();
     }
+    // Virtual disks the jobs back up from show as drives of their own.
+    let vroots: Vec<String> = btu_jobs::vdisk::disk_files(app.cfg.jobs.iter().flat_map(|j| j.sources.iter()))
+        .into_iter()
+        .map(|f| norm(&f))
+        .collect();
     // Read every open folder.
-    let mut todo: Vec<String> = v.drives.iter().map(|d| norm(&d.root)).collect();
+    let mut todo: Vec<String> = v.drives.iter().map(|d| norm(&d.root)).chain(vroots.iter().cloned()).collect();
     while let Some(d) = todo.pop() {
         if !v.open.contains(&key(&d)) {
             continue;
@@ -1512,6 +1520,12 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         rows.push(TRow { depth: 1, name: drive_entry(d).name, full: root.clone(), drive: true });
         if v.open.contains(&key(&root)) {
             push(v, &key(&root), 2, &mut rows);
+        }
+    }
+    for f in &vroots {
+        rows.push(TRow { depth: 1, name: format!("{} (virtual disk)", name_of(f)), full: f.clone(), drive: true });
+        if v.open.contains(&key(f)) {
+            push(v, &key(f), 2, &mut rows);
         }
     }
     let row_h = ui.spacing().interact_size.y;
@@ -2319,6 +2333,7 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<String, Strin
         Act::Navigate(to) => {
             if let Some(p) = &to
                 && !Path::new(p).is_dir()
+                && !btu_jobs::vdisk::is_virtual(p)
             {
                 return Err(format!("{p} is not a folder"));
             }

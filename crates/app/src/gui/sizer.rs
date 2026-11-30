@@ -91,6 +91,42 @@ pub fn count_into(
             c.bytes += md.len();
             continue;
         }
+        // Inside a virtual disk: read through the disk's own file system.
+        let rs = root.to_string_lossy().into_owned();
+        if btu_jobs::vdisk::is_virtual(&rs) {
+            let mut stack = vec![(rs, String::new())];
+            while let Some((dir, rel_dir)) = stack.pop() {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Ok(list) = btu_jobs::vdisk::list(&dir) else {
+                    c.unreadable += 1;
+                    continue;
+                };
+                c.folders += 1;
+                for e in list {
+                    let rel = if rel_dir.is_empty() { e.name.clone() } else { format!("{rel_dir}/{}", e.name) };
+                    let excluded = ignore.excluded(&rel, e.dir, e.size);
+                    if e.dir {
+                        if !excluded {
+                            stack.push((format!("{}\\{}", dir.trim_end_matches('\\'), e.name), rel));
+                        }
+                    } else if excluded {
+                        c.left_files += 1;
+                        c.left_bytes += e.size;
+                    } else {
+                        c.files += 1;
+                        c.bytes += e.size;
+                    }
+                }
+                if shown.elapsed() > Duration::from_millis(150) {
+                    *out.lock().expect("size count") = c.clone();
+                    repaint();
+                    shown = Instant::now();
+                }
+            }
+            continue;
+        }
         let mut stack = vec![(root.clone(), String::new())];
         while let Some((dir, rel_dir)) = stack.pop() {
             if cancel.load(Ordering::Relaxed) {

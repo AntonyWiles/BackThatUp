@@ -10,6 +10,7 @@ blake3 = { version = "1.8.7", features = ["pure"] }
 btu-clean = { path = "../clean" }
 btu-core = { version = "0.1.0", path = "../core" }
 btu-jobs = { path = "../jobs" }
+btu-vdisk = { path = "../vdisk" }
 btu-mount = { path = "../mount" }
 btu-recovery = { path = "../recovery" }
 btu-scan = { path = "../scan" }

@@ -252,12 +252,17 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
             // Destination lost data: shown first, even when the run fails.
             let mut lost: Vec<String> = Vec::new();
 
+            // Sources inside virtual disks: their partitions as drives,
+            // read from a shadow copy of the disk files.
+            let vmounts = crate::vdisk::Mounts::prepare(&job.sources, job.hyperv, &mut *progress)?;
+            let real: Vec<&String> = job.sources.iter().filter(|s| !crate::vdisk::is_virtual(s)).collect();
             // One shadow copy for all sources, so they match each other.
             let shadows = match job.vss {
                 Vss::Off => None,
+                _ if real.is_empty() => None,
                 mode => {
                     progress("making a shadow copy");
-                    match btu_vss::ShadowSet::create(&job.sources) {
+                    match btu_vss::ShadowSet::create(&real) {
                         Ok(set) => {
                             for (p, why) in &set.unsupported {
                                 if mode == Vss::Require {
@@ -281,9 +286,11 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
             };
 
             for src in &job.sources {
-                let opts = match shadows.as_ref().and_then(|set| {
-                    set.map(Path::new(src)).map(|root| (root, set.taken_ns))
-                }) {
+                let mapped = match vmounts.as_ref().and_then(|m| m.map(src).map(|r| (r, m.taken_ns()))) {
+                    Some(v) => Some(v),
+                    None => shadows.as_ref().and_then(|set| set.map(Path::new(src)).map(|root| (root, set.taken_ns))),
+                };
+                let opts = match mapped {
                     Some((root, taken)) => backup::Options {
                         read_from: Some(root),
                         taken_ns: Some(taken),
@@ -352,8 +359,12 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                     Err(e) => failed.push(format!("{src}: {e}")),
                 }
             }
+            if let Some(m) = &vmounts {
+                parts.push(m.copy().to_string());
+            }
             // Release the shadow copies before the slower clean-up work.
             drop(shadows);
+            drop(vmounts);
             if !job.retention.is_empty() {
                 progress("removing old snapshots");
                 let own = own_snapshots(&job.sources);
@@ -383,6 +394,12 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
             }
         }
         Kind::Folders => {
+            let vmounts = crate::vdisk::Mounts::prepare(&job.sources, job.hyperv, &mut *progress)?;
+            let read_from: Vec<(PathBuf, PathBuf)> = job
+                .sources
+                .iter()
+                .filter_map(|s| Some((PathBuf::from(s), vmounts.as_ref()?.map(s)?)))
+                .collect();
             let mut sources = Vec::new();
             for s in &job.sources {
                 let ig = job.ignore_with(s, &shared).map_err(|e| e.to_string())?;
@@ -400,6 +417,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                 retention: job.retention.policy(),
                 check_copies: job.check_copies,
                 adopt: !shared_dest,
+                read_from,
             };
             let s = folders::run(&job.name, &sources, dest, &opts, &mut |cur| progress(cur))?;
             if job.check_copies {
@@ -415,8 +433,13 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                 dry_run: false,
             };
             let dest = Path::new(&job.destination);
+            let vmounts = crate::vdisk::Mounts::prepare(&job.sources, job.hyperv, &mut *progress)?;
+            let src = match vmounts.as_ref().and_then(|m| m.map(&job.sources[0])) {
+                Some(p) => p,
+                None => PathBuf::from(&job.sources[0]),
+            };
             let mut s = mirror::mirror_with(
-                Path::new(&job.sources[0]),
+                &src,
                 dest,
                 &ignore,
                 &opts,
@@ -638,15 +661,12 @@ pub fn back_up_plan(
         }
         Some(set)
     };
-    let taken_ns = shadows.as_ref().map_or_else(
-        || {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0)
-        },
-        |s| s.taken_ns,
-    );
+    let taken_ns = shadows.as_ref().map(|s| s.taken_ns).or(plan.virt.as_ref().map(|v| v.taken_ns)).unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+    });
 
     let mut opened: Vec<Opened> = Vec::new();
     for p in &plan.parts {
@@ -672,6 +692,64 @@ pub fn back_up_plan(
                     excluded: vol.excluded,
                     opts: vol.opts,
                 });
+            }
+            Read::Virtual { file, part, offset, len } => {
+                let o = plan
+                    .virt
+                    .as_ref()
+                    .and_then(|v| v.get(file))
+                    .ok_or_else(|| format!("{name}: the virtual disk wasn't opened"))?;
+                match part {
+                    Some(key) => {
+                        let pp = o.part(key)?;
+                        let ig = ignore(&p.info.mount)?;
+                        let ip = crate::vdisk::image_part(o, pp, &ig, all_sectors);
+                        for r in &ip.remarks {
+                            progress(r);
+                        }
+                        let used = ip.bitmap.is_some();
+                        opened.push(Opened {
+                            kind: p.kind,
+                            disk: p.disk.clone(),
+                            name,
+                            src: Box::new(ip.reader),
+                            bitmap: ip.bitmap,
+                            excluded: ip.excluded,
+                            opts: partition::ImageOptions {
+                                partition: ip.info,
+                                total_bytes: *len,
+                                block_size: partition::DEFAULT_BLOCK_SIZE,
+                                used_clusters_only: used,
+                                vss: true,
+                                taken_ns: Some(taken_ns),
+                                ignore: ig,
+                                excluded_files: ip.excluded_paths.len() as u64,
+                                excluded_paths: ip.excluded_paths,
+                                errors: ip.notes,
+                            },
+                        });
+                    }
+                    None => opened.push(Opened {
+                        kind: p.kind,
+                        disk: p.disk.clone(),
+                        name,
+                        src: Box::new(crate::vdisk::region(o, *offset, *len)),
+                        bitmap: None,
+                        excluded: Vec::new(),
+                        opts: partition::ImageOptions {
+                            partition: p.info.clone(),
+                            total_bytes: *len,
+                            block_size: partition::DEFAULT_BLOCK_SIZE,
+                            used_clusters_only: false,
+                            vss: true,
+                            taken_ns: Some(taken_ns),
+                            ignore: btu_core::Ignore::new(),
+                            excluded_files: 0,
+                            excluded_paths: Vec::new(),
+                            errors: Vec::new(),
+                        },
+                    }),
+                }
             }
             Read::Disk { number, offset, len } => {
                 let r = btu_core::disk::DiskRegion::open(*number, *offset, *len).map_err(|e| format!("{name}: {e}"))?;
@@ -804,10 +882,11 @@ pub fn plan_name(plan: &crate::diskplan::Plan) -> String {
     let mut names: Vec<String> = plan
         .disks
         .iter()
-        .map(|d| format!("Disk {}", d.number))
+        .map(|d| if d.bus == "Virtual disk" { d.model.clone() } else { format!("Disk {}", d.number) })
         .collect();
     for p in &plan.parts {
-        if p.kind == PartKind::Volume && !plan.disks.iter().any(|d| d.id == p.disk) {
+        let virt = matches!(p.read, crate::diskplan::Read::Virtual { part: Some(_), .. });
+        if (p.kind == PartKind::Volume || virt) && !plan.disks.iter().any(|d| d.id == p.disk) {
             names.push(p.name());
         }
     }
@@ -820,7 +899,7 @@ fn run_partition(
     shared: &crate::config::SkipList,
     progress: Progress,
 ) -> Result<Outcome, String> {
-    let plan = crate::diskplan::plan(&job.sources)?;
+    let plan = crate::diskplan::plan_with(&job.sources, job.hyperv)?;
     let name = plan_name(&plan);
     let path = job.backup_file();
     if let Some(p) = crate::diskplan::holding(&plan, &path) {
@@ -855,6 +934,9 @@ fn run_partition(
     )];
     if s.excluded_bytes > 0 {
         parts[0].push_str(&format!(", {} excluded", btu_core_human(s.excluded_bytes)));
+    }
+    if let Some(v) = &plan.virt {
+        parts.push(v.copy.clone());
     }
     let mut failed = Vec::new();
     match compared {

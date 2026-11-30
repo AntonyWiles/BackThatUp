@@ -51,7 +51,7 @@ pub struct Version {
 }
 
 /// How [`run`] works.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Opts {
     /// Which versions to keep after the run. Empty: keep all.
     pub retention: Policy,
@@ -61,6 +61,9 @@ pub struct Opts {
     /// remove untagged `.partial` folders. Only when no other plain-folder
     /// job uses the destination.
     pub adopt: bool,
+    /// Sources read from somewhere else (a drive a virtual disk's partition
+    /// is mounted as): (source, folder to read).
+    pub read_from: Vec<(PathBuf, PathBuf)>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -450,8 +453,9 @@ pub fn run(
     // making a version that silently lacks it.
     let mut trees = Vec::new();
     for (src, ignore) in sources {
-        let tree = fsutil::walk(src, ignore)?;
-        trees.push((src, layout(src)?, tree));
+        let read = opts.read_from.iter().find(|(s, _)| s == src).map_or_else(|| src.clone(), |(_, r)| r.clone());
+        let tree = fsutil::walk(&read, ignore)?;
+        trees.push((read, layout(src)?, tree));
     }
 
     if opts.adopt {

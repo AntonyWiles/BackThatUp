@@ -1,0 +1,8 @@
+[package]
+name = "btu-exfat"
+description = "A read-only exFAT volume made on the fly from a file tree, so Windows can read file systems it has no driver for"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

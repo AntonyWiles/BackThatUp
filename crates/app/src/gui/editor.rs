@@ -70,6 +70,7 @@ pub struct Editor {
     catch_up: bool,
     skip_on_battery: bool,
     shared_skip: bool,
+    hyperv: bool,
     retention: Retention,
     keep_deleted: bool,
     undo_days: u32,
@@ -88,6 +89,8 @@ pub struct Editor {
     /// Disk numbers and their ids (`disk:<id>` sources), for disks whose
     /// partition table could be read.
     disk_ids: Vec<(u32, String)>,
+    /// Virtual disk files shown in the partition picker (picked or not).
+    vdisks: Vec<String>,
     enabled: bool,
     error: Option<String>,
     confirm_delete: bool,
@@ -132,6 +135,7 @@ impl Editor {
                 catch_up: j.catch_up,
                 skip_on_battery: j.skip_on_battery,
                 shared_skip: j.shared_skip,
+                hyperv: j.hyperv,
                 retention: j.retention,
                 keep_deleted: j.keep_deleted,
                 undo_days: j.undo_days,
@@ -152,6 +156,7 @@ impl Editor {
                 },
                 disks: Vec::new(),
                 disk_ids: Vec::new(),
+                vdisks: btu_jobs::vdisk::disk_files(&j.sources),
                 enabled: j.enabled,
                 error: None,
                 confirm_delete: false,
@@ -177,6 +182,7 @@ impl Editor {
                 catch_up: true,
                 skip_on_battery: false,
                 shared_skip: true,
+                hyperv: false,
                 // Keep the latest few as well as one a day, so a second run
                 // today doesn't replace the first.
                 retention: Retention {
@@ -201,6 +207,7 @@ impl Editor {
                 partitions: Vec::new(),
                 disks: Vec::new(),
                 disk_ids: Vec::new(),
+                vdisks: Vec::new(),
                 enabled: true,
                 error: None,
                 confirm_delete: false,
@@ -270,6 +277,7 @@ impl Editor {
             catch_up: self.catch_up,
             skip_on_battery: self.skip_on_battery,
             shared_skip: self.shared_skip,
+            hyperv: self.hyperv && self.sel.sources.iter().any(|s| btu_jobs::vdisk::is_virtual(s)),
             retention: if versions {
                 self.retention
             } else {
@@ -505,6 +513,36 @@ impl Editor {
             sources.remove(i);
         } else {
             sources.push(p.root.clone());
+        }
+        self.sel = Selection::new(&sources, &self.sel.skip);
+    }
+
+    /// Add or remove part `key` of the disk file `file`. A disk file backed
+    /// up whole turns into its partitions less this one.
+    fn toggle_vpart(&mut self, file: &str, key: &str, all: &[String]) {
+        let mut sources = self.sel.sources.clone();
+        let whole = sources.iter().any(|s| s.eq_ignore_ascii_case(file));
+        let me = format!("{file}\\{key}");
+        if whole {
+            sources.retain(|s| !s.eq_ignore_ascii_case(file));
+            for k in all.iter().filter(|k| !k.eq_ignore_ascii_case(key)) {
+                sources.push(format!("{file}\\{k}"));
+            }
+        } else if let Some(i) = sources.iter().position(|s| s.eq_ignore_ascii_case(&me)) {
+            sources.remove(i);
+        } else {
+            sources.push(me);
+        }
+        self.sel = Selection::new(&sources, &self.sel.skip);
+    }
+
+    /// Back up the disk file `file` whole, or stop.
+    fn toggle_vdisk(&mut self, file: &str) {
+        let mut sources = self.sel.sources.clone();
+        let whole = sources.iter().any(|s| s.eq_ignore_ascii_case(file));
+        sources.retain(|s| btu_jobs::vdisk::split(s).is_none_or(|v| !v.file.eq_ignore_ascii_case(file)));
+        if !whole {
+            sources.push(file.to_string());
         }
         self.sel = Selection::new(&sources, &self.sel.skip);
     }
@@ -1677,6 +1715,14 @@ impl Space {
 
 /// Compression, checks after each run, and open/locked files (VSS).
 fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
+    if ed.sel.sources.iter().any(|s| btu_jobs::vdisk::is_virtual(s)) {
+        style::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            style::title(ui, icon::DISC, "Virtual disks");
+            style::switch_row(ui, &mut ed.hyperv, icon::SHIELD, "Hyper-V clean copy");
+        });
+        ui.add_space(10.0);
+    }
     if !ed.kind.checked() {
         style::card(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1874,6 +1920,115 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
             ui.add_space(10.0);
         }
 
+        // Virtual disks: .vhd/.vhdx files, read from a shadow copy.
+        for f in btu_jobs::vdisk::disk_files(&ed.sel.sources) {
+            if !ed.vdisks.iter().any(|v| v.eq_ignore_ascii_case(&f)) {
+                ed.vdisks.push(f);
+            }
+        }
+        let mut vpick: Option<(String, String, Vec<String>)> = None;
+        let mut vwhole: Option<String> = None;
+        let mut vdrop: Option<String> = None;
+        for file in ed.vdisks.clone() {
+            let whole_on = ed.sel.sources.iter().any(|s| s.eq_ignore_ascii_case(&file));
+            let picked: Vec<String> = ed
+                .sel
+                .sources
+                .iter()
+                .filter_map(|s| btu_jobs::vdisk::split(s))
+                .filter(|v| v.file.eq_ignore_ascii_case(&file))
+                .filter_map(|v| v.part)
+                .collect();
+            egui::Frame::new()
+                .fill(style::BG)
+                .stroke(Stroke::new(1.0, style::BORDER))
+                .corner_radius(12)
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let shown = btu_jobs::vdisk::layout(&file);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon::DISC).size(18.0).color(ACCENT));
+                        let name = std::path::Path::new(&file)
+                            .file_name()
+                            .map_or_else(|| file.clone(), |n| n.to_string_lossy().into_owned());
+                        ui.label(RichText::new(name).family(style::semibold()).size(15.0));
+                        if let Ok((what, l)) = &shown {
+                            ui.label(RichText::new(what).color(MUTED));
+                            ui.label(RichText::new(l.style.to_uppercase()).color(MUTED));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if style::button(ui, icon::BLOCK, "Remove").clicked() {
+                                vdrop = Some(file.clone());
+                            }
+                            if shown.is_ok() {
+                                let t = if whole_on { "Whole disk ✓" } else { "Whole disk" };
+                                if style::button(ui, icon::DISC, t).clicked() {
+                                    vwhole = Some(file.clone());
+                                }
+                            }
+                        });
+                    });
+                    ui.label(RichText::new(&file).color(MUTED).size(12.5));
+                    ui.add_space(8.0);
+                    match &shown {
+                        Ok((_, l)) => {
+                            let keys: Vec<String> = l
+                                .parts
+                                .iter()
+                                .filter(|p| matches!(p.place, btu_vdisk::parts::Place::Range { .. }))
+                                .map(|p| p.key.clone())
+                                .collect();
+                            for p in &l.parts {
+                                let on = whole_on || picked.iter().any(|k| k.eq_ignore_ascii_case(&p.key));
+                                let r = egui::Frame::new()
+                                    .fill(if on { ACCENT_BG } else { SURFACE })
+                                    .stroke(Stroke::new(if on { 2.0 } else { 1.0 }, if on { ACCENT } else { style::BORDER }))
+                                    .corner_radius(10)
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(RichText::new(btu_jobs::vdisk::part_title(p)).size(14.0));
+                                    })
+                                    .response
+                                    .interact(Sense::click());
+                                if r.clicked() {
+                                    vpick = Some((file.clone(), p.key.clone(), keys.clone()));
+                                }
+                                ui.add_space(6.0);
+                            }
+                            for n in &l.notes {
+                                ui.label(RichText::new(n).color(style::AMBER));
+                            }
+                        }
+                        Err(e) => {
+                            ui.label(RichText::new(e).color(style::RED));
+                        }
+                    }
+                });
+            ui.add_space(10.0);
+        }
+        if style::button(ui, icon::DISC, "Add virtual disk").clicked()
+            && let Some(f) = super::folder_dialog::pick_file("Virtual disk", "", ("Virtual disks", "*.vhd;*.vhdx;*.avhdx"))
+        {
+            let f = f.to_string_lossy().into_owned();
+            if !ed.vdisks.iter().any(|v| v.eq_ignore_ascii_case(&f)) {
+                ed.vdisks.push(f);
+            }
+        }
+        if let Some((f, k, all)) = vpick {
+            ed.toggle_vpart(&f, &k, &all);
+        }
+        if let Some(f) = vwhole {
+            ed.toggle_vdisk(&f);
+        }
+        if let Some(f) = vdrop {
+            ed.vdisks.retain(|v| !v.eq_ignore_ascii_case(&f));
+            let mut sources = ed.sel.sources.clone();
+            sources.retain(|s| btu_jobs::vdisk::split(s).is_none_or(|v| !v.file.eq_ignore_ascii_case(&f)));
+            ed.sel = Selection::new(&sources, &ed.sel.skip);
+        }
+
         if let Some(n) = pick_disk {
             ed.toggle_disk(n);
         }
@@ -1914,15 +2069,14 @@ fn disk_header(
                 style::badge(ui, &d.bus, MUTED, SURFACE2);
             }
         }
-        if num.is_some() {
-            if let Some(s) = parts
+        if num.is_some()
+            && let Some(s) = parts
                 .iter()
                 .map(|p| p.style)
                 .find(|s| *s != partitions::Style::Unknown)
             {
                 style::badge(ui, s.label(), MUTED, SURFACE2);
             }
-        }
         if disk.is_some_and(|d| d.removable) {
             style::badge(ui, "Removable", MUTED, SURFACE2);
         }
@@ -2332,11 +2486,10 @@ fn picker_button(
 pub fn save_editor(app: &mut App) -> Result<String, String> {
     let ed = app.editor.as_ref().ok_or("no job is open")?;
     let job = ed.build()?;
-    if job.kind == Kind::Partition {
-        if let Some(p) = ed.selected_partitions().into_iter().find(|p| !p.can_image()) {
+    if job.kind == Kind::Partition
+        && let Some(p) = ed.selected_partitions().into_iter().find(|p| !p.can_image()) {
             return Err(format!("{} can't be backed up as a partition", p.name()));
         }
-    }
     let original = ed.saved.as_ref().map(|j| j.name.clone());
     let clash = app
         .cfg
@@ -2433,6 +2586,8 @@ impl Editor {
                 "kind" => {}
                 "name" => self.name = s(v)?,
                 "sources" => self.sel = Selection::new(&list(v)?, &self.sel.skip),
+                "hyperv" => self.hyperv = b(v)?,
+                "vdisks" => self.vdisks = list(v)?,
                 "skip" => self.sel = Selection::new(&self.sel.sources, &list(v)?),
                 "skip_types" => {
                     let types: Vec<String> = list(v)?
