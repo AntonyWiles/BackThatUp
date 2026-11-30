@@ -120,33 +120,19 @@ impl Coverage {
             .jobs
             .iter()
             .map(|j| {
-                // A partition backup takes every block of the partition:
-                // no unticked paths, rules or shared exclusions apply.
-                let part = j.kind == Kind::Partition;
-                let sel = if part {
-                    let mut roots: Vec<String> = j
-                        .sources
-                        .iter()
-                        .filter_map(|s| btu_scan::partitions::normalize_root(s))
-                        .collect();
-                    if j.sources.iter().any(|s| btu_scan::partitions::parse_disk_source(s).is_some()) {
-                        for m in mounts.get(&j.name).into_iter().flatten() {
-                            if !roots.iter().any(|r| r.eq_ignore_ascii_case(m)) {
-                                roots.push(m.clone());
-                            }
-                        }
-                    }
-                    Selection::new(&roots, &[])
-                } else {
-                    j.selection()
+                // A partition job's sources, as paths, are its drive roots;
+                // its rules apply in each, as a run applies them per volume.
+                let sel = match j.kind {
+                    Kind::Partition => Selection::new(&partition_roots(j, mounts), &j.skip),
+                    _ => j.selection(),
                 };
                 let sources = sel
                     .sources
                     .iter()
                     .map(|s| {
-                        let own = if part { Ignore::new() } else { j.ignore_for(s).unwrap_or_default() };
+                        let own = j.ignore_for(s).unwrap_or_default();
                         let mut shared = Ignore::new();
-                        if j.shared_skip && !part {
+                        if j.shared_skip {
                             let _ = cfg.skip.add_to(&mut shared, s);
                         }
                         Source {
@@ -218,6 +204,26 @@ impl Coverage {
             Status::None
         }
     }
+}
+
+/// The drive roots (`C:\`) a partition job backs up: its lettered sources,
+/// and for a whole disk the roots its newest backup took (`mounts`, by job
+/// name), since a `disk:` source names no path.
+pub fn partition_roots(job: &Job, mounts: &HashMap<String, Vec<String>>) -> Vec<String> {
+    let mut roots: Vec<String> = job
+        .sources
+        .iter()
+        .filter_map(|s| btu_scan::partitions::normalize_root(s))
+        .filter(|r| !r.starts_with(r"\\"))
+        .collect();
+    if job.sources.iter().any(|s| btu_scan::partitions::parse_disk_source(s).is_some()) {
+        for m in mounts.get(&job.name).into_iter().flatten() {
+            if !roots.iter().any(|r| r.eq_ignore_ascii_case(m)) {
+                roots.push(m.clone());
+            }
+        }
+    }
+    roots
 }
 
 /// Do the rules leave out `path` or a folder it is in? (A run never goes
@@ -365,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn a_partition_job_takes_everything_on_it() {
+    fn a_partition_job_covers_its_drive_with_its_rules() {
         let mut p = job("sys", &["c:"], &["C:\\Windows"]);
         p.kind = Kind::Partition;
         p.skip_types = vec!["iso".into()];
@@ -378,10 +384,15 @@ mod tests {
             ..Default::default()
         };
         let cov = Coverage::new(&c);
-        for f in ["C:\\Windows\\x.dll", "C:\\a.iso", "C:\\Users\\a\\Downloads\\f.zip"] {
+        for (f, want) in [
+            ("C:\\Users\\a\\x.txt", Cover::Whole),
+            ("C:\\Windows\\x.dll", Cover::Unticked),
+            ("C:\\a.iso", Cover::Rule),
+            ("C:\\Users\\a\\Downloads\\f.zip", Cover::Shared),
+        ] {
             let h = cov.hits(f, false, 1);
             assert_eq!(h.len(), 1, "{f}");
-            assert_eq!(h[0].cover, Cover::Whole, "{f}");
+            assert_eq!(h[0].cover, want, "{f}");
             assert_eq!(h[0].source, "C:\\");
         }
         assert!(cov.hits("D:\\x", false, 1).is_empty());

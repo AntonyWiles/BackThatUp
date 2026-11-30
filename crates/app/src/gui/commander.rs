@@ -925,6 +925,156 @@ fn mark(ui: &mut egui::Ui, l: &Look) -> egui::Response {
     resp
 }
 
+/// Each job's own colour, by its place in the job file, kept apart from the
+/// status colours (green, amber, red).
+fn job_color(i: usize) -> Color32 {
+    const P: [Color32; 8] = [
+        Color32::from_rgb(167, 139, 250), // violet
+        Color32::from_rgb(45, 212, 191),  // teal
+        Color32::from_rgb(244, 114, 182), // pink
+        Color32::from_rgb(56, 189, 248),  // sky
+        Color32::from_rgb(251, 146, 60),  // orange
+        Color32::from_rgb(190, 242, 100), // lime
+        Color32::from_rgb(129, 140, 248), // indigo
+        Color32::from_rgb(232, 121, 249), // fuchsia
+    ];
+    P[i % P.len()]
+}
+
+fn cover_color(c: Cover) -> Color32 {
+    match c {
+        Cover::Whole => GREEN,
+        Cover::Part => ACCENT,
+        _ => MUTED,
+    }
+}
+
+/// One rail per enabled job, always in the same place, so a job's rail runs
+/// down every row it covers and a second job nested inside shows as a
+/// second rail starting where it starts. Solid: backed up; faint: some of
+/// what is inside; dashed: inside the job but left out.
+fn rails(ui: &mut egui::Ui, app: &App, hits: &[Hit], row_h: f32) {
+    const SLOT: f32 = 8.0;
+    let on: Vec<usize> = (0..app.cfg.jobs.len()).filter(|&i| app.cfg.jobs[i].enabled).collect();
+    if on.is_empty() {
+        return;
+    }
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(SLOT * on.len() as f32 + 2.0, row_h), Sense::hover());
+    // Reach into the gap between rows, so a rail reads as one line.
+    let gap = ui.spacing().item_spacing.y / 2.0 + 0.5;
+    let (top, bottom) = (rect.top() - gap, rect.bottom() + gap);
+    let p = ui.painter();
+    let mut tip = Vec::new();
+    for (slot, &i) in on.iter().enumerate() {
+        let Some(h) = hits.iter().find(|h| h.job == i) else { continue };
+        let c = job_color(i);
+        let x = rect.left() + 1.0 + SLOT * slot as f32 + SLOT / 2.0;
+        match h.cover {
+            Cover::Whole => {
+                p.line_segment([egui::pos2(x, top), egui::pos2(x, bottom)], egui::Stroke::new(4.0, c));
+            }
+            Cover::Part => {
+                p.line_segment(
+                    [egui::pos2(x, top), egui::pos2(x, bottom)],
+                    egui::Stroke::new(4.0, c.gamma_multiply(0.3)),
+                );
+            }
+            _ => {
+                let mut y = top + 1.0;
+                while y < bottom {
+                    p.line_segment(
+                        [egui::pos2(x, y), egui::pos2(x, (y + 3.0).min(bottom))],
+                        egui::Stroke::new(3.0, c.gamma_multiply(0.6)),
+                    );
+                    y += 6.0;
+                }
+            }
+        }
+        tip.push(format!("{}: {}", app.cfg.jobs[i].name, h.cover.word()));
+    }
+    if !tip.is_empty() {
+        resp.on_hover_text(tip.join("\n"));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChipKind {
+    /// The job's source is right here.
+    Starts,
+    Backs,
+    Part,
+    Excluded,
+}
+
+/// A job's name in its colour: filled where its source starts, tinted where
+/// it backs up, plain for part, struck through where it leaves this out.
+fn chip(ui: &mut egui::Ui, app: &App, i: usize, kind: ChipKind) -> egui::Response {
+    let j = &app.cfg.jobs[i];
+    let c = job_color(i);
+    let name = if j.kind == Kind::Partition {
+        format!(" {} {} ", icon::DISC, j.name)
+    } else {
+        format!(" {} ", j.name)
+    };
+    let t = RichText::new(name).size(11.5);
+    let t = match kind {
+        ChipKind::Starts => t.color(Color32::from_gray(18)).background_color(c).strong(),
+        ChipKind::Backs => t.color(c).background_color(c.gamma_multiply(0.2)),
+        ChipKind::Part => t.color(c.gamma_multiply(0.75)),
+        ChipKind::Excluded => t.color(MUTED).strikethrough(),
+    };
+    ui.add(egui::Label::new(t).selectable(false))
+}
+
+/// Every enabled job that has a say about `path`, as chips.
+fn job_chips(ui: &mut egui::Ui, app: &App, hits: &[Hit], path: &str) {
+    ui.spacing_mut().item_spacing.x = 4.0;
+    for h in hits.iter().filter(|h| app.cfg.jobs[h.job].enabled) {
+        let kind = match h.cover {
+            Cover::Whole | Cover::Part if same(&h.source, path) => ChipKind::Starts,
+            Cover::Whole => ChipKind::Backs,
+            Cover::Part => ChipKind::Part,
+            _ => ChipKind::Excluded,
+        };
+        chip(ui, app, h.job, kind).on_hover_text(h.cover.word());
+    }
+}
+
+/// A job's name in its colour, for the details pane.
+fn job_name(ui: &mut egui::Ui, app: &App, j: &Job) {
+    let i = app.cfg.jobs.iter().position(|x| x.name == j.name).unwrap_or(0);
+    let c = if j.enabled { job_color(i) } else { MUTED };
+    let (r, _) = ui.allocate_exact_size(egui::vec2(4.0, 14.0), Sense::hover());
+    ui.painter().rect_filled(r, 1.0, c);
+    if j.kind == Kind::Partition {
+        ui.label(RichText::new(icon::DISC).color(c));
+    }
+    ui.label(RichText::new(&j.name).family(style::semibold()).color(c));
+}
+
+/// Exclude, or include again, `paths` in `j`.
+fn exclude_buttons(ui: &mut egui::Ui, j: &Job, h: &Hit, paths: &[String], acts: &mut Vec<Act>) {
+    if h.cover.backs_up() {
+        if ui.button(style::label(icon::BLOCK, "Exclude")).clicked() {
+            acts.push(Act::Exclude(j.name.clone(), paths.to_vec()));
+        }
+    } else if h.cover == Cover::Unticked && ui.button(style::label(icon::UNDO, "Include again")).clicked() {
+        acts.push(Act::Include(j.name.clone(), paths.to_vec()));
+    }
+}
+
+/// [`cell`], for several widgets.
+fn cell_ui(ui: &mut egui::Ui, w: f32, h: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    add(&mut child);
+}
+
 /// `widget` in a cell exactly `w` wide: anything wider is clipped, so the
 /// columns after it stay lined up.
 fn cell(ui: &mut egui::Ui, w: f32, h: f32, widget: impl egui::Widget) -> egui::Response {
@@ -1016,7 +1166,7 @@ fn context_menu(ui: &mut egui::Ui, cfg: &Config, cov: &Coverage, paths: &[String
         let excl: Vec<usize> = sayers
             .iter()
             .copied()
-            .filter(|&i| backs(i) && keeps_some(i) && cfg.jobs[i].kind != Kind::Partition)
+            .filter(|&i| backs(i) && keeps_some(i))
             .collect();
         if !excl.is_empty() {
             ui.menu_button(style::label(icon::BLOCK, "Exclude from job"), |ui| {
@@ -1273,6 +1423,12 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
             );
             ui.label(RichText::new(text).size(11.5).color(MUTED));
         }
+        if app.cfg.jobs.iter().any(|j| j.enabled) {
+            ui.separator();
+            for (i, _) in app.cfg.jobs.iter().enumerate().filter(|(_, j)| j.enabled) {
+                chip(ui, app, i, ChipKind::Backs);
+            }
+        }
     });
     let n = |f: &dyn Fn(&Row) -> bool| rows.iter().filter(|r| f(r)).count();
     let backed = n(&|r| r.look.status == Status::Backed);
@@ -1378,8 +1534,16 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         for r in &rows[range] {
             ui.horizontal(|ui| {
                 ui.set_height(row_h);
-                ui.add_space(r.depth as f32 * 12.0);
                 let pc = r.full.is_empty();
+                // The rails stay in one column at the left, whatever the
+                // depth, so each job's rail reads as one line down the tree.
+                let hits = match (&cov, pc) {
+                    (Some(cov), false) => cov.hits(&r.full, true, 0),
+                    _ => Vec::new(),
+                };
+                rails(ui, app, &hits, row_h);
+                ui.add_space(r.depth as f32 * 12.0);
+                let mut starts: Vec<usize> = Vec::new();
                 if !pc {
                     let open = v.open.contains(&key(&r.full));
                     if files::arrow(ui, open).clicked() {
@@ -1396,10 +1560,14 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                             accessed: 0,
                             attrs: 0,
                         };
-                        let hits = cov.hits(&r.full, true, 0);
                         let mut l = look(&app.cfg, &app.state, cov, &hits, &e, now);
                         v.check_folder(&mut l, &e, ui.ctx());
                         mark(ui, &l).on_hover_text(&l.word);
+                        starts = hits
+                            .iter()
+                            .filter(|h| same(&h.source, &r.full) && h.cover.backs_up() && cov.enabled(h.job))
+                            .map(|h| h.job)
+                            .collect();
                     }
                 }
                 let ic = if pc || r.drive { icon::DRIVE } else { icon::FOLDER };
@@ -1416,6 +1584,9 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                 let l = ui.add(egui::Label::new(t).sense(Sense::click()));
                 if l.clicked() {
                     acts.push(Act::Navigate((!pc).then(|| r.full.clone())));
+                }
+                for &i in &starts {
+                    chip(ui, app, i, ChipKind::Starts);
                 }
                 if !pc && let Some(cov) = &cov {
                     let p = vec![r.full.clone()];
@@ -1571,6 +1742,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                     );
                                 }
                                 ui.add_space(4.0);
+                                rails(ui, app, &r.hits, row_h);
                                 mark(ui, &r.look).on_hover_text(&r.look.word);
                                 let drive = v.folder.is_none();
                                 ui.label(
@@ -1609,14 +1781,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                     egui::Label::new(RichText::new(&r.look.word).size(11.5).color(r.look.color))
                                         .truncate(),
                                 );
-                                let names: Vec<&str> =
-                                    r.look.jobs.iter().map(|&i| app.cfg.jobs[i].name.as_str()).collect();
-                                cell(
-                                    ui,
-                                    cw[COL_JOBS],
-                                    row_h,
-                                    egui::Label::new(RichText::new(names.join(", ")).size(11.5)).truncate(),
-                                );
+                                cell_ui(ui, cw[COL_JOBS], row_h, |ui| job_chips(ui, app, &r.hits, &r.e.full));
                                 let last = r.look.last.map(|t| time::ago(t, now)).unwrap_or_default();
                                 cell(ui, cw[COL_LAST], row_h, egui::Label::new(RichText::new(last).size(11.5).color(MUTED)).truncate());
                                 let dests: Vec<String> = r
@@ -1810,7 +1975,7 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
     for h in &hits {
         let j = &app.cfg.jobs[h.job];
         if j.kind == Kind::Partition {
-            partition_card(app, ui, j, now, acts);
+            partition_card(app, ui, j, now, acts, Some((h, &paths)));
             ui.add_space(6.0);
             continue;
         }
@@ -1820,13 +1985,8 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
             ui.horizontal_wrapped(|ui| {
                 let (hc, ht) = job_health(j, &app.state, now);
                 style::dot(ui, hc, 5.0);
-                ui.label(RichText::new(&j.name).family(style::semibold()));
-                let cc = match h.cover {
-                    Cover::Whole => GREEN,
-                    Cover::Part => ACCENT,
-                    _ => MUTED,
-                };
-                ui.label(RichText::new(h.cover.word()).size(11.5).color(cc));
+                job_name(ui, app, j);
+                ui.label(RichText::new(h.cover.word()).size(11.5).color(cover_color(h.cover)));
                 ui.label(RichText::new(ht).size(11.5).color(hc));
             });
             ui.horizontal_wrapped(|ui| {
@@ -1851,15 +2011,7 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
                     }
                     None => {}
                 }
-                if h.cover.backs_up() {
-                    if ui.button(style::label(icon::BLOCK, "Exclude")).clicked() {
-                        acts.push(Act::Exclude(j.name.clone(), paths.clone()));
-                    }
-                } else if h.cover == Cover::Unticked
-                    && ui.button(style::label(icon::UNDO, "Include again")).clicked()
-                {
-                    acts.push(Act::Include(j.name.clone(), paths.clone()));
-                }
+                exclude_buttons(ui, j, h, &paths, acts);
             });
         });
         ui.add_space(6.0);
@@ -1873,7 +2025,7 @@ fn jobs_summary(app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>, now: u64) {
     if !parts.is_empty() {
         style::title(ui, icon::DISC, "Partition backups");
         for j in parts {
-            partition_card(app, ui, j, now, acts);
+            partition_card(app, ui, j, now, acts, None);
             ui.add_space(6.0);
         }
         ui.add_space(6.0);
@@ -1889,7 +2041,7 @@ fn jobs_summary(app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>, now: u64) {
         let (c, t) = job_health(j, &app.state, now);
         ui.horizontal_wrapped(|ui| {
             style::dot(ui, c, 5.0);
-            ui.label(RichText::new(&j.name).family(style::semibold()));
+            job_name(ui, app, j);
             ui.label(RichText::new(t).size(11.5).color(c));
         });
         ui.label(
@@ -1950,7 +2102,14 @@ fn partition_name(s: &str) -> String {
 
 /// One partition job: its backup file, the full and incremental backups in
 /// it, what the next one will be and when, and the last check.
-fn partition_card(app: &App, ui: &mut egui::Ui, j: &Job, now: u64, acts: &mut Vec<Act>) {
+fn partition_card(
+    app: &App,
+    ui: &mut egui::Ui,
+    j: &Job,
+    now: u64,
+    acts: &mut Vec<Act>,
+    item: Option<(&Hit, &Vec<String>)>,
+) {
     use btu_jobs::dest::{Item, ItemKind};
     let look = app.backups.look(&j.name);
     let reading = app.backups.reading(&j.name);
@@ -1960,8 +2119,10 @@ fn partition_card(app: &App, ui: &mut egui::Ui, j: &Job, now: u64, acts: &mut Ve
         ui.horizontal_wrapped(|ui| {
             let (hc, ht) = job_health(j, &app.state, now);
             style::dot(ui, hc, 5.0);
-            ui.label(RichText::new(icon::DISC).color(MUTED));
-            ui.label(RichText::new(&j.name).family(style::semibold()));
+            job_name(ui, app, j);
+            if let Some((h, _)) = item {
+                ui.label(RichText::new(h.cover.word()).size(11.5).color(cover_color(h.cover)));
+            }
             ui.label(RichText::new(ht).size(11.5).color(hc));
         });
         let items: Vec<&Item> = look
@@ -2091,6 +2252,9 @@ fn partition_card(app: &App, ui: &mut egui::Ui, j: &Job, now: u64, acts: &mut Ve
             if ui.button(style::label(icon::DRIVE, "Destination")).clicked() {
                 acts.push(Act::ShowDest(j.name.clone()));
             }
+            if let Some((h, paths)) = item {
+                exclude_buttons(ui, j, h, paths, acts);
+            }
         });
     });
 }
@@ -2112,9 +2276,22 @@ fn edit_sel(app: &mut App, name: &str, f: impl FnOnce(&mut Selection, Kind) -> R
         .iter_mut()
         .find(|j| j.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| format!("no job called '{name}'"))?;
-    let mut sel = j.selection();
+    let part = j.kind == Kind::Partition;
+    let mut sel = if part {
+        Selection::new(&coverage::partition_roots(j, &disk_mounts(app)), &j.skip)
+    } else {
+        j.selection()
+    };
+    let roots = sel.sources.clone();
     f(&mut sel, j.kind)?;
-    j.sources = sel.sources.clone();
+    if part {
+        // The partitions stay; only what is left out inside them changes.
+        if sel.sources.len() != roots.len() {
+            return Err(format!("'{name}' backs up whole partitions; leave out folders inside them"));
+        }
+    } else {
+        j.sources = sel.sources.clone();
+    }
     j.skip = sel
         .skip
         .iter()
@@ -2192,10 +2369,7 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<String, Strin
             Ok(format!("added {} to '{name}'", short_list(&paths)))
         }
         Act::Exclude(name, paths) => {
-            edit_sel(app, &name, |sel, kind| {
-                if kind == Kind::Partition {
-                    return Err(format!("'{name}' backs up the whole partition; nothing can be left out"));
-                }
+            edit_sel(app, &name, |sel, _| {
                 for p in &paths {
                     if sel.source_of(p).is_none() {
                         return Err(format!("{p} isn't inside a folder '{name}' backs up"));
