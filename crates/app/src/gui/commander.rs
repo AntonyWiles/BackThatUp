@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use super::details::{self, Entry};
 use super::menu::{self, PathAct};
 use super::style::{self, ACCENT, ACCENT_BG, AMBER, GREEN, MUTED, RED, icon};
-use super::{App, Tab, editor, files, job_health, now_secs, restore};
+use super::{App, Tab, backups, editor, files, job_health, now_secs, restore};
 
 const HIDDEN: u32 = 0x2;
 const SYSTEM: u32 = 0x4;
@@ -95,6 +95,8 @@ pub enum Act {
     Include(String, Vec<String>),
     EditJob(String),
     Restore(String),
+    /// Open the job's destination on the Destinations page.
+    ShowDest(String),
     OpenCopy(String),
     Path(String, PathAct),
 }
@@ -189,6 +191,9 @@ pub struct View {
     saved: Option<Layout>,
     /// Space before the header's Name, matched to where the rows' names start.
     head_pad: f32,
+    /// Whole-disk partition jobs: the drive roots their newest backup took
+    /// (see [`Coverage::with_mounts`]), from the Destinations look.
+    pub mounts: HashMap<String, Vec<String>>,
 }
 
 /// How the commander is laid out, saved per user between runs.
@@ -311,6 +316,7 @@ impl Default for View {
             col_drag: None,
             saved: None,
             head_pad: 50.0,
+            mounts: HashMap::new(),
         }
     }
 }
@@ -390,9 +396,11 @@ pub fn look(cfg: &Config, state: &State, cov: &Coverage, hits: &[Hit], e: &Entry
     let in_run = |i: usize| {
         last_ok(i).is_some_and(|r| {
             r.sources.is_empty()
-                || r.sources
-                    .iter()
-                    .any(|s| within(&e.full, s) || (e.dir && within(s, &e.full)))
+                || r.sources.iter().any(|s| {
+                    within(&e.full, s)
+                        || (e.dir && within(s, &e.full))
+                        || btu_scan::partitions::parse_disk_source(s).is_some()
+                })
         })
     };
     let best = jobs
@@ -611,9 +619,11 @@ impl Changes {
 
 impl View {
     fn coverage(&mut self, cfg: &Config) -> &Coverage {
-        let k = serde_json::to_string(cfg).unwrap_or_default();
+        let mut mounts: Vec<_> = self.mounts.iter().collect();
+        mounts.sort();
+        let k = serde_json::to_string(&(cfg, mounts)).unwrap_or_default();
         if self.cov.as_ref().is_none_or(|(c, _)| *c != k) {
-            self.cov = Some((k, Arc::new(Coverage::new(cfg))));
+            self.cov = Some((k, Arc::new(Coverage::with_mounts(cfg, &self.mounts))));
             self.changes.clear();
         }
         &self.cov.as_ref().expect("just built").1
@@ -1003,7 +1013,11 @@ fn context_menu(ui: &mut egui::Ui, cfg: &Config, cov: &Coverage, paths: &[String
                 .iter()
                 .any(|s| !paths.iter().any(|p| within(s, p)))
         };
-        let excl: Vec<usize> = sayers.iter().copied().filter(|&i| backs(i) && keeps_some(i)).collect();
+        let excl: Vec<usize> = sayers
+            .iter()
+            .copied()
+            .filter(|&i| backs(i) && keeps_some(i) && cfg.jobs[i].kind != Kind::Partition)
+            .collect();
         if !excl.is_empty() {
             ui.menu_button(style::label(icon::BLOCK, "Exclude from job"), |ui| {
                 for i in excl {
@@ -1094,6 +1108,8 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
     let now = now_secs();
     let busy = app.busy();
     let ctx = ui.ctx().clone();
+    read_partitions(app, &ctx);
+    v.mounts = disk_mounts(app);
     let (mut rows, mut err) = v.rows(&app.cfg, &app.state, &ctx);
 
     // The keyboard, like Explorer's, when nothing is being typed and no
@@ -1603,11 +1619,18 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                 );
                                 let last = r.look.last.map(|t| time::ago(t, now)).unwrap_or_default();
                                 cell(ui, cw[COL_LAST], row_h, egui::Label::new(RichText::new(last).size(11.5).color(MUTED)).truncate());
-                                let dests: Vec<&str> = r
+                                let dests: Vec<String> = r
                                     .look
                                     .jobs
                                     .iter()
-                                    .map(|&i| app.cfg.jobs[i].destination.as_str())
+                                    .map(|&i| {
+                                        let j = &app.cfg.jobs[i];
+                                        if j.kind == Kind::Partition {
+                                            j.backup_file().display().to_string()
+                                        } else {
+                                            j.destination.clone()
+                                        }
+                                    })
                                     .collect();
                                 cell(
                                     ui,
@@ -1709,7 +1732,7 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
     let Some(e) = entry else {
         style::title(ui, icon::DRIVE, "This PC");
         ui.add_space(8.0);
-        jobs_summary(app, ui, now);
+        jobs_summary(app, ui, acts, now);
         return;
     };
     let hits = cov.hits(&e.full, e.dir, e.size);
@@ -1786,6 +1809,11 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
     style::title(ui, icon::LIBRARY, "Jobs");
     for h in &hits {
         let j = &app.cfg.jobs[h.job];
+        if j.kind == Kind::Partition {
+            partition_card(app, ui, j, now, acts);
+            ui.add_space(6.0);
+            continue;
+        }
         style::card(ui, |ui| {
             ui.set_width(ui.available_width());
             let copy = coverage::copy_of(j, &h.source, &e.full);
@@ -1838,13 +1866,26 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
     }
 }
 
-/// On "This PC": every job in one line each.
-fn jobs_summary(app: &App, ui: &mut egui::Ui, now: u64) {
-    style::title(ui, icon::LIBRARY, "Jobs");
-    if app.cfg.jobs.is_empty() {
-        ui.label(RichText::new("No jobs yet. Right-click a folder and pick \"New backup job\".").color(MUTED));
+/// On "This PC": the partition backups in full, then every other job in
+/// one line each.
+fn jobs_summary(app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>, now: u64) {
+    let parts: Vec<&Job> = app.cfg.jobs.iter().filter(|j| j.kind == Kind::Partition).collect();
+    if !parts.is_empty() {
+        style::title(ui, icon::DISC, "Partition backups");
+        for j in parts {
+            partition_card(app, ui, j, now, acts);
+            ui.add_space(6.0);
+        }
+        ui.add_space(6.0);
     }
-    for j in &app.cfg.jobs {
+    let others: Vec<&Job> = app.cfg.jobs.iter().filter(|j| j.kind != Kind::Partition).collect();
+    if app.cfg.jobs.is_empty() || !others.is_empty() {
+        style::title(ui, icon::LIBRARY, "Jobs");
+    }
+    if app.cfg.jobs.is_empty() {
+        ui.label(RichText::new("No jobs").color(MUTED));
+    }
+    for j in others {
         let (c, t) = job_health(j, &app.state, now);
         ui.horizontal_wrapped(|ui| {
             style::dot(ui, c, 5.0);
@@ -1857,6 +1898,209 @@ fn jobs_summary(app: &App, ui: &mut egui::Ui, now: u64) {
                 .color(MUTED),
         );
         ui.add_space(4.0);
+    }
+}
+
+/// Look at the partition jobs' backup files (each on its own thread, see
+/// [`backups::View::read`]) when never looked at, looked at a while ago, or
+/// looked at before the job's last run.
+fn read_partitions(app: &App, ctx: &egui::Context) {
+    let parts: Vec<Job> = app.cfg.jobs.iter().filter(|j| j.kind == Kind::Partition).cloned().collect();
+    if parts.is_empty() {
+        return;
+    }
+    let stale = app.backups.stale(&parts);
+    for j in &parts {
+        let ran_since = !app.backups.reading(&j.name)
+            && app
+                .state
+                .last
+                .get(&j.name)
+                .is_some_and(|r| app.backups.look(&j.name).is_some_and(|l| l.at < r.finished));
+        if ran_since || stale.iter().any(|s| s.name == j.name) {
+            app.backups.read(ctx, j);
+        }
+    }
+    ctx.request_repaint_after(Duration::from_secs(5));
+}
+
+/// Whole-disk partition jobs: the drive roots in their newest backup.
+pub fn disk_mounts(app: &App) -> HashMap<String, Vec<String>> {
+    app.cfg
+        .jobs
+        .iter()
+        .filter(|j| {
+            j.kind == Kind::Partition
+                && j.sources.iter().any(|s| btu_scan::partitions::parse_disk_source(s).is_some())
+        })
+        .filter_map(|j| {
+            let l = app.backups.look(&j.name)?;
+            Some((j.name.clone(), l.items.last()?.mounts.clone()))
+        })
+        .collect()
+}
+
+/// A partition source as shown: `C:\`, or the disk a whole-disk job takes.
+fn partition_name(s: &str) -> String {
+    match btu_scan::partitions::parse_disk_source(s) {
+        Some(id) => format!("Disk {id}"),
+        None => s.to_string(),
+    }
+}
+
+/// One partition job: its backup file, the full and incremental backups in
+/// it, what the next one will be and when, and the last check.
+fn partition_card(app: &App, ui: &mut egui::Ui, j: &Job, now: u64, acts: &mut Vec<Act>) {
+    use btu_jobs::dest::{Item, ItemKind};
+    let look = app.backups.look(&j.name);
+    let reading = app.backups.reading(&j.name);
+    let checks = app.state.checks_of(&j.name);
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            let (hc, ht) = job_health(j, &app.state, now);
+            style::dot(ui, hc, 5.0);
+            ui.label(RichText::new(icon::DISC).color(MUTED));
+            ui.label(RichText::new(&j.name).family(style::semibold()));
+            ui.label(RichText::new(ht).size(11.5).color(hc));
+        });
+        let items: Vec<&Item> = look
+            .as_ref()
+            .map(|l| {
+                l.items
+                    .iter()
+                    .filter(|i| matches!(i.kind, ItemKind::Full | ItemKind::Incremental))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let key = |t: &str| RichText::new(t).size(11.5).color(MUTED);
+        let val = |t: String| RichText::new(t).size(11.5);
+        egui::Grid::new(("cmd_part", &j.name))
+            .num_columns(2)
+            .spacing([10.0, 3.0])
+            .show(ui, |ui| {
+                ui.label(key("Partition"));
+                let mut what = j.sources.iter().map(|s| partition_name(s)).collect::<Vec<_>>().join(", ");
+                let mounts = items.last().map(|i| &i.mounts).filter(|m| !m.is_empty());
+                if let Some(m) = mounts.filter(|_| j.sources.iter().any(|s| btu_scan::partitions::parse_disk_source(s).is_some())) {
+                    what = format!("{what}  ·  {}", m.join(", "));
+                }
+                ui.add(egui::Label::new(val(what)).wrap());
+                ui.end_row();
+
+                ui.label(key("Backup file"));
+                let size = look
+                    .as_ref()
+                    .and_then(|l| l.files.first())
+                    .filter(|f| f.exists)
+                    .and_then(|f| f.bytes)
+                    .map(|b| format!("  ·  {}", human_bytes(b)))
+                    .unwrap_or_default();
+                ui.add(egui::Label::new(val(format!("{}{size}", j.backup_file().display()))).wrap());
+                ui.end_row();
+
+                match &look {
+                    Some(l) => {
+                        if let Some((free, total)) = l.space {
+                            ui.label(key("Free"));
+                            ui.label(val(format!("{} of {}", human_bytes(free), human_bytes(total))));
+                            ui.end_row();
+                        }
+                        if let Some(p) = &l.problem {
+                            ui.label(key("Destination"));
+                            let c = if l.reachable { AMBER } else { RED };
+                            ui.add(egui::Label::new(RichText::new(p).size(11.5).color(c)).wrap());
+                            ui.end_row();
+                        }
+                    }
+                    None if reading => {
+                        ui.label(key("Destination"));
+                        ui.label(key("Reading"));
+                        ui.end_row();
+                    }
+                    None => {}
+                }
+
+                if look.is_some() {
+                    let fulls = items.iter().filter(|i| i.kind == ItemKind::Full).count();
+                    ui.label(key("Backups"));
+                    ui.label(val(format!(
+                        "{}  ·  {fulls} full  ·  {} incremental",
+                        items.len(),
+                        items.len() - fulls
+                    )));
+                    ui.end_row();
+                }
+                let line = |i: &Item, bytes: Option<u64>| {
+                    let b = bytes.map(|b| format!("  ·  {}", human_bytes(b))).unwrap_or_default();
+                    format!("#{}  {}  ·  {}{b}", i.id, time::format(i.time), time::ago(i.time, now))
+                };
+                if let Some(f) = items.iter().rev().find(|i| i.kind == ItemKind::Full) {
+                    ui.label(key("Last full"));
+                    ui.label(val(line(f, f.added.or(f.data))));
+                    ui.end_row();
+                }
+                if let Some(i) = items.last().filter(|i| i.kind == ItemKind::Incremental) {
+                    ui.label(key("Last incremental"));
+                    ui.label(val(line(i, i.added)));
+                    ui.end_row();
+                }
+
+                ui.label(key("Next"));
+                let kinds: Vec<bool> = items.iter().map(|i| i.kind == ItemKind::Full).collect();
+                let what = match &look {
+                    None => "",
+                    Some(_) if btu_jobs::runner::full_due_after(j, &kinds) => "Full",
+                    Some(_) => "Incremental",
+                };
+                let when = match btu_jobs::runner::next_run(j, &app.state, now) {
+                    _ if !j.enabled => "Off".to_string(),
+                    Some(t) if t <= now => "Due now".into(),
+                    Some(t) => format!("{}  ·  in {}", time::format(t), until(t - now)),
+                    None => "Manual".into(),
+                };
+                let mut next: Vec<String> = [what.to_string(), when].into_iter().filter(|s| !s.is_empty()).collect();
+                if j.full_every > 0 {
+                    next.push(format!("full every {}", j.full_every));
+                }
+                ui.label(val(next.join("  ·  ")));
+                ui.end_row();
+
+                ui.label(key("Check"));
+                let (cc, ct) = backups::health(look.as_ref(), &checks, reading);
+                ui.label(RichText::new(ct).size(11.5).color(cc));
+                ui.end_row();
+            });
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!app.busy() && j.enabled, egui::Button::new(style::label(icon::PLAY, "Run")))
+                .clicked()
+            {
+                acts.push(Act::RunJob(j.name.clone()));
+            }
+            if ui.button(style::label(icon::EDIT, "Edit")).clicked() {
+                acts.push(Act::EditJob(j.name.clone()));
+            }
+            if ui
+                .add_enabled(!items.is_empty(), egui::Button::new(style::label(icon::HISTORY, "Restore")))
+                .clicked()
+            {
+                acts.push(Act::Restore(j.name.clone()));
+            }
+            if ui.button(style::label(icon::DRIVE, "Destination")).clicked() {
+                acts.push(Act::ShowDest(j.name.clone()));
+            }
+        });
+    });
+}
+
+/// `secs` from now, roughly: "5 min", "3 h", "2 days".
+fn until(secs: u64) -> String {
+    match secs {
+        s if s < 3600 => format!("{} min", s.div_ceil(60).max(1)),
+        s if s < 2 * 86400 => format!("{} h", s / 3600),
+        s => format!("{} days", s / 86400),
     }
 }
 
@@ -1908,7 +2152,7 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<String, Strin
             if app.busy() {
                 return Err("something is already running".into());
             }
-            let cov = Coverage::new(&app.cfg);
+            let cov = Coverage::with_mounts(&app.cfg, &disk_mounts(app));
             let mut idx: Vec<usize> = paths
                 .iter()
                 .flat_map(|p| cov.hits(p, Path::new(p).is_dir(), 0))
@@ -1948,7 +2192,10 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<String, Strin
             Ok(format!("added {} to '{name}'", short_list(&paths)))
         }
         Act::Exclude(name, paths) => {
-            edit_sel(app, &name, |sel, _| {
+            edit_sel(app, &name, |sel, kind| {
+                if kind == Kind::Partition {
+                    return Err(format!("'{name}' backs up the whole partition; nothing can be left out"));
+                }
                 for p in &paths {
                     if sel.source_of(p).is_none() {
                         return Err(format!("{p} isn't inside a folder '{name}' backs up"));
@@ -1995,6 +2242,19 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<String, Strin
             }
             Ok(format!("restore from '{}'", j.name))
         }
+        Act::ShowDest(name) => {
+            let j = app
+                .cfg
+                .jobs
+                .iter()
+                .find(|j| j.name.eq_ignore_ascii_case(&name))
+                .ok_or_else(|| format!("no job called '{name}'"))?;
+            app.backups.selected = Some(j.name.clone());
+            app.backups.picked.clear();
+            app.backups.confirm = false;
+            app.tab = Tab::Destinations;
+            Ok(String::new())
+        }
         Act::OpenCopy(p) => menu::apply(app, ctx, menu::Request::Path(p, PathAct::Reveal)),
         Act::Path(p, act) => menu::apply(app, ctx, menu::Request::Path(p, act)),
     }
@@ -2002,6 +2262,7 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<String, Strin
 
 /// For the control API: a key press, as if typed in the list.
 pub fn press(app: &mut App, ctx: &egui::Context, n: Nav, shift: bool) -> Result<Value, String> {
+    app.commander.mounts = disk_mounts(app);
     let (rows, _) = app.commander.rows(&app.cfg, &app.state, ctx);
     let msg = match app.commander.nav(&rows, n, shift) {
         Some(a) => apply(app, ctx, a)?,
@@ -2024,6 +2285,7 @@ fn short_list(paths: &[String]) -> String {
 
 /// For the control API: the open folder's rows.
 pub fn rows_json(app: &mut App, ctx: &egui::Context) -> Value {
+    app.commander.mounts = disk_mounts(app);
     let (rows, err) = app.commander.rows(&app.cfg, &app.state, ctx);
     json!({
         "folder": app.commander.folder,
@@ -2066,9 +2328,10 @@ pub fn parse_act(body: &Value) -> Result<Act, String> {
         "run" => Act::RunJob(job()?),
         "edit" => Act::EditJob(job()?),
         "restore" => Act::Restore(job()?),
+        "destination" => Act::ShowDest(job()?),
         a => {
             return Err(format!(
-                "no commander action '{a}'; use backup, new_job, add_to, exclude, include, run, edit or restore"
+                "no commander action '{a}'; use backup, new_job, add_to, exclude, include, run, edit, restore or destination"
             ));
         }
     })

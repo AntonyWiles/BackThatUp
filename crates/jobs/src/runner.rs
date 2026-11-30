@@ -936,8 +936,15 @@ fn run_partition(
 /// Whether the next partition backup must be a full one: the first, or
 /// `full_every` backups since the last full.
 pub fn full_due(job: &Job, versions: &[btu_core::archive::Version]) -> bool {
-    let since_full = versions.iter().rev().take_while(|v| !v.full).count() as u32;
-    match versions.last() {
+    let fulls: Vec<bool> = versions.iter().map(|v| v.full).collect();
+    full_due_after(job, &fulls)
+}
+
+/// [`full_due`] from whether each backup in the file, oldest first, is a
+/// full one.
+pub fn full_due_after(job: &Job, fulls: &[bool]) -> bool {
+    let since_full = fulls.iter().rev().take_while(|f| !**f).count() as u32;
+    match fulls.last() {
         None => true,
         Some(_) if job.full_every == 0 => false,
         Some(_) => since_full + 1 >= job.full_every,

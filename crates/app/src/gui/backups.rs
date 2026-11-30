@@ -73,13 +73,13 @@ impl View {
         self.looks.lock().expect("looks").get(job).and_then(|e| e.look.as_deref().cloned())
     }
 
-    fn reading(&self, job: &str) -> bool {
+    pub fn reading(&self, job: &str) -> bool {
         self.looks.lock().expect("looks").get(job).is_some_and(|e| e.reading)
     }
 
     /// Jobs never looked at, looked at a while ago, or whose destination
     /// has changed since.
-    fn stale(&self, jobs: &[Job]) -> Vec<Job> {
+    pub fn stale(&self, jobs: &[Job]) -> Vec<Job> {
         let l = self.looks.lock().expect("looks");
         jobs.iter()
             .filter(|j| match l.get(&j.name) {

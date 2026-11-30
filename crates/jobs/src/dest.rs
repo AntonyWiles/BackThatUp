@@ -74,6 +74,9 @@ pub struct Item {
     /// Files it could not read when it was made.
     pub errors: usize,
     pub path: Option<PathBuf>,
+    /// Partition backups: the drive roots (`C:\`) of the partitions in it,
+    /// as they were when it was made.
+    pub mounts: Vec<String>,
 }
 
 impl Item {
@@ -197,6 +200,13 @@ fn archive_item(v: &Version) -> Item {
         files: None,
         errors: v.errors.len(),
         path: None,
+        mounts: v
+            .parts
+            .iter()
+            .filter(|p| p.kind != btu_core::archive::PartKind::Gap)
+            .filter_map(|p| btu_scan::partitions::normalize_root(&p.partition.mount))
+            .filter(|m| !m.starts_with(r"\\"))
+            .collect(),
     }
 }
 
@@ -224,6 +234,7 @@ fn inspect_repo(job: &Job, r: &mut Inspect) -> Result<(), String> {
             files: Some(s.files),
             errors: s.errors.len(),
             path: None,
+            mounts: Vec::new(),
         });
     }
     r.stored = Some(tree_bytes(dest));
@@ -244,6 +255,7 @@ fn inspect_folders(job: &Job, r: &mut Inspect) -> Result<(), String> {
             files: None,
             errors: 0,
             path: Some(v.path),
+            mounts: Vec::new(),
         });
     }
     if r.items.is_empty() {
@@ -270,6 +282,7 @@ fn inspect_mirror(job: &Job, r: &mut Inspect) -> Result<(), String> {
             files: Some(files),
             errors: 0,
             path: Some(path),
+            mounts: Vec::new(),
         });
     }
     r.items.sort_by_key(|i| i.time);

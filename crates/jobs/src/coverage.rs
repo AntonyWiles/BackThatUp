@@ -7,6 +7,7 @@
 //! patterns, size limits and the shared skip list), the same rules a run
 //! uses, so it is cheap enough to ask about every row on screen.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use btu_core::Ignore;
@@ -108,18 +109,44 @@ pub struct Coverage {
 
 impl Coverage {
     pub fn new(cfg: &Config) -> Coverage {
+        Coverage::with_mounts(cfg, &HashMap::new())
+    }
+
+    /// [`Coverage::new`], with the drive roots each whole-disk partition job
+    /// (by name) took in its newest backup: a `disk:` source names no path,
+    /// so what is on the disk is only known from what was backed up.
+    pub fn with_mounts(cfg: &Config, mounts: &HashMap<String, Vec<String>>) -> Coverage {
         let jobs = cfg
             .jobs
             .iter()
             .map(|j| {
-                let sel = j.selection();
+                // A partition backup takes every block of the partition:
+                // no unticked paths, rules or shared exclusions apply.
+                let part = j.kind == Kind::Partition;
+                let sel = if part {
+                    let mut roots: Vec<String> = j
+                        .sources
+                        .iter()
+                        .filter_map(|s| btu_scan::partitions::normalize_root(s))
+                        .collect();
+                    if j.sources.iter().any(|s| btu_scan::partitions::parse_disk_source(s).is_some()) {
+                        for m in mounts.get(&j.name).into_iter().flatten() {
+                            if !roots.iter().any(|r| r.eq_ignore_ascii_case(m)) {
+                                roots.push(m.clone());
+                            }
+                        }
+                    }
+                    Selection::new(&roots, &[])
+                } else {
+                    j.selection()
+                };
                 let sources = sel
                     .sources
                     .iter()
                     .map(|s| {
-                        let own = j.ignore_for(s).unwrap_or_default();
+                        let own = if part { Ignore::new() } else { j.ignore_for(s).unwrap_or_default() };
                         let mut shared = Ignore::new();
-                        if j.shared_skip {
+                        if j.shared_skip && !part {
                             let _ = cfg.skip.add_to(&mut shared, s);
                         }
                         Source {
@@ -335,6 +362,35 @@ mod tests {
             j
         }]));
         assert_eq!(c.status(&c.hits("D:\\Photos\\1.jpg", false, 1)), Status::Off);
+    }
+
+    #[test]
+    fn a_partition_job_takes_everything_on_it() {
+        let mut p = job("sys", &["c:"], &["C:\\Windows"]);
+        p.kind = Kind::Partition;
+        p.skip_types = vec!["iso".into()];
+        p.shared_skip = true;
+        let mut disk = job("disk", &["disk:abc"], &[]);
+        disk.kind = Kind::Partition;
+        let mut c = cfg(vec![p, disk]);
+        c.skip = SkipList {
+            paths: vec!["C:\\Users\\a\\Downloads".into()],
+            ..Default::default()
+        };
+        let cov = Coverage::new(&c);
+        for f in ["C:\\Windows\\x.dll", "C:\\a.iso", "C:\\Users\\a\\Downloads\\f.zip"] {
+            let h = cov.hits(f, false, 1);
+            assert_eq!(h.len(), 1, "{f}");
+            assert_eq!(h[0].cover, Cover::Whole, "{f}");
+            assert_eq!(h[0].source, "C:\\");
+        }
+        assert!(cov.hits("D:\\x", false, 1).is_empty());
+
+        // A whole-disk job covers the drives its newest backup took.
+        let m = HashMap::from([("disk".to_string(), vec!["D:\\".to_string()])]);
+        let cov = Coverage::with_mounts(&c, &m);
+        let h = cov.hits("D:\\x", false, 1);
+        assert_eq!((h.len(), h[0].job, h[0].cover), (1, 1, Cover::Whole));
     }
 
     #[test]
