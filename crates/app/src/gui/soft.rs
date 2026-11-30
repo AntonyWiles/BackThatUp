@@ -50,6 +50,7 @@ pub fn run(fill: bool, make_app: MakeApp, place: Option<WindowPlace>, save: Save
         normal: None,
         save: Some(save),
         fill,
+        elevated: crate::elevate::is_elevated(),
     };
     event_loop.run_app(&mut soft).map_err(|e| e.to_string())?;
     soft.error.map_or(Ok(()), Err)
@@ -90,6 +91,8 @@ struct Soft {
     save: Option<SavePlace>,
     /// Maximized on the whole screen (recovery window).
     fill: bool,
+    /// Running as administrator: drops come as WM_DROPFILES.
+    elevated: bool,
 }
 
 /// Does the middle of `p` lie on one of the screens there are now?
@@ -158,6 +161,8 @@ impl Soft {
             attrs
                 .with_window_icon(Icon::from_resource(1, None).ok())
                 .with_taskbar_icon(Icon::from_resource(1, None).ok())
+                // Elevated, Explorer can't OLE-drop on the window: use WM_DROPFILES.
+                .with_drag_and_drop(!self.elevated)
         };
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
         {
@@ -167,6 +172,9 @@ impl Soft {
             {
                 super::folder_dialog::set_owner(w.hwnd.get());
                 crate::elevate::map_pending(w.hwnd.get());
+                if self.elevated {
+                    super::dropfiles::accept(w.hwnd.get());
+                }
             }
         }
         let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
@@ -245,6 +253,7 @@ impl Soft {
         let mut raw = win.state.take_egui_input(&win.window);
         raw.viewports = std::iter::once((ViewportId::ROOT, self.info.clone())).collect();
         self.info.events.clear();
+        app.drops.extend(super::dropfiles::take());
         if let Some(ev) = app.take_injected() {
             raw.events.extend(ev);
             self.ctx.request_repaint();

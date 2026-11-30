@@ -524,14 +524,88 @@ impl Editor {
         self.sel = Selection::new(&sources, &self.sel.skip);
     }
 
-    /// Skipped paths that are inside a source.
+    /// Read the partitions and disks (with their ids) if not read yet.
+    fn load_disks(&mut self) {
+        if self.partitions.is_empty() {
+            self.partitions = partitions::list();
+            self.disks.clear();
+        }
+        if self.disks.is_empty() && !self.partitions.is_empty() {
+            let mut nums: Vec<u32> = self.partitions.iter().filter_map(|p| p.disk_number).collect();
+            nums.sort_unstable();
+            nums.dedup();
+            self.disks = nums
+                .into_iter()
+                .map(|n| {
+                    partitions::disk(n).unwrap_or(partitions::Disk {
+                        number: n,
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            self.disk_ids = self
+                .disks
+                .iter()
+                .filter_map(|d| partitions::layout(d.number).filter(|l| !l.id.is_empty()).map(|l| (d.number, l.id)))
+                .collect();
+            if self.disk_ids.len() < self.disks.len() {
+                // Not elevated: Windows' storage service still knows the ids.
+                self.disk_ids = btu_jobs::newpart::disk_ids();
+            }
+        }
+    }
+
+    /// The selection as folders: a whole disk (`disk:<id>`) becomes the
+    /// lettered partitions on it, which is where exclusions apply.
+    /// Needs [`Editor::load_disks`] first.
+    pub fn folder_sel(&self) -> Selection {
+        if !self.has_disk_source() {
+            return self.sel.clone();
+        }
+        let whole = self.whole_disks();
+        let mut sources: Vec<String> =
+            self.sel.sources.iter().filter(|s| partitions::parse_disk_source(s).is_none()).cloned().collect();
+        for p in &self.partitions {
+            if p.disk_number.is_some_and(|n| whole.contains(&n))
+                && p.lettered()
+                && !sources.iter().any(|s| s.eq_ignore_ascii_case(&p.root))
+            {
+                sources.push(p.root.clone());
+            }
+        }
+        Selection::new(&sources, &self.sel.skip)
+    }
+
+    /// Tick or untick a path in the exclusions tree: only what is left out
+    /// changes, never what the job backs up.
+    pub fn exclude(&mut self, path: &str, on: bool) -> Result<(), String> {
+        if self.has_disk_source() {
+            self.load_disks();
+        }
+        let mut f = self.folder_sel();
+        if f.source_of(path).is_none() {
+            return Err(format!("{path} isn't inside a folder this job backs up"));
+        }
+        if f.sources.iter().any(|s| btu_jobs::selection::norm(s).eq_ignore_ascii_case(&btu_jobs::selection::norm(path))) {
+            return Err(format!("{path} is what this job backs up; it can't be left out"));
+        }
+        f.set(path, on, &files::children);
+        self.sel = Selection::new(&self.sel.sources, &f.skip);
+        Ok(())
+    }
+
+    fn has_disk_source(&self) -> bool {
+        self.sel.sources.iter().any(|s| partitions::parse_disk_source(s).is_some())
+    }
+
+    /// Skipped paths that are inside a source. With a whole disk whose
+    /// partitions aren't known yet, all of them are kept.
     fn skips(&self) -> Vec<String> {
-        self.sel
-            .skip
-            .iter()
-            .filter(|k| self.sel.sources.iter().any(|s| within(k, s)))
-            .cloned()
-            .collect()
+        if self.has_disk_source() && self.disk_ids.is_empty() {
+            return self.sel.skip.clone();
+        }
+        let f = self.folder_sel();
+        f.skip.iter().filter(|k| f.sources.iter().any(|s| within(k, s))).cloned().collect()
     }
 
     /// Tick or untick a path in the tree. Mirror and sync jobs have exactly
@@ -545,16 +619,12 @@ impl Editor {
 
     /// Leave a path out. It has to be inside a folder the job backs up.
     pub fn skip_path(&mut self, path: &str) -> Result<(), String> {
-        if self.sel.source_of(path).is_none() {
-            return Err(format!("{path} isn't inside a folder this job backs up"));
-        }
-        self.sel.set(path, false, &files::children);
-        Ok(())
+        self.exclude(path, false)
     }
 
     /// The folders to look for file types in, each with its skipped paths.
     pub fn scan_roots(&self) -> Vec<(std::path::PathBuf, Ignore)> {
-        roots(&self.sel)
+        roots(&self.folder_sel())
     }
 }
 
@@ -907,8 +977,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 }
             }
             Section::Skip => {
+                if ed.has_disk_source() {
+                    ed.load_disks();
+                }
+                let fsel = ed.folder_sel();
                 if !ed.excl_seen {
-                    ed.tree.open_sources(&ed.sel);
+                    ed.tree.open_sources(&fsel);
                     ed.excl_seen = true;
                 }
                 if ed.kind == Kind::Partition {
@@ -942,13 +1016,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     &mut ed.skip,
                     skip::Ctx {
                         paths: &paths,
-                        tree: Some((&mut ed.tree, &ed.sel)),
+                        tree: Some((&mut ed.tree, &fsel)),
                         shared: Some((&mut ed.shared_skip, shared_n)),
                         found: ed.found.as_deref(),
                         scanning,
                         picker: &mut app.picker,
                         target: PickTarget::JobSkip,
-                        start: ed.sel.sources.first().map_or("", String::as_str),
+                        start: fsel.sources.first().map_or("", String::as_str),
                         scan_label: "Found in this job",
                     },
                 );
@@ -960,8 +1034,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 errors.push(e);
                             }
                         }
-                        skip::Act::Set(p, on) => ed.tick(&p, on),
-                        skip::Act::RemovePath(p) => ed.tick(&p, true),
+                        skip::Act::Set(p, on) => {
+                            if let Err(e) = ed.exclude(&p, on) {
+                                errors.push(e);
+                            }
+                        }
+                        skip::Act::RemovePath(p) => {
+                            if let Err(e) = ed.exclude(&p, true) {
+                                errors.push(e);
+                            }
+                        }
                         skip::Act::Reveal(p) => ed.tree.reveal_path(&p),
                         skip::Act::Scan => scan = true,
                         skip::Act::OpenShared => open_shared = true,
@@ -1720,33 +1802,7 @@ fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
 /// Partition picker for full partition jobs: one panel per physical disk,
 /// with a to-scale map of its partitions above their rows.
 fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
-    if ed.partitions.is_empty() {
-        ed.partitions = partitions::list();
-        ed.disks.clear();
-    }
-    if ed.disks.is_empty() && !ed.partitions.is_empty() {
-        let mut nums: Vec<u32> = ed.partitions.iter().filter_map(|p| p.disk_number).collect();
-        nums.sort_unstable();
-        nums.dedup();
-        ed.disks = nums
-            .into_iter()
-            .map(|n| {
-                partitions::disk(n).unwrap_or(partitions::Disk {
-                    number: n,
-                    ..Default::default()
-                })
-            })
-            .collect();
-        ed.disk_ids = ed
-            .disks
-            .iter()
-            .filter_map(|d| partitions::layout(d.number).filter(|l| !l.id.is_empty()).map(|l| (d.number, l.id)))
-            .collect();
-        if ed.disk_ids.len() < ed.disks.len() {
-            // Not elevated: Windows' storage service still knows the ids.
-            ed.disk_ids = btu_jobs::newpart::disk_ids();
-        }
-    }
+    ed.load_disks();
     style::card(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {

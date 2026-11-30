@@ -8,6 +8,7 @@ mod clean;
 mod commander;
 mod details;
 mod disks;
+mod dropfiles;
 mod editor;
 mod files;
 mod folder_dialog;
