@@ -386,7 +386,11 @@ fn drive_entry(d: &drives::Drive) -> Entry {
 
 /// The combined look of one path, from every job and the run history.
 pub fn look(cfg: &Config, state: &State, cov: &Coverage, hits: &[Hit], e: &Entry, now: u64) -> Look {
-    let status = cov.status(hits);
+    let mut status = cov.status(hits);
+    // Left out of every backup, though no job holds it (yet).
+    if matches!(status, Status::None | Status::Off) && cov.skip_listed(&e.full, e.dir, e.size) {
+        status = Status::Excluded;
+    }
     let mut jobs: Vec<usize> = hits
         .iter()
         .filter(|h| cov.enabled(h.job) && h.cover.backs_up())
@@ -429,7 +433,7 @@ pub fn look(cfg: &Config, state: &State, cov: &Coverage, hits: &[Hit], e: &Entry
                 .iter()
                 .find(|h| cov.enabled(h.job))
                 .map(|h| h.cover.word())
-                .unwrap_or("Excluded");
+                .unwrap_or(Cover::Shared.word());
             return quiet(why);
         }
         Status::Backed | Status::Partly => {}

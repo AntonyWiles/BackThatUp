@@ -105,6 +105,10 @@ struct JobRules {
 
 pub struct Coverage {
     jobs: Vec<JobRules>,
+    /// The shared skip list's paths, and its types, patterns and size
+    /// limit, for paths no job holds.
+    skip_paths: Vec<String>,
+    skip_rules: Ignore,
 }
 
 impl Coverage {
@@ -149,7 +153,28 @@ impl Coverage {
                 }
             })
             .collect();
-        Coverage { jobs }
+        let mut skip_rules = Ignore::new();
+        let _ = cfg.skip.add_to(&mut skip_rules, "");
+        Coverage {
+            jobs,
+            skip_paths: cfg.skip.paths.clone(),
+            skip_rules,
+        }
+    }
+
+    /// Is `path` on the shared skip list (a path on it, or inside one, or a
+    /// type, pattern or size it leaves out), whatever job holds it? Patterns
+    /// count from the drive root.
+    pub fn skip_listed(&self, path: &str, dir: bool, size: u64) -> bool {
+        if self.skip_paths.iter().any(|s| within(path, s)) {
+            return true;
+        }
+        let path = norm(path);
+        let root = match path.get(..3) {
+            Some(r) if r.ends_with(":\\") => r.to_string(),
+            _ => return false,
+        };
+        excluded(&self.skip_rules, &path, &root, dir, size)
     }
 
     /// Every job that has something to say about `path` (it is inside one
@@ -347,6 +372,26 @@ mod tests {
             cov.status(&cov.hits("C:\\Users\\a\\disk.iso", false, 1)),
             Status::Excluded
         );
+    }
+
+    #[test]
+    fn the_shared_skip_list_counts_outside_every_job() {
+        let mut c = cfg(vec![]);
+        c.skip = SkipList {
+            paths: vec!["D:\\Music\\Old".into()],
+            types: vec!["iso".into()],
+            exclude: vec!["node_modules/".into()],
+            ..Default::default()
+        };
+        let cov = Coverage::new(&c);
+        assert!(cov.skip_listed("d:\\music\\old", true, 0));
+        assert!(cov.skip_listed("D:\\Music\\Old\\a.mp3", false, 1));
+        assert!(cov.skip_listed("E:\\disk.iso", false, 1));
+        assert!(cov.skip_listed("E:\\p\\node_modules", true, 0));
+        assert!(cov.skip_listed("E:\\p\\node_modules\\m\\i.js", false, 1));
+        assert!(!cov.skip_listed("D:\\Music", true, 0));
+        assert!(!cov.skip_listed("D:\\Music\\New\\a.mp3", false, 1));
+        assert!(!Coverage::new(&cfg(vec![])).skip_listed("D:\\x", true, 0));
     }
 
     #[test]
