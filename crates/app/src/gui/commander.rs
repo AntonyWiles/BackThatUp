@@ -928,6 +928,24 @@ fn mark(ui: &mut egui::Ui, l: &Look) -> egui::Response {
     resp
 }
 
+/// Diagonal stripes over `r`: the mark of something a job leaves out, so
+/// excluded rows stand apart at a glance.
+fn hatch(r: egui::Rect) -> egui::Shape {
+    let stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(150, 155, 166, 34));
+    let mut v = vec![egui::Shape::rect_filled(r, 3, Color32::from_rgba_unmultiplied(0, 0, 0, 70))];
+    let h = r.height();
+    let mut x = r.left() - h;
+    while x < r.right() {
+        // The 45 degree line from (x, bottom) to (x + h, top), cut to `r`.
+        let t0 = ((r.left() - x) / h).max(0.0);
+        let t1 = ((r.right() - x) / h).min(1.0);
+        let at = |t: f32| egui::pos2(x + t * h, r.bottom() - t * h);
+        v.push(egui::Shape::line_segment([at(t0), at(t1)], stroke));
+        x += 7.0;
+    }
+    egui::Shape::Vec(v)
+}
+
 /// Each job's own colour, by its place in the job file, kept apart from the
 /// status colours (green, amber, red).
 fn job_color(i: usize) -> Color32 {
@@ -1424,7 +1442,15 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                     changed: None,
                 },
             );
-            ui.label(RichText::new(text).size(11.5).color(MUTED));
+            let t = RichText::new(text).size(11.5).color(MUTED);
+            if st == Status::Excluded {
+                // Under the label, so the stripes sit behind the text.
+                let under = ui.painter().add(egui::Shape::Noop);
+                let r = ui.label(t.strikethrough()).rect.expand2(egui::vec2(3.0, 1.0));
+                ui.painter().set(under, hatch(r));
+            } else {
+                ui.label(t);
+            }
         }
         if app.cfg.jobs.iter().any(|j| j.enabled) {
             ui.separator();
@@ -1558,6 +1584,7 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                 rails(ui, app, &hits, row_h);
                 ui.add_space(r.depth as f32 * 12.0);
                 let mut starts: Vec<usize> = Vec::new();
+                let mut out = false;
                 if !pc {
                     let open = v.open.contains(&key(&r.full));
                     if files::arrow(ui, open).clicked() {
@@ -1577,6 +1604,7 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                         let mut l = look(&app.cfg, &app.state, cov, &hits, &e, now);
                         v.check_folder(&mut l, &e, ui.ctx());
                         mark(ui, &l).on_hover_text(&l.word);
+                        out = l.status == Status::Excluded;
                         starts = hits
                             .iter()
                             .filter(|h| same(&h.source, &r.full) && h.cover.backs_up() && cov.enabled(h.job))
@@ -1585,7 +1613,8 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                     }
                 }
                 let ic = if pc || r.drive { icon::DRIVE } else { icon::FOLDER };
-                ui.label(RichText::new(ic).color(if pc || r.drive { ACCENT } else { AMBER }));
+                let ic_c = if pc || r.drive { ACCENT } else { AMBER };
+                ui.label(RichText::new(ic).color(if out { ic_c.gamma_multiply(0.55) } else { ic_c }));
                 let here = match (&v.folder, pc) {
                     (None, true) => true,
                     (Some(f), false) => same(f, &r.full),
@@ -1594,6 +1623,8 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                 let mut t = RichText::new(&r.name);
                 if here {
                     t = t.color(Color32::WHITE).background_color(ACCENT_BG);
+                } else if out {
+                    t = t.color(MUTED.gamma_multiply(0.7)).strikethrough();
                 }
                 let l = ui.add(egui::Label::new(t).sense(Sense::click()));
                 if l.clicked() {
@@ -1748,13 +1779,15 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                             .horizontal(|ui| {
                                 ui.set_height(row_h);
                                 let rect = ui.max_rect();
+                                let band = egui::Rect::from_min_size(rect.min, egui::vec2(fixed + name_w, row_h));
+                                let out = r.look.status == Status::Excluded;
                                 if sel {
-                                    ui.painter().rect_filled(
-                                        egui::Rect::from_min_size(rect.min, egui::vec2(fixed + name_w, row_h)),
-                                        4,
-                                        ACCENT_BG,
-                                    );
+                                    ui.painter().rect_filled(band, 4, ACCENT_BG);
+                                } else if out {
+                                    ui.painter().add(hatch(band));
                                 }
+                                // Left out rows go faint, so what is backed up reads first.
+                                let dim = |c: Color32| if out && !sel { c.gamma_multiply(0.55) } else { c };
                                 ui.add_space(4.0);
                                 rails(ui, app, &r.hits, row_h);
                                 mark(ui, &r.look).on_hover_text(&r.look.word);
@@ -1767,13 +1800,16 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                     } else {
                                         icon::FILE
                                     })
-                                    .color(if drive { ACCENT } else if r.e.dir { AMBER } else { MUTED }),
+                                    .color(dim(if drive { ACCENT } else if r.e.dir { AMBER } else { MUTED })),
                                 );
                                 let mut name = RichText::new(&r.e.name);
                                 if sel {
                                     name = name.color(Color32::WHITE);
                                 } else if !matches!(r.look.status, Status::Backed | Status::Partly) {
-                                    name = name.color(MUTED);
+                                    name = name.color(dim(MUTED));
+                                }
+                                if out {
+                                    name = name.strikethrough();
                                 }
                                 let nr = cell(
                                     ui,
@@ -1783,16 +1819,16 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                 );
                                 row_name_x.get_or_insert(nr.rect.left());
                                 let size = if r.e.dir && !drive { String::new() } else { human_bytes(r.e.size) };
-                                cell(ui, cw[COL_SIZE], row_h, egui::Label::new(RichText::new(size).color(MUTED)).truncate());
+                                cell(ui, cw[COL_SIZE], row_h, egui::Label::new(RichText::new(size).color(dim(MUTED))).truncate());
                                 if v.show_dates {
                                     let m = if r.e.modified == 0 { String::new() } else { time::format(r.e.modified) };
-                                    cell(ui, cw[COL_MODIFIED], row_h, egui::Label::new(RichText::new(m).color(MUTED)).truncate());
+                                    cell(ui, cw[COL_MODIFIED], row_h, egui::Label::new(RichText::new(m).color(dim(MUTED))).truncate());
                                 }
                                 cell(
                                     ui,
                                     cw[COL_STATUS],
                                     row_h,
-                                    egui::Label::new(RichText::new(&r.look.word).size(11.5).color(r.look.color))
+                                    egui::Label::new(RichText::new(&r.look.word).size(11.5).color(dim(r.look.color)))
                                         .truncate(),
                                 );
                                 cell_ui(ui, cw[COL_JOBS], row_h, |ui| job_chips(ui, app, &r.hits, &r.e.full));
