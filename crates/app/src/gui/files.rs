@@ -95,6 +95,14 @@ pub fn children(dir: &str) -> Vec<String> {
         .collect()
 }
 
+/// Is `path` a file (not a folder, drive or disk file)? Inside a virtual
+/// disk too.
+pub fn is_file(path: &str) -> bool {
+    let p = norm(path);
+    let Some(parent) = Path::new(&p).parent().map(|d| norm(&d.to_string_lossy())) else { return false };
+    read(&parent).files.iter().any(|f| f.1.eq_ignore_ascii_case(&p))
+}
+
 #[derive(Default)]
 pub struct Tree {
     /// Open folders (lowercase full paths).

@@ -229,6 +229,8 @@ impl Editor {
             if ed.saved.is_none() {
                 ed.saved = job;
             }
+            // After `saved`, so a job this changes shows as needing a save.
+            ed.fix_file_sources();
         }
         ed.tree.reveal(&ed.sel);
         ed.details.folder = ed.sel.sources.first().cloned();
@@ -652,7 +654,24 @@ impl Editor {
         if on && !self.kind_many_sources() && self.sel.source_of(path).is_none() {
             self.sel = Selection::default();
         }
-        self.sel.set(path, on, &files::children);
+        if on && files::is_file(path) {
+            self.sel.tick_file(path, &files::children);
+        } else {
+            self.sel.set(path, on, &files::children);
+        }
+    }
+
+    /// Jobs saved with a file as a source (the tree used to allow it): make
+    /// each its folder, with the rest of the folder left out.
+    fn fix_file_sources(&mut self) {
+        if self.kind == Kind::Partition {
+            return;
+        }
+        let files: Vec<String> = self.sel.sources.iter().filter(|s| files::is_file(s)).cloned().collect();
+        for f in files {
+            self.sel.sources.retain(|s| *s != f);
+            self.sel.tick_file(&f, &files::children);
+        }
     }
 
     /// Leave a path out. It has to be inside a folder the job backs up.

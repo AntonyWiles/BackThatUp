@@ -388,11 +388,7 @@ impl Details {
                                 Status::Partly => Mark::Partial,
                                 _ => Mark::Off,
                             };
-                            let tickable = *s != Status::Outside;
-                            if files::tick_box(ui, m, tickable)
-                                .clicked()
-                                && tickable
-                            {
+                            if files::tick_box(ui, m, true).clicked() {
                                 actions.push(Action::Set(e.full.clone(), !matches!(s, Status::In)));
                             }
                             ui.label(RichText::new(if e.dir { icon::FOLDER } else { icon::FILE }).color(

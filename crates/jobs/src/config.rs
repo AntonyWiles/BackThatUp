@@ -429,6 +429,11 @@ impl Job {
                 }
             }
         }
+        if self.kind != Kind::Partition
+            && let Some(f) = self.sources.iter().find(|s| !crate::vdisk::is_virtual(s) && Path::new(s).is_file())
+        {
+            return Err(format!("{f} is a file; back up the folder it is in, leaving out the rest"));
+        }
         if self.kind == Kind::Partition {
             for s in &self.sources {
                 if btu_scan::partitions::normalize_root(s).is_none()

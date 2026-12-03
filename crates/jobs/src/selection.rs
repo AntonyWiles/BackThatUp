@@ -151,6 +151,37 @@ impl Selection {
         self.skip.sort_by_key(|s| s.to_lowercase());
     }
 
+    /// Tick the file `p`. Sources are folders, so a file outside every
+    /// source makes its folder one, with the folder's other children
+    /// unticked (as they were: ticked sources below it stay ticked).
+    pub fn tick_file(&mut self, p: &str, list: &dyn Fn(&str) -> Vec<String>) {
+        let p = norm(p);
+        let parent = Path::new(&p).parent().map(|d| norm(&d.to_string_lossy()));
+        let Some(parent) = parent.filter(|d| !same(d, &p) && self.source_of(&p).is_none()) else {
+            return self.set(&p, true, list);
+        };
+        let old = self.clone();
+        self.set(&parent, true, list);
+        for child in list(&parent) {
+            if same(&child, &p) {
+                continue;
+            }
+            match old.check(&child) {
+                Check::On => {}
+                Check::Off => self.set(&child, false, list),
+                Check::Partial => {
+                    self.set(&child, false, list);
+                    for s in old.sources.iter().filter(|s| within(s, &child)) {
+                        self.set(s, true, list);
+                        for k in old.skip.iter().filter(|k| strictly_within(k, s)) {
+                            self.set(k, false, list);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Ignore rules for one source: its skipped paths, anchored to it
     /// (`/Users/x/AppData`).
     pub fn rules_for(&self, source: &str) -> Vec<String> {
@@ -253,6 +284,28 @@ mod tests {
         // Unticking a folder folds the skips below it into one.
         s.set("C:\\Users", false, &ls);
         assert_eq!(s.skip, ["C:\\Users"]);
+    }
+
+    #[test]
+    fn tick_a_file_outside_every_source() {
+        let ls = disk();
+        let mut s = Selection::default();
+        s.tick_file("C:\\Users\\a\\notes.txt", &ls);
+        assert_eq!(s.sources, ["C:\\Users\\a"]);
+        assert_eq!(s.skip, ["C:\\Users\\a\\AppData", "C:\\Users\\a\\Docs"]);
+        assert_eq!(s.check("C:\\Users\\a\\notes.txt"), Check::On);
+        assert_eq!(s.check("C:\\Users\\a"), Check::Partial);
+
+        // Inside a source it is an ordinary tick.
+        s.tick_file("C:\\Users\\a\\notes.txt", &ls);
+        assert_eq!(s.sources, ["C:\\Users\\a"]);
+
+        // What was ticked below the folder stays ticked, skips and all.
+        let mut s = Selection::new(&["C:\\Users\\a\\AppData".into()], &["C:\\Users\\a\\AppData\\Local".into()]);
+        s.tick_file("C:\\Users\\a\\notes.txt", &ls);
+        assert_eq!(s.sources, ["C:\\Users\\a"]);
+        assert_eq!(s.skip, ["C:\\Users\\a\\AppData\\Local", "C:\\Users\\a\\Docs"]);
+        assert_eq!(s.check("C:\\Users\\a\\AppData\\Roaming"), Check::On);
     }
 
     #[test]
