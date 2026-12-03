@@ -145,6 +145,7 @@ pub fn start(store: &Store, file: &Path, version: u32, part: Option<usize>, trac
     }
     let started = if elevate::is_elevated() {
         use std::os::windows::process::CommandExt;
+        keep_std_handles();
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         std::env::current_exe()
@@ -185,6 +186,24 @@ pub fn start(store: &Store, file: &Path, version: u32, part: Option<usize>, trac
         }
         if Instant::now() > until {
             return Err("timed out waiting for the drive to appear".into());
+        }
+    }
+}
+
+/// Stop our stdin/stdout/stderr from being inherited. The server outlives
+/// us, and std passes every inheritable handle to a child: a server holding
+/// the pipe of a caller that captures our output (a script, `| more`) keeps
+/// that caller waiting until the drive is unmounted.
+fn keep_std_handles() {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: plain handle queries; a failure leaves the handle as it was.
+        unsafe {
+            let h = GetStdHandle(which);
+            if !h.is_null() && h as isize != -1 {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
         }
     }
 }
