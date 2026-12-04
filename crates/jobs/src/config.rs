@@ -209,6 +209,14 @@ impl Retention {
     }
 }
 
+/// One folder a run walks; see [`Job::run_roots`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRoot {
+    pub folder: String,
+    /// The names to take from it; empty: all of it.
+    pub only: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
     pub name: String,
@@ -379,6 +387,37 @@ impl Job {
         Ok(ig)
     }
 
+    /// What a run walks: each folder source as it is, and files picked one
+    /// by one as their folder with only those names taken (files in one
+    /// folder go together). `is_file` says which sources are files.
+    pub fn run_roots(&self, is_file: &dyn Fn(&str) -> bool) -> Vec<RunRoot> {
+        let mut out: Vec<RunRoot> = Vec::new();
+        for s in &self.sources {
+            let p = Path::new(s);
+            let parent = p.parent().filter(|_| is_file(s));
+            let (Some(parent), Some(name)) = (parent, p.file_name()) else {
+                out.push(RunRoot { folder: s.clone(), only: Vec::new() });
+                continue;
+            };
+            let folder = parent.to_string_lossy().into_owned();
+            let name = name.to_string_lossy().into_owned();
+            match out.iter_mut().find(|r| !r.only.is_empty() && r.folder.eq_ignore_ascii_case(&folder)) {
+                Some(r) => r.only.push(name),
+                None => out.push(RunRoot { folder, only: vec![name] }),
+            }
+        }
+        out
+    }
+
+    /// [`Job::ignore_with`] for one [`RunRoot`].
+    pub fn ignore_run(&self, root: &RunRoot, shared: &SkipList) -> btu_core::Result<Ignore> {
+        let mut ig = self.ignore_with(&root.folder, shared)?;
+        if !root.only.is_empty() {
+            ig.only(&root.only);
+        }
+        Ok(ig)
+    }
+
     pub fn selection(&self) -> Selection {
         Selection::new(&self.sources, &self.skip)
     }
@@ -429,7 +468,10 @@ impl Job {
                 }
             }
         }
-        if self.kind != Kind::Partition
+        // Several-source jobs read a picked file from its folder (see
+        // `run_roots`); mirror, update and sync copy one folder.
+        if self.kind.one_source()
+            && self.kind != Kind::Partition
             && let Some(f) = self.sources.iter().find(|s| !crate::vdisk::is_virtual(s) && Path::new(s).is_file())
         {
             return Err(format!("{f} is a file; back up the folder it is in, leaving out the rest"));

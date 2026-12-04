@@ -285,7 +285,9 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                 }
             };
 
-            for src in &job.sources {
+            let roots = job.run_roots(&|s| read_path(vmounts.as_ref(), s).is_file());
+            for root in &roots {
+                let src = &root.folder;
                 let mapped = match vmounts.as_ref().and_then(|m| m.map(src).map(|r| (r, m.taken_ns()))) {
                     Some(v) => Some(v),
                     None => shadows.as_ref().and_then(|set| set.map(Path::new(src)).map(|root| (root, set.taken_ns))),
@@ -298,7 +300,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                     },
                     None => backup::Options::default(),
                 };
-                let ignore = job.ignore_with(src, &shared).map_err(|e| e.to_string())?;
+                let ignore = job.ignore_run(root, &shared).map_err(|e| e.to_string())?;
                 let r = backup::backup_with(&mut repo, Path::new(src), &ignore, &opts, &mut |p| {
                     progress(&format!(
                         "{} files, {} read  {}",
@@ -395,15 +397,15 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
         }
         Kind::Folders => {
             let vmounts = crate::vdisk::Mounts::prepare(&job.sources, job.hyperv, &mut *progress)?;
-            let read_from: Vec<(PathBuf, PathBuf)> = job
-                .sources
+            let roots = job.run_roots(&|s| read_path(vmounts.as_ref(), s).is_file());
+            let read_from: Vec<(PathBuf, PathBuf)> = roots
                 .iter()
-                .filter_map(|s| Some((PathBuf::from(s), vmounts.as_ref()?.map(s)?)))
+                .filter_map(|r| Some((PathBuf::from(&r.folder), vmounts.as_ref()?.map(&r.folder)?)))
                 .collect();
             let mut sources = Vec::new();
-            for s in &job.sources {
-                let ig = job.ignore_with(s, &shared).map_err(|e| e.to_string())?;
-                sources.push((PathBuf::from(s), ig));
+            for r in &roots {
+                let ig = job.ignore_run(r, &shared).map_err(|e| e.to_string())?;
+                sources.push((PathBuf::from(&r.folder), ig));
             }
             let dest = Path::new(&job.destination);
             // Untagged versions are only taken over where no other job
@@ -474,13 +476,27 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
 /// A repository job's own snapshots: made on this computer from one of
 /// `sources`. Its retention rules leave the rest of a shared repository
 /// alone.
+/// Where a source is read from: its drive letter while a virtual disk is
+/// mounted, else the path itself.
+fn read_path(vmounts: Option<&crate::vdisk::Mounts>, s: &str) -> PathBuf {
+    vmounts.and_then(|m| m.map(s)).unwrap_or_else(|| PathBuf::from(s))
+}
+
+/// The job's snapshots in a shared repository. Files picked one by one
+/// are backed up as their folder (see [`Job::run_roots`]), so a source
+/// that is not a folder also owns its folder's snapshots.
 pub(crate) fn own_snapshots(sources: &[String]) -> impl Fn(&btu_core::Snapshot) -> bool + '_ {
     let host = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let folders: Vec<PathBuf> = sources
+        .iter()
+        .filter(|s| !crate::vdisk::is_virtual(s) && !Path::new(s).is_dir())
+        .filter_map(|s| Path::new(s).parent().map(Path::to_path_buf))
+        .collect();
     move |s| {
+        let snap = Path::new(&s.source);
         s.host.eq_ignore_ascii_case(&host)
-            && sources
-                .iter()
-                .any(|src| fsutil::same(Path::new(src), Path::new(&s.source)))
+            && (sources.iter().any(|src| fsutil::same(Path::new(src), snap))
+                || folders.iter().any(|f| fsutil::same(f, snap)))
     }
 }
 

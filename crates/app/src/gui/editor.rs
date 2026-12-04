@@ -616,8 +616,9 @@ impl Editor {
         Selection::new(&sources, &self.sel.skip)
     }
 
-    /// Tick or untick a path in the exclusions tree: only what is left out
-    /// changes, never what the job backs up.
+    /// Tick or untick a path in the exclusions tree. Only what is left out
+    /// changes, except that a folder mostly left out becomes what is kept
+    /// of it (see [`Selection::fold`]).
     pub fn exclude(&mut self, path: &str, on: bool) -> Result<(), String> {
         if self.has_disk_source() {
             self.load_disks();
@@ -630,7 +631,13 @@ impl Editor {
             return Err(format!("{path} is what this job backs up; it can't be left out"));
         }
         f.set(path, on, &files::children);
-        self.sel = Selection::new(&self.sel.sources, &f.skip);
+        if self.kind_many_sources() && !self.has_disk_source() {
+            // Leaving out most of a folder keeps the rest instead.
+            f.fold(&files::children);
+            self.sel = f;
+        } else {
+            self.sel = Selection::new(&self.sel.sources, &f.skip);
+        }
         Ok(())
     }
 
@@ -654,17 +661,29 @@ impl Editor {
         if on && !self.kind_many_sources() && self.sel.source_of(path).is_none() {
             self.sel = Selection::default();
         }
-        if on && files::is_file(path) {
+        if self.kind_many_sources() {
+            // Versions and plain-folder jobs take files as they are.
+            self.sel.set(path, on, &files::children);
+            self.sel.fold(&files::children);
+        } else if on && files::is_file(path) {
+            // One folder only: the file's folder, the rest of it left out.
             self.sel.tick_file(path, &files::children);
         } else {
             self.sel.set(path, on, &files::children);
         }
     }
 
-    /// Jobs saved with a file as a source (the tree used to allow it): make
-    /// each its folder, with the rest of the folder left out.
+    /// Tidy a job when it is opened. Jobs that take several sources: a
+    /// folder mostly left out becomes what is kept of it (jobs saved while
+    /// ticking a file meant "its folder, less everything else"). Mirror,
+    /// update and sync: a file source becomes its folder, the rest of it
+    /// left out.
     fn fix_file_sources(&mut self) {
         if self.kind == Kind::Partition {
+            return;
+        }
+        if self.kind_many_sources() {
+            self.sel.fold(&files::children);
             return;
         }
         let files: Vec<String> = self.sel.sources.iter().filter(|s| files::is_file(s)).cloned().collect();

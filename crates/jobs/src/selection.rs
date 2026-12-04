@@ -182,6 +182,47 @@ impl Selection {
         }
     }
 
+    /// A source with more of its contents left out than kept becomes the
+    /// kept things themselves: four files picked in a folder of sixty are
+    /// four sources, not the folder and fifty-six exclusions (which would
+    /// also take in anything new that turns up there). Repeats down the
+    /// tree. Only for jobs that take several sources.
+    pub fn fold(&mut self, list: &dyn Fn(&str) -> Vec<String>) {
+        let mut i = 0;
+        while i < self.sources.len() {
+            let src = self.sources[i].clone();
+            let direct: Vec<String> = self
+                .skip
+                .iter()
+                .filter(|k| strictly_within(k, &src) && !relative(k, &src).contains('\\'))
+                .cloned()
+                .collect();
+            if direct.is_empty() {
+                i += 1;
+                continue;
+            }
+            let kids = list(&src);
+            let kept: Vec<String> = kids
+                .iter()
+                .map(|c| norm(c))
+                .filter(|c| !direct.iter().any(|k| same(k, c)))
+                .collect();
+            // Only when every exclusion is one of what is listed now, so
+            // nothing left out is lost by the change.
+            let known = direct.iter().all(|k| kids.iter().any(|c| same(k, c)));
+            if !known || kept.is_empty() || kept.len() >= direct.len() {
+                i += 1;
+                continue;
+            }
+            self.skip.retain(|k| !direct.iter().any(|d| same(d, k)));
+            self.sources.remove(i);
+            self.sources.extend(kept);
+            // Look at the new sources too (they were pushed to the end).
+        }
+        self.sources.sort_by_key(|s| s.to_lowercase());
+        self.skip.sort_by_key(|s| s.to_lowercase());
+    }
+
     /// Ignore rules for one source: its skipped paths, anchored to it
     /// (`/Users/x/AppData`).
     pub fn rules_for(&self, source: &str) -> Vec<String> {
@@ -306,6 +347,42 @@ mod tests {
         assert_eq!(s.sources, ["C:\\Users\\a"]);
         assert_eq!(s.skip, ["C:\\Users\\a\\AppData\\Local", "C:\\Users\\a\\Docs"]);
         assert_eq!(s.check("C:\\Users\\a\\AppData\\Roaming"), Check::On);
+    }
+
+    #[test]
+    fn mostly_left_out_folds_into_what_is_kept() {
+        let ls = disk();
+        // Tick the folder, untick all but one file: the file is the source.
+        let mut s = Selection::default();
+        s.set("C:\\Users\\a", true, &ls);
+        s.set("C:\\Users\\a\\Docs", false, &ls);
+        s.fold(&ls);
+        assert_eq!(s.sources, ["C:\\Users\\a"], "one of three left out: stays");
+        s.set("C:\\Users\\a\\AppData", false, &ls);
+        s.fold(&ls);
+        assert_eq!(s.sources, ["C:\\Users\\a\\notes.txt"]);
+        assert!(s.skip.is_empty());
+        assert_eq!(s.check("C:\\Users\\a"), Check::Partial);
+        assert_eq!(s.check("C:\\Users\\a\\notes.txt"), Check::On);
+
+        // Down the tree, keeping deeper exclusions with what they belong to.
+        let mut s = Selection::new(
+            &["C:\\Users".into()],
+            &["C:\\Users\\b".into(), "C:\\Users\\Public".into(), "C:\\Users\\a\\Docs".into(), "C:\\Users\\a\\AppData\\Local".into()],
+        );
+        s.fold(&ls);
+        assert_eq!(s.sources, ["C:\\Users\\a"]);
+        assert_eq!(s.skip, ["C:\\Users\\a\\AppData\\Local", "C:\\Users\\a\\Docs"]);
+        s.set("C:\\Users\\a\\notes.txt", false, &ls);
+        s.fold(&ls);
+        // AppData keeps one of two: no fewer kept than left out, so it stays.
+        assert_eq!(s.sources, ["C:\\Users\\a\\AppData"]);
+        assert_eq!(s.skip, ["C:\\Users\\a\\AppData\\Local"]);
+
+        // An exclusion the listing doesn't show (gone, or unreadable): left alone.
+        let mut s = Selection::new(&["C:\\Users\\a".into()], &["C:\\Users\\a\\Docs".into(), "C:\\Users\\a\\Old".into()]);
+        s.fold(&ls);
+        assert_eq!(s.sources, ["C:\\Users\\a"]);
     }
 
     #[test]

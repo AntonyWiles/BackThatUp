@@ -2338,6 +2338,9 @@ fn edit_sel(app: &mut App, name: &str, f: impl FnOnce(&mut Selection, Kind) -> R
     };
     let roots = sel.sources.clone();
     f(&mut sel, j.kind)?;
+    if !j.kind.one_source() {
+        sel.fold(&files::children);
+    }
     if part {
         // The partitions stay; only what is left out inside them changes.
         if sel.sources.len() != roots.len() {

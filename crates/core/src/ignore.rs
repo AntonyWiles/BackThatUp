@@ -107,6 +107,35 @@ impl Ignore {
         Ok(())
     }
 
+    /// Take only `names` from the top of the source (files picked one by
+    /// one in a folder), ahead of every other rule, which can still leave
+    /// them out. Names are taken literally, not as patterns.
+    pub fn only(&mut self, names: &[String]) {
+        let mut rules = vec![Rule {
+            text: "/*".into(),
+            segments: vec!["*".into()],
+            anchored: true,
+            dir_only: false,
+            negate: false,
+        }];
+        for n in names {
+            let n = n.replace('\\', "/");
+            let n = n.trim_matches('/');
+            if n.is_empty() || n.contains('/') {
+                continue;
+            }
+            rules.push(Rule {
+                text: format!("!/{n}"),
+                segments: vec![n.to_lowercase()],
+                anchored: true,
+                dir_only: false,
+                negate: true,
+            });
+        }
+        rules.append(&mut self.rules);
+        self.rules = rules;
+    }
+
     /// Add every rule in a text (the contents of an ignore file).
     pub fn add_lines(&mut self, text: &str) -> Result<()> {
         for line in text.lines() {
@@ -272,6 +301,19 @@ mod tests {
         assert!(i.add("/").is_err());
         assert!(i.add("# comment").is_ok());
         assert_eq!(i.patterns().count(), 2);
+    }
+
+    #[test]
+    fn only_some_names() {
+        let mut i = ig(&["*.tmp", "keep/sub"]);
+        i.only(&["Notes.md".into(), "keep".into(), "x.tmp".into()]);
+        assert!(!i.excluded("notes.md", false, 0));
+        assert!(!i.excluded("keep", true, 0));
+        assert!(!i.excluded("keep/a.txt", false, 0), "below a picked name: kept");
+        assert!(i.excluded("keep/sub", true, 0), "other rules still apply");
+        assert!(i.excluded("x.tmp", false, 0), "other rules still apply");
+        assert!(i.excluded("other.md", false, 0));
+        assert!(i.excluded("otherdir", true, 0));
     }
 
     #[test]

@@ -178,10 +178,31 @@ fn set_attrs(path: &Path, attrs: u32) {
     if attrs == 0 {
         return;
     }
-    let wide: Vec<u16> = path.as_os_str().encode_wide_nul();
+    // Called directly, the API stops at 260 characters; the `\\?\` form has
+    // no such limit (std's own file calls add it by themselves).
+    let wide: Vec<u16> = long_form(path).as_os_str().encode_wide_nul();
     // SAFETY: `wide` is a valid NUL-terminated wide string.
     unsafe {
         SetFileAttributesW(wide.as_ptr(), attrs);
+    }
+}
+
+/// `C:\a\b` -> `\\?\C:\a\b`, `\\server\share\x` -> `\\?\UNC\server\share\x`,
+/// so Windows APIs called directly take paths longer than 260 characters.
+/// Paths already in that form are left as they are.
+pub fn long_form(path: &Path) -> PathBuf {
+    let Ok(abs) = std::path::absolute(path) else {
+        return path.to_path_buf();
+    };
+    let s = abs.to_string_lossy();
+    if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+        abs
+    } else if let Some(rest) = s.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{rest}"))
+    } else if s.as_bytes().get(1) == Some(&b':') {
+        PathBuf::from(format!(r"\\?\{s}"))
+    } else {
+        abs
     }
 }
 

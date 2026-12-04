@@ -1545,3 +1545,104 @@ fn destinations_show_check_and_delete_versions() {
     let d = dest::inspect(&u);
     assert!(!d.reachable && d.problem.is_some());
 }
+
+#[test]
+fn files_picked_one_by_one_are_backed_up_alone() {
+    let t = TempDir::new("picked");
+    let store = Store::new(Some(t.0.join("cfg/config.json")));
+    let root = t.0.join("src/root");
+    write(&root.join("a.md"), "a");
+    write(&root.join("b.py"), "b");
+    write(&root.join("other.txt"), "no");
+    write(&root.join("dir/x.txt"), "no");
+    write(&root.join("keep/y.txt"), "y");
+    let (a, b, keep) = (root.join("a.md"), root.join("b.py"), root.join("keep"));
+
+    let dest = t.0.join("dest");
+    let job = plain_job("p", Kind::Folders, &[&a, &b, &keep], &dest);
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    let v = folders::list(&dest, "p");
+    let got = v[0].path.join(folders::layout(&root).unwrap());
+    assert_eq!(listing(&got), ["a.md=a", "b.py=b", "keep/", "keep/y.txt=y"]);
+
+    let repo = t.0.join("repo");
+    let job = plain_job("v", Kind::Versioned, &[&a, &b], &repo);
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    let r = btu_core::Repo::open(&repo).unwrap();
+    let snaps = r.snapshots().unwrap();
+    assert_eq!(snaps.len(), 1);
+    let mut paths: Vec<&str> = snaps[0].1.entries.iter().map(|e| e.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(paths, ["a.md", "b.py"]);
+    // Retention finds the snapshot as the job's own.
+    let mut job = job;
+    job.retention = Retention { last: 1, ..Default::default() };
+    write(&a, "a2");
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    assert_eq!(btu_core::Repo::open(&repo).unwrap().snapshots().unwrap().len(), 1, "{}", rec.summary);
+}
+
+#[test]
+fn paths_longer_than_260_characters() {
+    let t = TempDir::new("long");
+    let store = Store::new(Some(t.0.join("cfg/config.json")));
+    let src = t.0.join("src");
+    let mut deep = src.clone();
+    for i in 0..8 {
+        deep.push(format!("a folder with a fairly long name number {i}"));
+    }
+    let file = deep.join("a file with a long name as well, to be sure.txt");
+    assert!(s(&file).len() > 330, "{}", s(&file).len());
+    write(&file, "deep");
+    let mut perm = fs::metadata(&file).unwrap().permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(&file, perm).unwrap();
+
+    // Plain folders: copied, then hard-linked by the next version.
+    let dest = t.0.join("dest");
+    let job = plain_job("long", Kind::Folders, &[&src], &dest);
+    for _ in 0..2 {
+        let rec = runner::run_job(&store, &job, &mut |_| {});
+        assert!(rec.ok, "{}", rec.summary);
+    }
+    let v = folders::list(&dest, "long");
+    assert_eq!(v.len(), 2);
+    let rel = file.strip_prefix(&src).unwrap();
+    let copies: Vec<PathBuf> = v.iter().map(|v| v.path.join(folders::layout(&src).unwrap()).join(rel)).collect();
+    assert_eq!(read(&copies[1]), "deep");
+    assert_eq!(file_id(&copies[0]), file_id(&copies[1]), "linked, not copied again");
+
+    // Mirror.
+    let m = t.0.join("mirror");
+    let job = plain_job("m", Kind::Mirror, &[&src], &m);
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    assert_eq!(read(&m.join(rel)), "deep");
+
+    // Versioned: backed up and restored with its attributes.
+    let repo = t.0.join("repo");
+    let job = plain_job("v", Kind::Versioned, &[&src], &repo);
+    let rec = runner::run_job(&store, &job, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    let r = btu_core::Repo::open(&repo).unwrap();
+    let snap = r.snapshots().unwrap().remove(0).1;
+    let out = t.0.join("restored");
+    let st = btu_core::restore::restore(&r, &snap, &out, None, true, &mut |_, _| {}).unwrap();
+    assert!(st.errors.is_empty(), "{:?}", st.errors);
+    let back = out.join(rel);
+    assert_eq!(read(&back), "deep");
+    assert!(fs::metadata(&back).unwrap().permissions().readonly(), "attributes set on a long path");
+
+    // Clear read-only so the temp folder can be removed.
+    for p in [&file, &back, &copies[0], &m.join(rel)] {
+        if let Ok(md) = fs::metadata(p) {
+            let mut perm = md.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            let _ = fs::set_permissions(p, perm);
+        }
+    }
+}

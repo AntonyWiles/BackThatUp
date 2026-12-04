@@ -27,7 +27,7 @@ mod vext;
 pub mod watch;
 
 pub use config::{
-    CheckKind, CheckRecord, Checks, Config, Conflict, Job, Kind, PARTITION_DEFAULT_EXCLUDES, Retention, RunRecord,
+    CheckKind, CheckRecord, Checks, Config, Conflict, Job, Kind, PARTITION_DEFAULT_EXCLUDES, Retention, RunRecord, RunRoot,
     SkipList, State, Store, Vss,
 };
 pub use runner::{next_run, on_battery};
