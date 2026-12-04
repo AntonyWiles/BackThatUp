@@ -98,14 +98,105 @@ pub fn transfer(op: Op, from: &[String], to: &str) -> Result<Outcome, String> {
             }
             run(if op == Op::Copy { FO_COPY } else { FO_MOVE }, from, Some(to), flags)
         }
-        Op::Delete { recycle: true } => run(
-            FO_DELETE,
-            from,
-            None,
-            FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING,
-        ),
-        Op::Delete { recycle: false } => run(FO_DELETE, from, None, 0),
+        Op::Delete { recycle } => {
+            // The shell strips a trailing space or dot from every name it
+            // is given, so it can't find such items: those go directly,
+            // for good, once the user agrees.
+            let (odd, plain): (Vec<String>, Vec<String>) = from.iter().cloned().partition(|p| odd_name(p));
+            let mut outcome = if recycle {
+                run(FO_DELETE, &plain, None, FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING)?
+            } else {
+                run(FO_DELETE, &plain, None, 0)?
+            };
+            if !odd.is_empty() && outcome == Outcome::Done {
+                outcome = delete_odd(&odd, recycle)?;
+            }
+            Ok(outcome)
+        }
     }
+}
+
+/// Whether some part of `path` ends in a space or a dot: names Windows
+/// allows on disk but the shell and ordinary paths can't reach.
+fn odd_name(path: &str) -> bool {
+    path.trim_end_matches('\\')
+        .split('\\')
+        .skip(1)
+        .any(|c| !c.is_empty() && c != "." && c != ".." && (c.ends_with(' ') || c.ends_with('.')))
+}
+
+/// `path` with `\\?\` in front, which keeps every name exactly as written.
+fn verbatim(path: &str) -> std::path::PathBuf {
+    if path.starts_with(r"\\?\") {
+        path.into()
+    } else if let Some(unc) = path.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{unc}").into()
+    } else {
+        format!(r"\\?\{path}").into()
+    }
+}
+
+/// Delete items the shell can't reach, after asking: they can't go to the
+/// recycle bin.
+fn delete_odd(paths: &[String], recycle: bool) -> Result<Outcome, String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+    };
+    let names: Vec<String> = paths
+        .iter()
+        .map(|p| format!("\u{201C}{}\u{201D}", p.trim_end_matches('\\').rsplit('\\').next().unwrap_or(p)))
+        .collect();
+    let text = if names.len() == 1 {
+        let why = if recycle { ", so it can't go to the Recycle Bin" } else { "" };
+        format!(
+            "The name {} ends in a space or a dot, which Windows' shell can't handle{why}.\n\n\
+             Delete it for good?",
+            names[0]
+        )
+    } else {
+        let why = if recycle { ", so they can't go to the Recycle Bin" } else { "" };
+        format!(
+            "These names end in a space or a dot, which Windows' shell can't handle{why}:\n\n{}\n\n\
+             Delete them for good?",
+            names.join("\n")
+        )
+    };
+    // SAFETY: plain message box; the strings live until it returns.
+    let answer = unsafe {
+        MessageBoxW(
+            owner(),
+            crate::wide(&text).as_ptr(),
+            crate::wide("Delete").as_ptr(),
+            MB_YESNO | MB_ICONWARNING,
+        )
+    };
+    if answer != IDYES {
+        return Ok(Outcome::Aborted);
+    }
+    remove_for_good(paths)?;
+    Ok(Outcome::Done)
+}
+
+/// Delete `paths` and everything in them, names kept exactly as written.
+fn remove_for_good(paths: &[String]) -> Result<(), String> {
+    for p in paths {
+        let v = verbatim(p);
+        let r = match std::fs::symlink_metadata(&v) {
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&v),
+            Ok(m) => {
+                let mut perm = m.permissions();
+                if perm.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perm.set_readonly(false);
+                    let _ = std::fs::set_permissions(&v, perm);
+                }
+                std::fs::remove_file(&v)
+            }
+            Err(e) => Err(e),
+        };
+        r.map_err(|e| format!("{p} couldn't be deleted: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Rename `from` to `new_name` in the same folder.
@@ -126,6 +217,16 @@ pub fn rename(from: &str, new_name: &str) -> Result<Outcome, String> {
     if to == from {
         return Ok(Outcome::Done);
     }
+    if odd_name(from) {
+        // The shell can't find it (see `odd_name`); rename it directly,
+        // never over something already there.
+        if !to.eq_ignore_ascii_case(from) && std::fs::symlink_metadata(verbatim(&to)).is_ok() {
+            return Err(format!("{to} already exists"));
+        }
+        return std::fs::rename(verbatim(from), verbatim(&to))
+            .map(|()| Outcome::Done)
+            .map_err(|e| format!("{from} couldn't be renamed: {e}"));
+    }
     run(FO_RENAME, &[from.to_string()], Some(&to), FOF_ALLOWUNDO)
 }
 
@@ -142,6 +243,47 @@ mod tests {
     fn paths_are_double_null_terminated() {
         let v = double_null(&["a", "bc"]);
         assert_eq!(v, vec![97, 0, 98, 99, 0, 0]);
+    }
+
+    #[test]
+    fn odd_names_are_spotted() {
+        assert!(odd_name(r"C:\x\Podcasts "));
+        assert!(odd_name(r"C:\x\dot.\a.txt"));
+        assert!(odd_name(r"C:\x\Podcasts \"));
+        assert!(!odd_name(r"C:\x\a.txt"));
+        assert!(!odd_name(r"C:\"));
+        assert!(!odd_name(r"\\server\share\a"));
+        assert_eq!(verbatim(r"C:\x").to_string_lossy(), r"\\?\C:\x");
+        assert_eq!(verbatim(r"\\s\sh\x").to_string_lossy(), r"\\?\UNC\s\sh\x");
+    }
+
+    #[test]
+    fn trailing_space_names_rename_and_delete() {
+        let base = std::env::temp_dir().join(format!("btu-shell-odd-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let b = base.to_string_lossy().into_owned();
+        let odd = format!(r"{b}\Podcasts ");
+        std::fs::create_dir_all(verbatim(&format!(r"{odd}\inner."))).unwrap();
+        let f = format!(r"{odd}\inner.\ep.mp3");
+        std::fs::write(verbatim(&f), "x").unwrap();
+        let mut perm = std::fs::metadata(verbatim(&f)).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(verbatim(&f), perm).unwrap();
+
+        // Renaming onto an existing name is refused, otherwise it works.
+        std::fs::create_dir(base.join("Podcasts")).unwrap();
+        assert!(rename(&odd, "Podcasts").is_err());
+        std::fs::remove_dir(base.join("Podcasts")).unwrap();
+        // A read-only file with a trailing-dot folder in its path.
+        remove_for_good(std::slice::from_ref(&f)).unwrap();
+        assert!(std::fs::symlink_metadata(verbatim(&f)).is_err());
+        assert_eq!(rename(&odd, "Podcasts").unwrap(), Outcome::Done);
+        let odd2 = format!(r"{b}\Podcasts\inner.");
+        assert!(std::fs::symlink_metadata(verbatim(&odd2)).is_ok());
+        // And a whole odd folder.
+        remove_for_good(std::slice::from_ref(&odd2)).unwrap();
+        assert!(std::fs::symlink_metadata(verbatim(&odd2)).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
