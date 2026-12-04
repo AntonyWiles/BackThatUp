@@ -53,8 +53,7 @@ is used.
    (bundle + zip per repo, changed-only, SHA-256 verify, GitHub via `gh`)
    into a `btu-git` crate and a page; scheduled like any job. SSH key tools
    alongside.
-5. **Explorer depth**: native shell context menu (IContextMenu), drag and
-   drop out of the window, folder change watching, recursive search, preview
-   pane, multiple layouts (grid/thumbnails), tags of pinned folders.
+5. **Explorer depth**: native shell context menu (IContextMenu), folder
+   change watching, recursive search, preview pane, multiple layouts (grid/thumbnails), tags of pinned folders.
 6. **Replace Explorer**: optional registration as the default folder handler
    (HKCU Folder/Directory open verbs, Win+E), with a one-click undo.
