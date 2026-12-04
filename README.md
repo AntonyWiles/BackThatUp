@@ -520,8 +520,9 @@ ticked by default in the window.
 
 **Backup commander** (second item in the window's menu) shows every drive,
 folder and file in an Explorer-style view, with what all the jobs together
-do with each one: a folder tree on the left, the open folder's contents in
-the middle, and the selected item's details on the right. Each row has a
+do with each one: its folder tree in the window's side rail, under the
+Backup commander item (the chevron opens and closes it), the open folder's
+contents in the middle, and the selected item's details on the right. Each row has a
 status mark and columns for the backup status, the jobs that back it up,
 when that last happened and where it went:
 

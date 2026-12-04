@@ -16,7 +16,7 @@ use egui::{self, Color32, Key, Rect, RichText, Sense, Stroke, vec2};
 
 use super::explorer::{self, folder_title};
 use super::style::{self, ACCENT, ACCENT_BG, BG, BORDER, FIELD, HOVER, MUTED, NAV, SURFACE, TEXT, icon};
-use super::{App, Tab, job_health, now_secs};
+use super::{App, Tab, commander, job_health, now_secs};
 use crate::settings::{SavedTab, Session};
 
 /// Where a tab is.
@@ -1011,12 +1011,24 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     for (key, title, pages) in [("backup", "Backup", &BACKUP_PAGES[..]), ("tools", "Tools", &TOOL_PAGES[..])] {
                         if section_head(ui, app, key, title) {
                             for (t, ic, name) in pages {
-                                let r = side_row(ui, app, 0, None, here == Place::Page(*t), Glyph::Font(ic), name, None).r;
-                                if r.clicked() {
+                                // The Backup commander's folder tree opens under it.
+                                let tree = *t == Tab::Commander && !app.recovery;
+                                let open = tree.then_some(app.commander.rail_open);
+                                let row = side_row(ui, app, 0, open, here == Place::Page(*t), Glyph::Font(ic), name, None);
+                                if row.toggled {
+                                    app.commander.rail_open = !app.commander.rail_open;
+                                } else if row.r.clicked() {
                                     go(app, Place::Page(*t));
                                 }
-                                if r.middle_clicked() {
+                                if row.r.middle_clicked() {
                                     new(app, Place::Page(*t), true);
+                                }
+                                if tree && app.commander.rail_open {
+                                    let row_h = app.settings.explorer.side_row_height();
+                                    let page_open = here == Place::Page(Tab::Commander);
+                                    if commander::rail(app, ui, ctx, row_h, page_open) && !page_open {
+                                        go(app, Place::Page(Tab::Commander));
+                                    }
                                 }
                             }
                         }

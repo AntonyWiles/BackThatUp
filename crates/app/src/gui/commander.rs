@@ -182,8 +182,8 @@ pub struct View {
     cov: Option<(String, Arc<Coverage>)>,
     changes: Changes,
     scroll_tree: bool,
-    /// The tree's scroll offset and height, last frame.
-    tree_view: (f32, f32),
+    /// The folder tree is shown under Backup commander in the side rail.
+    pub rail_open: bool,
     /// Start the list at the top next frame (a different folder is open).
     list_top: bool,
     /// List column widths, by `COL_*`; a Name width of 0 fills the space left.
@@ -210,6 +210,7 @@ struct Layout {
     show_hidden: bool,
     show_dates: bool,
     info_pane: bool,
+    rail_open: bool,
 }
 
 impl Default for Layout {
@@ -234,6 +235,7 @@ impl View {
             show_hidden: self.show_hidden,
             show_dates: self.show_dates,
             info_pane: self.info_pane,
+            rail_open: self.rail_open,
         }
     }
 
@@ -257,6 +259,7 @@ impl View {
             self.show_hidden = l.show_hidden;
             self.show_dates = l.show_dates;
             self.info_pane = l.info_pane;
+            self.rail_open = l.rail_open;
             self.saved = Some(self.layout());
             return;
         };
@@ -310,7 +313,7 @@ impl Default for View {
             cov: None,
             changes: Changes::default(),
             scroll_tree: false,
-            tree_view: (0.0, 0.0),
+            rail_open: true,
             list_top: false,
             col_w: COL_W,
             col_drag: None,
@@ -914,8 +917,12 @@ impl View {
 /// excluded, half for partly.
 fn mark(ui: &mut egui::Ui, l: &Look) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
-    let p = ui.painter();
-    let c = r.center();
+    paint_mark(ui.painter(), r.center(), l);
+    resp
+}
+
+/// [`mark`], painted at `c`.
+fn paint_mark(p: &egui::Painter, c: egui::Pos2, l: &Look) {
     match l.status {
         Status::Backed => {
             p.circle_filled(c, 5.5, l.color);
@@ -935,7 +942,6 @@ fn mark(ui: &mut egui::Ui, l: &Look) -> egui::Response {
             p.circle_stroke(c, 5.0, egui::Stroke::new(1.2, Color32::from_gray(95)));
         }
     }
-    resp
 }
 
 /// Diagonal stripes over `r`: the mark of something a job leaves out, so
@@ -1489,13 +1495,6 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
     );
     ui.add_space(2.0);
 
-    // Folder tree on the left.
-    egui::Panel::left("cmd_tree")
-        .default_size(300.0)
-        .min_size(180.0)
-        .resizable(true)
-        .show(ui, |ui| tree(v, app, ui, acts));
-
     // Details of the selection on the right.
     if v.info_pane {
         egui::Panel::right("cmd_info")
@@ -1517,7 +1516,17 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
     list(v, app, &rows, ui, acts, now);
 }
 
-fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+/// One row of the folder tree.
+struct TRow {
+    depth: usize,
+    name: String,
+    full: String,
+    drive: bool,
+}
+
+/// The tree's rows: This PC, the drives (and virtual disks the jobs use),
+/// and every open folder, reading folders as they are opened.
+fn tree_rows(v: &mut View, app: &App) -> Vec<TRow> {
     if v.drives.is_empty() {
         v.drives = drives::list();
     }
@@ -1536,12 +1545,6 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         if let Ok(l) = l {
             todo.extend(l.iter().map(|x| x.1.clone()));
         }
-    }
-    struct TRow {
-        depth: usize,
-        name: String,
-        full: String,
-        drive: bool,
     }
     fn push(v: &View, k: &str, depth: usize, out: &mut Vec<TRow>) {
         if let Some(Ok(l)) = v.dirs.get(k) {
@@ -1568,106 +1571,161 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
             push(v, &key(f), 2, &mut rows);
         }
     }
-    let row_h = ui.spacing().interact_size.y;
-    let mut area = egui::ScrollArea::both()
-        .id_salt("cmd_tree_scroll")
-        .auto_shrink([false, false]);
-    if std::mem::take(&mut v.scroll_tree)
-        && let Some(f) = &v.folder
-        && let Some(i) = rows.iter().position(|r| same(&r.full, f))
-    {
-        let step = row_h + ui.spacing().item_spacing.y;
-        if let Some(off) = files::reveal_offset(i, step, v.tree_view) {
-            area = area.vertical_scroll_offset(off);
+    rows
+}
+
+/// The commander's folder tree, drawn in the window's side rail under the
+/// Backup commander item: a status mark, the folder, and its size once
+/// scanned. Clicking a folder opens it in the commander; right-click for
+/// the same menu as the list. `page_open`: the commander is the page shown
+/// (so its open folder is highlighted). Returns true when the commander
+/// page should be shown.
+pub fn rail(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context, row_h: f32, page_open: bool) -> bool {
+    let mut v = std::mem::take(&mut app.commander);
+    let dir = app.store.dir();
+    v.sync_layout(ctx, &dir);
+    v.mounts = disk_mounts(app);
+    v.coverage(&app.cfg);
+    let mut acts = Vec::new();
+    let show = rail_rows(&mut v, app, ui, row_h, page_open, &mut acts);
+    v.sync_layout(ctx, &dir);
+    app.commander = v;
+    for a in acts {
+        match apply(app, ctx, a) {
+            Ok(m) if !m.is_empty() => app.toast(m, true),
+            Ok(_) => {}
+            Err(e) => app.toast(e, false),
         }
     }
+    show
+}
+
+fn rail_rows(v: &mut View, app: &App, ui: &mut egui::Ui, row_h: f32, page_open: bool, acts: &mut Vec<Act>) -> bool {
+    let rows = tree_rows(v, app);
     let cov = v.cov.as_ref().map(|c| c.1.clone());
     let now = now_secs();
+    let scroll = page_open && std::mem::take(&mut v.scroll_tree);
     let mut toggle = None;
-    let out = area.show_rows(ui, row_h, rows.len(), |ui, range| {
-        for r in &rows[range] {
-            ui.horizontal(|ui| {
-                ui.set_height(row_h);
-                let pc = r.full.is_empty();
-                // The rails stay in one column at the left, whatever the
-                // depth, so each job's rail reads as one line down the tree.
-                let hits = match (&cov, pc) {
-                    (Some(cov), false) => cov.hits(&r.full, true, 0),
-                    _ => Vec::new(),
-                };
-                rails(ui, app, &hits, row_h);
-                ui.add_space(r.depth as f32 * 12.0);
-                let mut starts: Vec<usize> = Vec::new();
-                let mut out = false;
-                if !pc {
-                    let open = v.open.contains(&key(&r.full));
-                    if files::arrow(ui, open).clicked() {
-                        toggle = Some(r.full.clone());
-                    }
-                    if let Some(cov) = &cov {
-                        let e = Entry {
-                            name: r.name.clone(),
-                            full: r.full.clone(),
-                            dir: true,
-                            size: 0,
-                            modified: 0,
-                            created: 0,
-                            accessed: 0,
-                            attrs: 0,
-                        };
-                        let mut l = look(&app.cfg, &app.state, cov, &hits, &e, now);
-                        v.check_folder(&mut l, &e, ui.ctx());
-                        mark(ui, &l).on_hover_text(&l.word);
-                        out = l.status == Status::Excluded;
-                        starts = hits
-                            .iter()
-                            .filter(|h| same(&h.source, &r.full) && h.cover.backs_up() && cov.enabled(h.job))
-                            .map(|h| h.job)
-                            .collect();
-                    }
-                }
-                let ic = if pc || r.drive { icon::DRIVE } else { icon::FOLDER };
-                let ic_c = if pc || r.drive { ACCENT } else { AMBER };
-                ui.label(RichText::new(ic).color(if out { ic_c.gamma_multiply(0.55) } else { ic_c }));
-                let here = match (&v.folder, pc) {
-                    (None, true) => true,
-                    (Some(f), false) => same(f, &r.full),
-                    _ => false,
-                };
-                let mut t = RichText::new(&r.name);
-                if here {
-                    t = t.color(Color32::WHITE).background_color(ACCENT_BG);
-                } else if out {
-                    t = t.color(MUTED.gamma_multiply(0.7)).strikethrough();
-                }
-                let l = ui.add(egui::Label::new(t).sense(Sense::click()));
-                if l.clicked() {
-                    acts.push(Act::Navigate((!pc).then(|| r.full.clone())));
-                }
-                for &i in &starts {
-                    chip(ui, app, i, ChipKind::Starts);
-                }
-                if !pc && let Some(s) = sizes::get(&r.full) {
-                    let row = ui.max_rect();
-                    let left = ui.cursor().left() + 4.0;
-                    let right = (row.right() - 6.0).max(left + 74.0);
-                    let of = if r.drive { None } else { sizes::parent_bytes(&r.full) };
-                    sizes::paint_right(ui, row, left, right, s.bytes, of);
-                }
-                if !pc && let Some(cov) = &cov {
-                    let p = vec![r.full.clone()];
-                    l.context_menu(|ui| context_menu(ui, &app.cfg, cov, &p, acts));
-                }
-            });
+    let mut show = false;
+    for r in &rows {
+        let pc = r.full.is_empty();
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), Sense::click());
+        let here = page_open
+            && match (&v.folder, pc) {
+                (None, true) => true,
+                (Some(f), false) => same(f, &r.full),
+                _ => false,
+            };
+        let p = ui.painter();
+        if here {
+            p.rect_filled(rect, 6, ACCENT_BG);
+        } else if resp.hovered() {
+            p.rect_filled(rect, 6, style::SURFACE);
         }
-    });
-    v.tree_view = (out.state.clamped_offset().y, out.inner_rect.height());
+        let x = rect.left() + 14.0 + r.depth as f32 * 12.0;
+        let y = rect.center().y;
+        if !pc {
+            let open = v.open.contains(&key(&r.full));
+            let chev = egui::Rect::from_center_size(egui::pos2(x + 6.0, y), egui::vec2(14.0, row_h.min(22.0)));
+            let cr = ui.interact(chev, egui::Id::unique(("cmd_rail_chevron", &r.full)), Sense::click());
+            let col = if cr.hovered() { style::TEXT } else { MUTED.gamma_multiply(0.8) };
+            ui.painter().text(
+                chev.center(),
+                egui::Align2::CENTER_CENTER,
+                if open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT },
+                egui::FontId::proportional(8.0),
+                col,
+            );
+            if cr.clicked() {
+                toggle = Some(r.full.clone());
+            }
+        }
+        let mut out = false;
+        let mut word = String::new();
+        if !pc && let Some(cov) = &cov {
+            let hits = cov.hits(&r.full, true, 0);
+            let e = Entry {
+                name: r.name.clone(),
+                full: r.full.clone(),
+                dir: true,
+                size: 0,
+                modified: 0,
+                created: 0,
+                accessed: 0,
+                attrs: 0,
+            };
+            let mut l = look(&app.cfg, &app.state, cov, &hits, &e, now);
+            v.check_folder(&mut l, &e, ui.ctx());
+            paint_mark(ui.painter(), egui::pos2(x + 19.0, y), &l);
+            out = l.status == Status::Excluded;
+            word = l.word;
+        }
+        let (ic, ic_c) = if pc || r.drive { (icon::DRIVE, ACCENT) } else { (icon::FOLDER, AMBER) };
+        let ic_x = if pc { x + 6.0 } else { x + 36.0 };
+        ui.painter().text(
+            egui::pos2(ic_x, y),
+            egui::Align2::CENTER_CENTER,
+            ic,
+            egui::FontId::proportional(13.0),
+            if out { ic_c.gamma_multiply(0.55) } else { ic_c },
+        );
+        let size = (!pc).then(|| sizes::get(&r.full)).flatten();
+        let text_right = rect.right() - if size.is_some() { 62.0 } else { 6.0 };
+        let name_rect = egui::Rect::from_min_max(egui::pos2(ic_x + 11.0, rect.top()), egui::pos2(text_right, rect.bottom()));
+        let col = if here {
+            Color32::WHITE
+        } else if out {
+            MUTED.gamma_multiply(0.7)
+        } else {
+            style::TEXT
+        };
+        let font = egui::FontId::proportional(13.0);
+        let galley = ui.painter().layout_no_wrap(r.name.clone(), font, col);
+        let at = egui::pos2(name_rect.left(), y - galley.size().y / 2.0);
+        if out {
+            let w = galley.size().x.min(name_rect.width());
+            ui.painter().with_clip_rect(name_rect).hline(
+                at.x..=at.x + w,
+                y,
+                egui::Stroke::new(1.0, col),
+            );
+        }
+        ui.painter().with_clip_rect(name_rect).galley(at, galley, col);
+        if let Some(s) = size {
+            ui.painter().text(
+                egui::pos2(rect.right() - 6.0, y),
+                egui::Align2::RIGHT_CENTER,
+                human_bytes(s.bytes),
+                egui::FontId::proportional(11.0),
+                sizes::color(s.bytes),
+            );
+        }
+        if scroll && here {
+            resp.scroll_to_me(Some(egui::Align::Center));
+        }
+        if resp.clicked() {
+            acts.push(Act::Navigate((!pc).then(|| r.full.clone())));
+            show = true;
+        }
+        let tip = match size {
+            Some(s) if word.is_empty() => format!("{}\n{}", r.full, sizes::describe(&s)),
+            Some(s) => format!("{}\n{word}\n{}", r.full, sizes::describe(&s)),
+            None if word.is_empty() => r.name.clone(),
+            None => format!("{}\n{word}", r.full),
+        };
+        let resp = resp.on_hover_text(tip);
+        if !pc && let Some(cov) = &cov {
+            let p = vec![r.full.clone()];
+            resp.context_menu(|ui| context_menu(ui, &app.cfg, cov, &p, acts));
+        }
+    }
     if let Some(t) = toggle {
         let k = key(&t);
         if !v.open.remove(&k) {
             v.open.insert(k);
         }
     }
+    show
 }
 
 /// The Size cell: the size, with a bar behind it for its share of the open
