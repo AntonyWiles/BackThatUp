@@ -42,6 +42,10 @@ is used.
      place) and split panes per tab (Alt+Shift+=, Ctrl+Shift+W, drag the
      bar), with drag and drop between panes, onto folders and onto the
      sidebar.
+   - *(done)* The tree opens itself down to the folder shown; tabs and
+     panes are saved and reopen at the next start; files dragged past the
+     window's edge go to the shell's drag loop, so they drop into Explorer
+     or any other program.
 3. **Backup in the explorer**: backup status column and the commander's
    details pane in every folder view; right-click: back up now, add to job,
    exclude, restore earlier version. Then retire the separate commander page.

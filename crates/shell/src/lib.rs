@@ -6,6 +6,7 @@
 //! Nothing here knows about egui; the GUI calls in with plain paths.
 
 pub mod clipboard;
+pub mod drag;
 pub mod fileop;
 pub mod icons;
 pub mod watch;

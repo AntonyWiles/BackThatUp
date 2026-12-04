@@ -17,6 +17,7 @@ use egui::{self, Color32, Key, Rect, RichText, Sense, Stroke, vec2};
 use super::explorer::{self, folder_title};
 use super::style::{self, ACCENT, ACCENT_BG, BG, BORDER, FIELD, HOVER, MUTED, NAV, SURFACE, TEXT, icon};
 use super::{App, Tab, job_health, now_secs};
+use crate::settings::{SavedTab, Session};
 
 /// Where a tab is.
 #[derive(Clone, Debug)]
@@ -123,6 +124,84 @@ fn page_info(t: Tab) -> (&'static str, &'static str, Option<&'static str>) {
         return (ic, n, Some("Tools"));
     }
     (icon::FOLDER, "Files", None)
+}
+
+/// Names for pages in the saved session (`page:<name>`).
+const PAGE_NAMES: [(Tab, &str); 12] = [
+    (Tab::Home, "home"),
+    (Tab::Dashboard, "backups"),
+    (Tab::Commander, "commander"),
+    (Tab::Jobs, "jobs"),
+    (Tab::Schedule, "schedule"),
+    (Tab::Restore, "restore"),
+    (Tab::Destinations, "destinations"),
+    (Tab::Skip, "exclusions"),
+    (Tab::Log, "log"),
+    (Tab::Map, "map"),
+    (Tab::Clean, "cleanup"),
+    (Tab::Settings, "settings"),
+];
+
+fn place_text(p: &Place) -> String {
+    match p {
+        Place::Folder(d) => d.clone(),
+        Place::Page(t) => format!("page:{}", PAGE_NAMES.iter().find(|x| x.0 == *t).map_or("home", |x| x.1)),
+    }
+}
+
+/// A saved place; a folder that is gone now opens Home instead.
+fn place_from(s: &str) -> Place {
+    if let Some(name) = s.strip_prefix("page:") {
+        return Place::Page(PAGE_NAMES.iter().find(|x| x.1 == name).map_or(Tab::Home, |x| x.0));
+    }
+    if Path::new(s).is_dir() { Place::Folder(s.to_string()) } else { Place::Page(Tab::Home) }
+}
+
+/// The open tabs and panes, to save.
+pub fn session(app: &App) -> Session {
+    let tabs = app
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(i, t)| SavedTab {
+            panes: t
+                .panes
+                .iter()
+                .enumerate()
+                .map(|(k, p)| {
+                    // The active pane's page is `app.tab`, not yet copied back.
+                    let page = if i == app.cur && k == t.active { app.tab } else { p.page };
+                    place_text(&if page == Tab::Files { Place::Folder(p.ex.dir.clone()) } else { Place::Page(page) })
+                })
+                .collect(),
+            active: t.active,
+            split: t.split,
+        })
+        .collect();
+    Session { tabs, current: app.cur }
+}
+
+/// Reopen saved tabs and panes in place of the starting Home tab.
+pub fn restore_session(app: &mut App, s: &Session) {
+    let tabs: Vec<BTab> = s
+        .tabs
+        .iter()
+        .filter(|t| !t.panes.is_empty())
+        .map(|t| {
+            let panes: Vec<Pane> = t.panes.iter().take(2).map(|p| Pane::new(place_from(p))).collect();
+            BTab {
+                active: t.active.min(panes.len() - 1),
+                panes,
+                split: if t.split.is_finite() { t.split.clamp(0.2, 0.8) } else { 0.5 },
+            }
+        })
+        .collect();
+    if tabs.is_empty() {
+        return;
+    }
+    app.cur = s.current.min(tabs.len() - 1);
+    app.tabs = tabs;
+    app.tab = app.pane().page;
 }
 
 pub(super) fn current(app: &App) -> Place {
@@ -835,6 +914,10 @@ fn folder_rows(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, here: &Pla
         let bar = Rect::from_min_size(full.min, vec2(full.width() * used, 2.0));
         ui.painter().rect_filled(bar, 1, if used > 0.9 { style::RED } else { ACCENT.gamma_multiply(0.8) });
     }
+    if sel && app.tree_scroll.is_some_and(|t| t.elapsed().as_secs() < 3) {
+        row.r.scroll_to_me(Some(egui::Align::Center));
+        app.tree_scroll = None;
+    }
     if row.toggled {
         app.tree.toggle(path, ctx);
     } else if row.r.clicked() {
@@ -867,6 +950,27 @@ fn folder_rows(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, here: &Pla
     }
 }
 
+/// When the folder shown changes, open the sidebar tree down to it and
+/// scroll its row into view, as Explorer's navigation pane does.
+fn reveal(app: &mut App, here: &Place, ctx: &egui::Context) {
+    let Place::Folder(dir) = here else {
+        app.tree_at.clear();
+        return;
+    };
+    if dir.eq_ignore_ascii_case(&app.tree_at) {
+        return;
+    }
+    app.tree_at = dir.clone();
+    let roots: Vec<String> = app
+        .known
+        .iter()
+        .map(|k| k.1.clone())
+        .chain(app.settings.pins.iter().cloned())
+        .chain(app.drives.iter().filter(|d| d.total.is_some()).map(|d| d.root.clone()))
+        .collect();
+    app.tree_scroll = app.tree.reveal(dir, &roots, ctx).then(std::time::Instant::now);
+}
+
 /// The sidebar: Home, pinned folders and drives (each a folder tree), the
 /// backup pages, tools and settings.
 pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -877,6 +981,7 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         .frame(egui::Frame::new().fill(NAV).inner_margin(egui::Margin { left: 8, right: 8, top: 4, bottom: 10 }))
         .show(ui, |ui| {
             let here = current(app);
+            reveal(app, &here, ctx);
             let mut acts: Vec<explorer::Act> = Vec::new();
             let bottom = 120.0;
             egui::ScrollArea::vertical()

@@ -24,6 +24,28 @@ pub struct Settings {
     pub pins: Vec<String>,
     /// How folder views are sorted and what they show.
     pub explorer: ExplorerPrefs,
+    /// The tabs and panes open when the window was last closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<Session>,
+}
+
+/// Open tabs, to reopen them next time.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+#[serde(default)]
+pub struct Session {
+    pub tabs: Vec<SavedTab>,
+    /// The tab in front.
+    pub current: usize,
+}
+
+/// One tab: its panes' places (a folder path, or `page:<name>`).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+#[serde(default)]
+pub struct SavedTab {
+    pub panes: Vec<String>,
+    pub active: usize,
+    /// How much of the width the left pane takes.
+    pub split: f32,
 }
 
 /// Which column folder views are sorted by.
@@ -86,6 +108,7 @@ impl Default for Settings {
             clean: CleanPrefs::default(),
             pins: Vec::new(),
             explorer: ExplorerPrefs::default(),
+            session: None,
         }
     }
 }
@@ -152,6 +175,10 @@ mod tests {
                 ..CleanPrefs::default()
             },
             pins: vec!["D:\\Projects".into()],
+            session: Some(Session {
+                tabs: vec![SavedTab { panes: vec!["page:home".into(), "C:\\Users".into()], active: 1, split: 0.4 }],
+                current: 0,
+            }),
             ..Settings::default()
         };
         s.save(&st).unwrap();

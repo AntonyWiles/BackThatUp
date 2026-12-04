@@ -218,6 +218,15 @@ pub struct App {
     tree: tree::Tree,
     /// The pane being drawn is the one the keyboard works in.
     pane_focus: bool,
+    /// Files dragged out of the window, for the shell's drag loop to take
+    /// once this frame is shown.
+    drag_out: Option<Vec<String>>,
+    /// The folder the sidebar tree was last opened down to.
+    tree_at: String,
+    /// Scroll the sidebar to the current folder's row (once it shows).
+    tree_scroll: Option<Instant>,
+    /// When the open tabs were last saved (at most once a second).
+    session_saved: Instant,
 }
 
 /// How expensive drawing is, for the control API.
@@ -305,10 +314,17 @@ impl App {
             collapsed: Default::default(),
             tree: tree::Tree::new(),
             pane_focus: true,
+            drag_out: None,
+            tree_at: String::new(),
+            tree_scroll: None,
+            session_saved: Instant::now(),
         };
         app.reload();
         if !recovery {
             app.tidy_jobs();
+            if let Some(s) = app.settings.session.clone() {
+                chrome::restore_session(&mut app, &s);
+            }
         }
         if api {
             match api::start(&app.store.dir(), ctx) {
@@ -369,6 +385,7 @@ impl App {
         let mut s = crate::settings::Settings::load(&self.store);
         s.pins = self.settings.pins.clone();
         s.explorer = self.settings.explorer;
+        s.session = self.settings.session.clone();
         if let Err(e) = s.save(&self.store) {
             self.toast(e, false);
         }
@@ -696,8 +713,27 @@ impl App {
         self.injected.pop_front()
     }
 
+    /// Run a drag out of the window (see `explorer::leaving_window`). It
+    /// blocks until the button is let go, which egui never sees, so a
+    /// release is sent to it afterwards.
+    pub fn run_drag_out(&mut self, ctx: &egui::Context) {
+        let Some(paths) = self.drag_out.take() else { return };
+        if let Err(e) = btu_shell::drag::drag_out(&paths) {
+            self.toast(e, false);
+        }
+        let pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
+        self.injected.push_back(vec![
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::default() },
+            egui::Event::PointerGone,
+        ]);
+        ctx.request_repaint();
+    }
+
     /// The window is closing.
     fn on_exit(&mut self) {
+        if !self.recovery {
+            self.save_session(true);
+        }
         if let Some((stop, _)) = &self.agent {
             stop.store(true, Ordering::Relaxed);
         }
@@ -792,6 +828,9 @@ impl App {
             }
         });
         explorer::drag_ghost(&ctx);
+        if let Some(paths) = explorer::leaving_window(&ctx) {
+            self.drag_out = Some(paths);
+        }
         self.running_window(&ctx);
         self.toast_area(&ctx);
         // Drops only count on the tab they were made on.
@@ -804,6 +843,21 @@ impl App {
         }
         if !self.recovery {
             chrome::track(self);
+            self.save_session(false);
+        }
+    }
+
+    /// Save the open tabs and panes when they changed, at most once a
+    /// second unless `now` (the window is closing).
+    fn save_session(&mut self, now: bool) {
+        if !now && self.session_saved.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        let s = chrome::session(self);
+        if self.settings.session.as_ref() != Some(&s) {
+            self.settings.session = Some(s);
+            self.save_settings();
+            self.session_saved = Instant::now();
         }
     }
 

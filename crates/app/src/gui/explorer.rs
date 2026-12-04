@@ -522,6 +522,19 @@ pub fn drop_op(paths: &[String], dest: &str, m: egui::Modifiers) -> Option<Op> {
     })
 }
 
+/// Files dragged past the window's edge: they leave egui's drag and go to
+/// the shell's (`App::drag_out`), to be dropped in Explorer or any program.
+pub fn leaving_window(ctx: &egui::Context) -> Option<Vec<String>> {
+    let d = egui::DragAndDrop::payload::<DragFiles>(ctx)?;
+    let (down, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+    if !down || pos.is_some_and(|p| ctx.content_rect().shrink(1.0).contains(p)) {
+        return None;
+    }
+    let paths = d.0.clone();
+    egui::DragAndDrop::clear_payload(ctx);
+    Some(paths)
+}
+
 /// While files are dragged: how many, next to the pointer.
 pub fn drag_ghost(ctx: &egui::Context) {
     let Some(d) = egui::DragAndDrop::payload::<DragFiles>(ctx) else { return };

@@ -297,6 +297,9 @@ impl Soft {
             return;
         }
         self.frame_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        // After the frame is shown: a drag out of the window runs the
+        // shell's drag loop, which blocks until the drop.
+        app.run_drag_out(&self.ctx);
 
         let mut close = false;
         for (id, vo) in out.viewport_output {
