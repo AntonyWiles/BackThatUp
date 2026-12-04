@@ -14,7 +14,7 @@ this folder (the repository folder): backups, a daily-driver File Explorer
 replacement, and the git backup tools. The build goes to one place only:
 `dist\btu.exe`.
 
-Two other projects feed into it. Both have shortcuts in this folder.
+One other project feeds into it.
 
 | Project | Location | Role |
 |---|---|---|
