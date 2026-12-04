@@ -51,6 +51,7 @@ pub fn run(fill: bool, make_app: MakeApp, place: Option<WindowPlace>, save: Save
         save: Some(save),
         fill,
         elevated: crate::elevate::is_elevated(),
+        ctrl: false,
     };
     event_loop.run_app(&mut soft).map_err(|e| e.to_string())?;
     soft.error.map_or(Ok(()), Err)
@@ -93,6 +94,8 @@ struct Soft {
     fill: bool,
     /// Running as administrator: drops come as WM_DROPFILES.
     elevated: bool,
+    /// Ctrl is held (for spotting Ctrl+V; see `App::paste_key`).
+    ctrl: bool,
 }
 
 /// Does the middle of `p` lie on one of the screens there are now?
@@ -171,6 +174,9 @@ impl Soft {
                 && let RawWindowHandle::Win32(w) = h.as_raw()
             {
                 super::folder_dialog::set_owner(w.hwnd.get());
+                btu_shell::set_owner(w.hwnd.get());
+                let c = |c: egui::Color32| [c.r(), c.g(), c.b()];
+                btu_shell::style_title_bar(w.hwnd.get(), c(super::style::NAV), c(super::style::TEXT));
                 crate::elevate::map_pending(w.hwnd.get());
                 if self.elevated {
                     super::dropfiles::accept(w.hwnd.get());
@@ -376,6 +382,15 @@ impl ApplicationHandler<Wake> for Soft {
             WindowEvent::RedrawRequested => {
                 self.paint(el);
                 return;
+            }
+            WindowEvent::ModifiersChanged(m) => self.ctrl = m.state().control_key(),
+            WindowEvent::KeyboardInput { event: ref k, .. } if self.ctrl && k.state.is_pressed() => {
+                use winit::keyboard::{Key, KeyCode, PhysicalKey};
+                let v = matches!(&k.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
+                    || k.physical_key == PhysicalKey::Code(KeyCode::KeyV);
+                if v && let Some(app) = self.app.as_mut() {
+                    app.paste_key = true;
+                }
             }
             _ => {}
         }

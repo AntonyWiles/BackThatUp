@@ -5,14 +5,17 @@ mod api;
 mod archive_view;
 mod backups;
 mod calendar;
+mod chrome;
 mod clean;
 mod commander;
 mod details;
 mod disks;
 mod dropfiles;
 mod editor;
+mod explorer;
 mod files;
 mod folder_dialog;
+mod icons;
 mod map;
 mod menu;
 mod picker;
@@ -91,8 +94,12 @@ pub fn run_recovery(store: Store, api: bool) -> Result<(), String> {
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
+    /// Pinned folders, drives and backup health.
+    Home,
+    /// A folder (the tab's explorer view).
+    Files,
     Dashboard,
     Commander,
     Jobs,
@@ -186,6 +193,26 @@ pub struct App {
     disks: disks::View,
     /// Restart (true) or shut down (false) waiting to be confirmed.
     rec_confirm: Option<bool>,
+    /// Open tabs; `tab` is always `tabs[cur]`'s page.
+    tabs: Vec<chrome::BTab>,
+    cur: usize,
+    icons: icons::Icons,
+    /// The app-wide settings the explorer uses (pins, sort, hidden files).
+    settings: crate::settings::Settings,
+    /// Desktop, Downloads... as (name, path), read once.
+    known: Vec<(String, String)>,
+    ops_tx: std::sync::mpsc::Sender<explorer::OpDone>,
+    ops_rx: std::sync::mpsc::Receiver<explorer::OpDone>,
+    /// Lower-case paths last cut to the clipboard (shown dimmed).
+    cut: std::collections::HashSet<String>,
+    /// Ctrl+V was pressed this frame (egui sends nothing when only files
+    /// are on the clipboard).
+    paste_key: bool,
+    /// The address bar while a path is being typed.
+    address_edit: Option<String>,
+    search_focus: bool,
+    /// Sidebar sections folded away.
+    collapsed: std::collections::HashSet<&'static str>,
 }
 
 /// How expensive drawing is, for the control API.
@@ -226,9 +253,11 @@ impl App {
         if recovery {
             picker::use_built_in();
         }
+        let store_for_settings = store.clone();
+        let (ops_tx, ops_rx) = std::sync::mpsc::channel();
         let mut app = App {
             store,
-            tab: if recovery { Tab::Restore } else { Tab::Dashboard },
+            tab: if recovery { Tab::Restore } else { Tab::Home },
             cfg: Config::default(),
             state: State::default(),
             cfg_error: None,
@@ -257,6 +286,18 @@ impl App {
             rec: recovery::View::default(),
             disks: disks::View::default(),
             rec_confirm: None,
+            tabs: vec![chrome::BTab::new(chrome::Place::Page(Tab::Home))],
+            cur: 0,
+            icons: icons::Icons::new(ctx),
+            settings: crate::settings::Settings::load(&store_for_settings),
+            known: if recovery { Vec::new() } else { chrome::known_folders() },
+            ops_tx,
+            ops_rx,
+            cut: Default::default(),
+            paste_key: false,
+            address_edit: None,
+            search_focus: false,
+            collapsed: Default::default(),
         };
         app.reload();
         if !recovery {
@@ -314,6 +355,17 @@ impl App {
         }
         self.state = self.store.load_state();
         self.loaded = Instant::now();
+    }
+
+    /// Save the explorer's settings, keeping what other pages saved.
+    fn save_settings(&mut self) {
+        let mut s = crate::settings::Settings::load(&self.store);
+        s.pins = self.settings.pins.clone();
+        s.explorer = self.settings.explorer;
+        if let Err(e) = s.save(&self.store) {
+            self.toast(e, false);
+        }
+        self.settings = s;
     }
 
     fn toast(&mut self, msg: impl Into<String>, ok: bool) {
@@ -709,11 +761,23 @@ impl App {
         if self.recovery {
             recovery::nav(self, ui);
         } else {
-            self.nav(ui);
+            self.icons.frame(&ctx);
+            explorer::poll_ops(self);
+            chrome::keys(self, &ctx);
+            chrome::tab_strip(self, ui);
+            chrome::toolbar(self, ui);
             prefs::banner(self, ui, &ctx);
+            chrome::sidebar(self, ui, &ctx);
         }
 
-        egui::CentralPanel::default().show(ui, |ui| match self.tab {
+        let frame = match self.tab {
+            Tab::Files => egui::Frame::new().fill(style::BG),
+            Tab::Home => egui::Frame::new().fill(style::BG).inner_margin(Margin::symmetric(24, 12)),
+            _ => egui::Frame::central_panel(&ctx.global_style()).fill(style::BG),
+        };
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| match self.tab {
+            Tab::Home => chrome::home(self, ui, &ctx),
+            Tab::Files => explorer::show(self, ui, &ctx),
             Tab::Dashboard => self.dashboard(ui, &ctx),
             Tab::Commander => commander::show(self, ui, &ctx),
             Tab::Jobs => editor::show(self, ui, &ctx),
@@ -738,38 +802,15 @@ impl App {
                 Err(e) => self.toast(e, false),
             }
         }
+        if !self.recovery {
+            chrome::track(self);
+        }
     }
 
-    /// The menu down the left side, with the scheduler switch at the bottom.
-    fn nav(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::left("nav")
-            .exact_size(176.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(style::NAV)
-                    .inner_margin(Margin::symmetric(10, 12)),
-            )
-            .show(ui, |ui| {
-                // The window's title bar already shows the icon and name.
-                for (t, ic, label) in [
-                    (Tab::Dashboard, icon::HOME, "Home"),
-                    (Tab::Commander, icon::SHIELD, "Backup commander"),
-                    (Tab::Jobs, icon::LIBRARY, "Jobs"),
-                    (Tab::Skip, icon::BLOCK, "Shared exclusions"),
-                    (Tab::Schedule, icon::CALENDAR, "Schedule"),
-                    (Tab::Restore, icon::HISTORY, "Restore"),
-                    (Tab::Destinations, icon::DRIVE, "Destinations"),
-                    (Tab::Map, icon::LAYERS, "PC map"),
-                    (Tab::Clean, icon::BROOM, "Cleanup"),
-                    (Tab::Log, icon::LIST, "Log"),
-                    (Tab::Settings, icon::SETTINGS, "Settings"),
-                ] {
-                    if nav_item(ui, self.tab == t, ic, label).clicked() {
-                        self.tab = t;
-                    }
-                }
-                ui.add_space((ui.available_height() - 86.0).max(8.0));
+    /// The scheduler's state and switch, at the foot of the sidebar.
+    fn scheduler_card(&mut self, ui: &mut egui::Ui) {
+        {
+            {
                 let service = matches!(self.prefs.service_state(), Ok(service::State::Running));
                 if service {
                     egui::Frame::new()
@@ -811,7 +852,8 @@ impl App {
                             });
                         });
                 }
-            });
+            }
+        }
     }
 
     fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

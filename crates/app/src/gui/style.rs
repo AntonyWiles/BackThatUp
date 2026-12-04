@@ -81,6 +81,17 @@ pub mod icon {
     pub const INFO: &str = "\u{E946}";
     pub const CHEVRON_RIGHT: &str = "\u{E76C}";
     pub const CHEVRON_DOWN: &str = "\u{E70D}";
+    pub const CUT: &str = "\u{E8C6}";
+    pub const PASTE: &str = "\u{E77F}";
+    pub const RENAME: &str = "\u{E8AC}";
+    pub const SORT: &str = "\u{E8CB}";
+    pub const OPEN_WITH: &str = "\u{E7AC}";
+    pub const LINK: &str = "\u{E71B}";
+    pub const PIN: &str = "\u{E718}";
+    pub const UNPIN: &str = "\u{E77A}";
+    pub const UP_SMALL: &str = "\u{E70E}";
+    pub const DOWN_SMALL: &str = "\u{E70D}";
+    pub const BACK: &str = "\u{E72B}";
 }
 
 /// Text in the semibold face, for titles.

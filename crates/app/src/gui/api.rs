@@ -245,12 +245,29 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             Ok(json!(format!("drawing {n} frames; read state.perf.bench_ms")))
         }
         "state" => Ok(state(app)),
+        "files_open" => {
+            let path = arg_str(body, "path")?.to_string();
+            let tab = body
+                .get("new_tab")
+                .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
+            super::chrome::open_folder(app, &path, tab);
+            Ok(json!(path))
+        }
+        "files_tabs" => Ok(json!({
+            "current": app.cur,
+            "tabs": app.tabs.iter().enumerate().map(|(i, t)| {
+                let page = if i == app.cur { app.tab } else { t.page };
+                json!({ "page": format!("{page:?}"), "dir": t.ex.dir })
+            }).collect::<Vec<_>>(),
+        })),
         "reload" => {
             app.reload();
             Ok(json!("reloaded"))
         }
         "tab" => {
             app.tab = match arg_str(body, "tab")? {
+                "home" => Tab::Home,
+                "files" => Tab::Files,
                 "dashboard" => Tab::Dashboard,
                 "commander" => Tab::Commander,
                 "jobs" => Tab::Jobs,
@@ -771,6 +788,35 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             let name = arg_str(body, "name")?;
             Ok(json!(btu_jobs::runner::stop_job(name)))
         }
+        "key" => {
+            // A key press through egui's input, as the keyboard sends it:
+            // key=F2, key=n ctrl=true shift=true, key=c ctrl=true (copy).
+            let name = arg_str(body, "key")?;
+            let flag = |k: &str| body.get(k).and_then(|v| v.as_str().map(|s| s == "true").or(v.as_bool())).unwrap_or(false);
+            let m = egui::Modifiers { ctrl: flag("ctrl"), command: flag("ctrl"), shift: flag("shift"), alt: flag("alt"), mac_cmd: false };
+            let key = egui::Key::from_name(name).ok_or_else(|| format!("no key '{name}'"))?;
+            let ev = if m.command && key == egui::Key::C {
+                vec![egui::Event::Copy]
+            } else if m.command && key == egui::Key::X {
+                vec![egui::Event::Cut]
+            } else if m.command && key == egui::Key::V {
+                app.paste_key = true;
+                vec![]
+            } else {
+                vec![
+                    egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: m },
+                    egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: m },
+                ]
+            };
+            app.injected.push_back(ev);
+            ctx.request_repaint();
+            Ok(json!(name))
+        }
+        "type_text" => {
+            app.injected.push_back(vec![egui::Event::Text(arg_str(body, "text")?.to_string())]);
+            ctx.request_repaint();
+            Ok(json!("typed"))
+        }
         "pointer_click" => {
             // A real click, in points, through egui's input: for checking
             // menus and other things only the mouse reaches.
@@ -830,6 +876,8 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
 fn state(app: &App) -> Value {
     let now = now_secs();
     let tab = match app.tab {
+        Tab::Home => "home",
+        Tab::Files => "files",
         Tab::Dashboard => "dashboard",
         Tab::Commander => "commander",
         Tab::Jobs => "jobs",

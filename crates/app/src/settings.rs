@@ -20,6 +20,39 @@ pub struct Settings {
     pub verify_restore: bool,
     /// The Cleanup tab's options.
     pub clean: CleanPrefs,
+    /// Folders pinned to the sidebar, after the standard ones.
+    pub pins: Vec<String>,
+    /// How folder views are sorted and what they show.
+    pub explorer: ExplorerPrefs,
+}
+
+/// Which column folder views are sorted by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum SortCol {
+    #[default]
+    Name,
+    Modified,
+    Type,
+    Size,
+}
+
+/// How every folder view is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExplorerPrefs {
+    pub sort: SortCol,
+    pub ascending: bool,
+    pub show_hidden: bool,
+}
+
+impl Default for ExplorerPrefs {
+    fn default() -> ExplorerPrefs {
+        ExplorerPrefs {
+            sort: SortCol::Name,
+            ascending: true,
+            show_hidden: false,
+        }
+    }
 }
 
 /// What the Cleanup tab looks at, kept between runs.
@@ -51,6 +84,8 @@ impl Default for Settings {
             window: None,
             verify_restore: true,
             clean: CleanPrefs::default(),
+            pins: Vec::new(),
+            explorer: ExplorerPrefs::default(),
         }
     }
 }
@@ -116,6 +151,8 @@ mod tests {
                 skip: vec!["*.iso".into()],
                 ..CleanPrefs::default()
             },
+            pins: vec!["D:\\Projects".into()],
+            ..Settings::default()
         };
         s.save(&st).unwrap();
         assert_eq!(Settings::load(&st), s);

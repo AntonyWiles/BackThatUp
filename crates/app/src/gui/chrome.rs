@@ -1,0 +1,876 @@
+//! The window's frame, laid out like the Files app: tabs along the top, a
+//! toolbar with back/forward/up, the address bar and search, the sidebar on
+//! the left, and the Home page.
+//!
+//! Every tab is a place: Home, a folder, or one of the backup pages. Each
+//! tab keeps its own history. `App::tab` is always the current tab's page,
+//! so code that switches pages by setting it keeps working.
+
+use std::path::Path;
+
+use btu_scan::{drives, human_bytes};
+use btu_shell::Known;
+use egui::{self, Color32, Key, Rect, RichText, Sense, Stroke, vec2};
+
+use super::explorer::{self, folder_title};
+use super::style::{self, ACCENT, ACCENT_BG, BG, BORDER, FIELD, HOVER, MUTED, NAV, SURFACE, TEXT, icon};
+use super::{App, Tab, job_health, now_secs};
+
+/// Where a tab is.
+#[derive(Clone, Debug)]
+pub enum Place {
+    Page(Tab),
+    Folder(String),
+}
+
+impl PartialEq for Place {
+    fn eq(&self, o: &Place) -> bool {
+        match (self, o) {
+            (Place::Page(a), Place::Page(b)) => a == b,
+            (Place::Folder(a), Place::Folder(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        }
+    }
+}
+
+pub struct BTab {
+    pub page: Tab,
+    pub ex: explorer::View,
+    back: Vec<Place>,
+    fwd: Vec<Place>,
+    last: Option<Place>,
+}
+
+impl BTab {
+    pub fn new(place: Place) -> BTab {
+        match place {
+            Place::Page(t) => BTab {
+                page: t,
+                ex: explorer::View::default(),
+                back: Vec::new(),
+                fwd: Vec::new(),
+                last: None,
+            },
+            Place::Folder(d) => BTab {
+                page: Tab::Files,
+                ex: explorer::View::at(&d),
+                back: Vec::new(),
+                fwd: Vec::new(),
+                last: None,
+            },
+        }
+    }
+}
+
+/// Pages that live in the sidebar, by section.
+const BACKUP_PAGES: [(Tab, &str, &str); 8] = [
+    (Tab::Dashboard, icon::SHIELD, "Backups"),
+    (Tab::Commander, icon::DRIVE, "Backup commander"),
+    (Tab::Jobs, icon::LIBRARY, "Jobs"),
+    (Tab::Schedule, icon::CALENDAR, "Schedule"),
+    (Tab::Restore, icon::HISTORY, "Restore"),
+    (Tab::Destinations, icon::DISC, "Destinations"),
+    (Tab::Skip, icon::BLOCK, "Shared exclusions"),
+    (Tab::Log, icon::LIST, "Log"),
+];
+const TOOL_PAGES: [(Tab, &str, &str); 2] = [(Tab::Map, icon::LAYERS, "PC map"), (Tab::Clean, icon::BROOM, "Cleanup")];
+
+fn page_info(t: Tab) -> (&'static str, &'static str, Option<&'static str>) {
+    if t == Tab::Home {
+        return (icon::HOME, "Home", None);
+    }
+    if t == Tab::Settings {
+        return (icon::SETTINGS, "Settings", None);
+    }
+    if let Some((_, ic, n)) = BACKUP_PAGES.iter().find(|p| p.0 == t) {
+        return (ic, n, Some("Backup"));
+    }
+    if let Some((_, ic, n)) = TOOL_PAGES.iter().find(|p| p.0 == t) {
+        return (ic, n, Some("Tools"));
+    }
+    (icon::FOLDER, "Files", None)
+}
+
+pub fn current(app: &App) -> Place {
+    if app.tab == Tab::Files {
+        Place::Folder(app.tabs[app.cur].ex.dir.clone())
+    } else {
+        Place::Page(app.tab)
+    }
+}
+
+fn go(app: &mut App, p: Place) {
+    match p {
+        Place::Page(t) => app.tab = t,
+        Place::Folder(d) => {
+            app.tab = Tab::Files;
+            app.tabs[app.cur].ex.navigate(&d);
+        }
+    }
+}
+
+/// End of a frame: wherever the tab went, remember where it came from.
+pub fn track(app: &mut App) {
+    let now = current(app);
+    let page = app.tab;
+    let t = &mut app.tabs[app.cur];
+    t.page = page;
+    match &t.last {
+        Some(l) if *l == now => {}
+        Some(l) => {
+            let l = l.clone();
+            t.back.push(l);
+            if t.back.len() > 100 {
+                t.back.remove(0);
+            }
+            t.fwd.clear();
+            t.last = Some(now);
+        }
+        None => t.last = Some(now),
+    }
+}
+
+pub fn back(app: &mut App) {
+    let now = current(app);
+    let t = &mut app.tabs[app.cur];
+    if let Some(p) = t.back.pop() {
+        t.fwd.push(now);
+        t.last = Some(p.clone());
+        go(app, p);
+    }
+}
+
+pub fn forward(app: &mut App) {
+    let now = current(app);
+    let t = &mut app.tabs[app.cur];
+    if let Some(p) = t.fwd.pop() {
+        t.back.push(now);
+        t.last = Some(p.clone());
+        go(app, p);
+    }
+}
+
+pub fn up(app: &mut App) {
+    if app.tab == Tab::Files
+        && let Some(p) = app.tabs[app.cur].ex.parent()
+    {
+        go(app, Place::Folder(p));
+    } else if app.tab != Tab::Home {
+        go(app, Place::Page(Tab::Home));
+    }
+}
+
+/// Open a folder here or in a new tab.
+pub fn open_folder(app: &mut App, dir: &str, new_tab: bool) {
+    if new_tab {
+        new(app, Place::Folder(dir.to_string()), false);
+    } else {
+        go(app, Place::Folder(dir.to_string()));
+    }
+}
+
+/// Open a page (or folder) in a new tab, switching to it unless `behind`.
+pub fn new(app: &mut App, p: Place, behind: bool) {
+    let t = BTab::new(p);
+    app.tabs.insert(app.cur + 1, t);
+    if !behind {
+        switch(app, app.cur + 1);
+    }
+}
+
+pub fn switch(app: &mut App, i: usize) {
+    if i >= app.tabs.len() || i == app.cur {
+        return;
+    }
+    app.tabs[app.cur].page = app.tab;
+    app.cur = i;
+    app.tab = app.tabs[i].page;
+    app.address_edit = None;
+}
+
+pub fn close(app: &mut App, i: usize) {
+    if app.tabs.len() == 1 {
+        app.tabs[0] = BTab::new(Place::Page(Tab::Home));
+        app.tab = Tab::Home;
+        return;
+    }
+    app.tabs[app.cur].page = app.tab;
+    app.tabs.remove(i);
+    if app.cur >= app.tabs.len() || app.cur > i {
+        app.cur = app.cur.saturating_sub(1).min(app.tabs.len() - 1);
+    }
+    app.tab = app.tabs[app.cur].page;
+}
+
+fn tab_label(t: &BTab, page: Tab) -> (String, Option<String>, &'static str) {
+    if page == Tab::Files {
+        let title = t.ex.title();
+        (title, Some(t.ex.dir.clone()), icon::FOLDER)
+    } else {
+        let (ic, name, _) = page_info(page);
+        (name.to_string(), None, ic)
+    }
+}
+
+/// Keys that work anywhere in the window.
+pub fn keys(app: &mut App, ctx: &egui::Context) {
+    let typing = ctx.egui_wants_keyboard_input();
+    let (events, back_btn, fwd_btn) = ctx.input(|i| {
+        (
+            i.events.clone(),
+            i.pointer.button_pressed(egui::PointerButton::Extra1),
+            i.pointer.button_pressed(egui::PointerButton::Extra2),
+        )
+    });
+    if back_btn {
+        back(app);
+    }
+    if fwd_btn {
+        forward(app);
+    }
+    for e in events {
+        let egui::Event::Key { key, pressed: true, modifiers: m, .. } = e else { continue };
+        match key {
+            Key::T if m.command => new(app, Place::Page(Tab::Home), false),
+            Key::W if m.command => close(app, app.cur),
+            Key::Tab if m.command => {
+                let n = app.tabs.len();
+                let i = if m.shift { (app.cur + n - 1) % n } else { (app.cur + 1) % n };
+                switch(app, i);
+            }
+            Key::L if m.command => app.address_edit = Some(address_text(app)),
+            Key::D if m.alt => app.address_edit = Some(address_text(app)),
+            Key::F if m.command && app.tab == Tab::Files => app.search_focus = true,
+            Key::ArrowLeft if m.alt => back(app),
+            Key::ArrowRight if m.alt => forward(app),
+            Key::ArrowUp if m.alt => up(app),
+            Key::Backspace if !typing && app.tab == Tab::Files => back(app),
+            _ => {}
+        }
+    }
+}
+
+/// The tab strip along the top of the window.
+pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
+    egui::Panel::top("tabs")
+        .exact_size(40.0)
+        .frame(egui::Frame::new().fill(NAV).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 0 }))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let n = app.tabs.len();
+                let room = ui.available_width() - 40.0;
+                let w = (room / n as f32).clamp(90.0, 240.0);
+                let mut switch_to = None;
+                let mut close_it = None;
+                for i in 0..n {
+                    let page = if i == app.cur { app.tab } else { app.tabs[i].page };
+                    let (title, path, ic) = tab_label(&app.tabs[i], page);
+                    let active = i == app.cur;
+                    let (rect, r) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+                    let p = ui.painter();
+                    let rounding = egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
+                    if active {
+                        p.rect_filled(rect, rounding, BG);
+                    } else if r.hovered() {
+                        p.rect_filled(rect.shrink2(vec2(0.0, 3.0)), 6, SURFACE);
+                    }
+                    let ir = Rect::from_center_size(rect.left_center() + vec2(18.0, 0.0), vec2(16.0, 16.0));
+                    match &path {
+                        Some(d) => app.icons.paint(p, ir, d, true, true),
+                        None => {
+                            p.text(ir.center(), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(14.0), if active { ACCENT } else { MUTED });
+                        }
+                    }
+                    let close_r = Rect::from_center_size(rect.right_center() - vec2(16.0, 0.0), vec2(22.0, 22.0));
+                    let text_r = Rect::from_min_max(rect.left_top() + vec2(34.0, 0.0), egui::pos2(close_r.left() - 2.0, rect.bottom()));
+                    let col = if active { TEXT } else { MUTED };
+                    let g = ui.painter().layout_no_wrap(title.clone(), egui::FontId::proportional(12.5), col);
+                    ui.painter().with_clip_rect(text_r).galley(egui::pos2(text_r.left(), rect.center().y - g.size().y / 2.0), g, col);
+                    let cr = ui.interact(close_r, egui::Id::unique(("tab_close", i)), Sense::click());
+                    if active || r.hovered() || cr.hovered() {
+                        if cr.hovered() {
+                            ui.painter().rect_filled(close_r, 4, HOVER);
+                        }
+                        ui.painter().text(close_r.center(), egui::Align2::CENTER_CENTER, icon::CLOSE, egui::FontId::proportional(10.0), MUTED);
+                    }
+                    if cr.clicked() || r.middle_clicked() {
+                        close_it = Some(i);
+                    } else if r.clicked() {
+                        switch_to = Some(i);
+                    }
+                    let r = r.on_hover_text(path.unwrap_or(title));
+                    r.context_menu(|ui| {
+                        if ui.button("Duplicate tab").clicked() {
+                            let pl = if page == Tab::Files { Place::Folder(app.tabs[i].ex.dir.clone()) } else { Place::Page(page) };
+                            app.tabs.insert(i + 1, BTab::new(pl));
+                            if app.cur > i {
+                                app.cur += 1;
+                            }
+                            ui.close();
+                        }
+                        if ui.button("Close tab").clicked() {
+                            close_it = Some(i);
+                            ui.close();
+                        }
+                    });
+                }
+                let (rect, r) = ui.allocate_exact_size(vec2(32.0, 30.0), Sense::click());
+                if r.hovered() {
+                    ui.painter().rect_filled(rect, 6, SURFACE);
+                }
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon::ADD, egui::FontId::proportional(13.0), MUTED);
+                if r.on_hover_text("New tab (Ctrl+T)").clicked() {
+                    new(app, Place::Page(Tab::Home), false);
+                }
+                if let Some(i) = close_it {
+                    close(app, i);
+                } else if let Some(i) = switch_to {
+                    switch(app, i);
+                }
+            });
+        });
+}
+
+/// The address bar's text when typing: the folder's path.
+fn address_text(app: &App) -> String {
+    if app.tab == Tab::Files {
+        app.tabs[app.cur].ex.dir.clone()
+    } else {
+        String::new()
+    }
+}
+
+/// Breadcrumbs: (label, folder to open) from the drive down.
+fn crumbs(dir: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut p = Some(Path::new(dir));
+    while let Some(x) = p {
+        let s = x.to_string_lossy().into_owned();
+        if s.is_empty() {
+            break;
+        }
+        out.push((folder_title(&s), s));
+        p = x.parent();
+    }
+    out.reverse();
+    out
+}
+
+fn nav_button(ui: &mut egui::Ui, enabled: bool, ic: &str, hover: &str) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(32.0, 32.0), if enabled { Sense::click() } else { Sense::hover() });
+    if enabled && r.hovered() {
+        ui.painter().rect_filled(rect, 6, SURFACE);
+    }
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(14.0), if enabled { TEXT } else { MUTED.gamma_multiply(0.5) });
+    r.on_hover_text(hover)
+}
+
+/// Back, forward, up, refresh, the address bar and search.
+pub fn toolbar(app: &mut App, ui: &mut egui::Ui) {
+    egui::Panel::top("toolbar")
+        .exact_size(46.0)
+        .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(8, 7)))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let t = &app.tabs[app.cur];
+                let (can_back, can_fwd) = (!t.back.is_empty(), !t.fwd.is_empty());
+                if nav_button(ui, can_back, icon::BACK, "Back (Alt+Left)").clicked() {
+                    back(app);
+                }
+                if nav_button(ui, can_fwd, icon::FORWARD, "Forward (Alt+Right)").clicked() {
+                    forward(app);
+                }
+                let can_up = app.tab != Tab::Home;
+                if nav_button(ui, can_up, icon::UP, "Up (Alt+Up)").clicked() {
+                    up(app);
+                }
+                if nav_button(ui, app.tab == Tab::Files, icon::REFRESH, "Refresh (F5)").clicked() {
+                    app.tabs[app.cur].ex.reload();
+                }
+                ui.add_space(6.0);
+                let search_w = if app.tab == Tab::Files { 260.0 } else { 0.0 };
+                let addr_w = (ui.available_width() - search_w - 10.0).max(200.0);
+                address_bar(app, ui, addr_w);
+                if app.tab == Tab::Files {
+                    ui.add_space(8.0);
+                    search_box(app, ui, search_w);
+                }
+            });
+        });
+}
+
+fn field_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(FIELD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(6, 0))
+}
+
+fn address_bar(app: &mut App, ui: &mut egui::Ui, width: f32) {
+    let h = 32.0;
+    if let Some(mut text) = app.address_edit.take() {
+        let id = egui::Id::unique("address_edit");
+        let r = field_frame()
+            .stroke(Stroke::new(1.0, ACCENT))
+            .show(ui, |ui| {
+                ui.set_width(width - 14.0);
+                ui.set_height(h - 2.0);
+                ui.centered_and_justified(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut text).id(id).frame(egui::Frame::NONE).hint_text("Type a path"))
+                })
+                .inner
+            })
+            .inner;
+        if !r.has_focus() && !r.lost_focus() {
+            r.request_focus();
+            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+                let n = text.chars().count();
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+                st.store(ui.ctx(), id);
+            }
+        }
+        let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+        if r.lost_focus() {
+            if enter && !esc {
+                go_to_typed(app, &text);
+            }
+        } else {
+            app.address_edit = Some(text);
+        }
+        return;
+    }
+    let resp = field_frame().show(ui, |ui| {
+        ui.set_width(width - 14.0);
+        ui.set_height(h - 2.0);
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let mut target = None;
+            if app.tab == Tab::Files {
+                let dir = app.tabs[app.cur].ex.dir.clone();
+                let ir = ui.allocate_exact_size(vec2(22.0, 16.0), Sense::hover()).0;
+                app.icons.paint(ui.painter(), Rect::from_center_size(ir.center(), vec2(16.0, 16.0)), &dir, true, true);
+                for (k, (label, path)) in crumbs(&dir).into_iter().enumerate() {
+                    if k > 0 {
+                        ui.label(RichText::new(icon::CHEVRON_RIGHT).size(9.0).color(MUTED));
+                    }
+                    if ui.add(egui::Button::new(RichText::new(label).size(13.0)).frame(false)).clicked() {
+                        target = Some(path);
+                    }
+                }
+            } else {
+                let (ic, name, section) = page_info(app.tab);
+                ui.label(RichText::new(ic).size(14.0).color(ACCENT));
+                ui.add_space(8.0);
+                if let Some(s) = section {
+                    ui.label(RichText::new(s).size(13.0).color(MUTED));
+                    ui.label(RichText::new(format!("  {}  ", icon::CHEVRON_RIGHT)).size(9.0).color(MUTED));
+                }
+                ui.label(RichText::new(name).size(13.0));
+            }
+            target
+        })
+        .inner
+    });
+    if let Some(t) = resp.inner {
+        go(app, Place::Folder(t));
+    } else {
+        let r = ui.interact(resp.response.rect, egui::Id::unique("address_click"), Sense::click());
+        if r.clicked() {
+            app.address_edit = Some(address_text(app));
+        }
+    }
+}
+
+/// Go wherever the address bar says: a folder, a file (opened), or a page.
+fn go_to_typed(app: &mut App, text: &str) {
+    let t = text.trim().trim_matches('"');
+    if t.is_empty() {
+        return;
+    }
+    let expanded = expand_env(t);
+    let p = Path::new(&expanded);
+    if p.is_dir() {
+        go(app, Place::Folder(expanded));
+        return;
+    }
+    if p.is_file() {
+        if let Err(e) = btu_shell::open(&expanded) {
+            app.toast(e, false);
+        }
+        return;
+    }
+    let lower = t.to_lowercase();
+    let all = BACKUP_PAGES.iter().chain(TOOL_PAGES.iter());
+    if lower == "home" {
+        go(app, Place::Page(Tab::Home));
+    } else if let Some((tab, _, _)) = all.into_iter().find(|(_, _, n)| n.to_lowercase() == lower) {
+        go(app, Place::Page(*tab));
+    } else {
+        app.toast(format!("Can't find '{t}'"), false);
+    }
+}
+
+/// `%USERPROFILE%\x` as the shell would read it.
+fn expand_env(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(a) = rest.find('%') {
+        let after = &rest[a + 1..];
+        let Some(b) = after.find('%') else { break };
+        out.push_str(&rest[..a]);
+        let name = &after[..b];
+        match std::env::var(name) {
+            Ok(v) => out.push_str(&v),
+            Err(_) => {
+                out.push('%');
+                out.push_str(name);
+                out.push('%');
+            }
+        }
+        rest = &after[b + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn search_box(app: &mut App, ui: &mut egui::Ui, width: f32) {
+    let title = app.tabs[app.cur].ex.title();
+    let id = egui::Id::unique(("search", app.cur));
+    field_frame().show(ui, |ui| {
+        ui.set_width(width - 14.0);
+        ui.set_height(30.0);
+        ui.horizontal_centered(|ui| {
+            ui.label(RichText::new(icon::SEARCH).size(12.0).color(MUTED));
+            let v = &mut app.tabs[app.cur].ex;
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut v.filter)
+                    .id(id)
+                    .frame(egui::Frame::NONE)
+                    .desired_width(width - 60.0)
+                    .hint_text(format!("Search {title}")),
+            );
+            if app.search_focus {
+                app.search_focus = false;
+                r.request_focus();
+            }
+            if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                v.filter.clear();
+                r.surrender_focus();
+            }
+        });
+    });
+}
+
+fn section_head(ui: &mut egui::Ui, app: &mut App, key: &'static str, title: &str) -> bool {
+    let open = !app.collapsed.contains(key);
+    ui.add_space(10.0);
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+    let col = if r.hovered() { TEXT } else { MUTED };
+    ui.painter().text(rect.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, title, egui::FontId::new(12.0, style::semibold()), col);
+    if r.hovered() {
+        ui.painter().text(
+            rect.right_center() - vec2(8.0, 0.0),
+            egui::Align2::RIGHT_CENTER,
+            if open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT },
+            egui::FontId::proportional(9.0),
+            MUTED,
+        );
+    }
+    if r.clicked() {
+        if open {
+            app.collapsed.insert(key);
+        } else {
+            app.collapsed.remove(key);
+        }
+    }
+    open
+}
+
+enum Glyph<'a> {
+    Font(&'a str),
+    Shell(&'a str),
+}
+
+fn side_item(ui: &mut egui::Ui, app: &mut App, selected: bool, g: Glyph, text: &str) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 6, ACCENT_BG);
+        p.rect_filled(Rect::from_min_size(rect.left_top() + vec2(0.0, 9.0), vec2(3.0, 14.0)), 2, ACCENT);
+    } else if r.hovered() {
+        p.rect_filled(rect, 6, SURFACE);
+    }
+    let ir = Rect::from_center_size(rect.left_center() + vec2(20.0, 0.0), vec2(16.0, 16.0));
+    match g {
+        Glyph::Font(ic) => {
+            p.text(ir.center(), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(14.0), if selected { ACCENT } else { MUTED });
+        }
+        Glyph::Shell(path) => app.icons.paint(p, ir, path, true, true),
+    }
+    let tr = Rect::from_min_max(rect.left_top() + vec2(38.0, 0.0), rect.right_bottom() - vec2(6.0, 0.0));
+    let col = if selected { Color32::WHITE } else { TEXT };
+    let g = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(13.0), col);
+    ui.painter().with_clip_rect(tr).galley(egui::pos2(tr.left(), rect.center().y - g.size().y / 2.0), g, col);
+    r
+}
+
+fn folder_menu(r: &egui::Response, app: &mut App, path: &str, pinned: bool) -> Option<explorer::Act> {
+    let mut out = None;
+    r.context_menu(|ui| {
+        ui.set_min_width(190.0);
+        if ui.button(format!("{}   Open in new tab", icon::ADD)).clicked() {
+            out = Some(explorer::Act::NewTab(path.to_string()));
+            ui.close();
+        }
+        if pinned && ui.button(format!("{}   Unpin from sidebar", icon::UNPIN)).clicked() {
+            out = Some(explorer::Act::Unpin(path.to_string()));
+            ui.close();
+        }
+        if ui.button(format!("{}   Open in Terminal", icon::TERMINAL)).clicked() {
+            out = Some(explorer::Act::Terminal(path.to_string()));
+            ui.close();
+        }
+        if ui.button(format!("{}   Properties", icon::INFO)).clicked() {
+            out = Some(explorer::Act::Properties(path.to_string()));
+            ui.close();
+        }
+    });
+    let _ = app;
+    out
+}
+
+/// The sidebar: Home, pinned folders, drives, the backup pages, tools and
+/// settings.
+pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
+    egui::Panel::left("sidebar")
+        .resizable(true)
+        .default_size(230.0)
+        .size_range(180.0..=380.0)
+        .frame(egui::Frame::new().fill(NAV).inner_margin(egui::Margin { left: 8, right: 8, top: 4, bottom: 10 }))
+        .show(ui, |ui| {
+            let here = current(app);
+            let mut acts: Vec<explorer::Act> = Vec::new();
+            let bottom = 120.0;
+            egui::ScrollArea::vertical()
+                .max_height(ui.available_height() - bottom)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    if side_item(ui, app, here == Place::Page(Tab::Home), Glyph::Font(icon::HOME), "Home").clicked() {
+                        go(app, Place::Page(Tab::Home));
+                    }
+                    if section_head(ui, app, "pinned", "Pinned") {
+                        let known: Vec<(String, String)> = app.known.clone();
+                        let pins = app.settings.pins.clone();
+                        for (name, path, pinned) in known
+                            .into_iter()
+                            .map(|(n, p)| (n, p, false))
+                            .chain(pins.into_iter().map(|p| (folder_title(&p), p, true)))
+                        {
+                            let sel = here == Place::Folder(path.clone());
+                            let r = side_item(ui, app, sel, Glyph::Shell(&path), &name).on_hover_text(&path);
+                            if r.clicked() {
+                                go(app, Place::Folder(path.clone()));
+                            }
+                            if r.middle_clicked() {
+                                acts.push(explorer::Act::NewTab(path.clone()));
+                            }
+                            if let Some(a) = folder_menu(&r, app, &path, pinned) {
+                                acts.push(a);
+                            }
+                        }
+                    }
+                    if section_head(ui, app, "drives", "Drives") {
+                        let ds = app.drives.clone();
+                        for d in ds.iter().filter(|d| d.total.is_some()) {
+                            let name = folder_title(&d.root);
+                            let sel = here == Place::Folder(d.root.clone());
+                            let free = match (d.free, d.total) {
+                                (Some(f), Some(t)) => format!("{} free of {}", human_bytes(f), human_bytes(t)),
+                                _ => String::new(),
+                            };
+                            let r = side_item(ui, app, sel, Glyph::Shell(&d.root), &name).on_hover_text(free);
+                            if let (Some(f), Some(t)) = (d.free, d.total)
+                                && t > 0
+                            {
+                                let used = 1.0 - f as f32 / t as f32;
+                                let bar = Rect::from_min_size(r.rect.left_bottom() + vec2(38.0, -5.0), vec2((r.rect.width() - 50.0) * used, 2.0));
+                                let full = Rect::from_min_size(bar.min, vec2(r.rect.width() - 50.0, 2.0));
+                                ui.painter().rect_filled(full, 1, BORDER);
+                                ui.painter().rect_filled(bar, 1, if used > 0.9 { style::RED } else { ACCENT.gamma_multiply(0.8) });
+                            }
+                            if r.clicked() {
+                                go(app, Place::Folder(d.root.clone()));
+                            }
+                            if r.middle_clicked() {
+                                acts.push(explorer::Act::NewTab(d.root.clone()));
+                            }
+                            if let Some(a) = folder_menu(&r, app, &d.root, false) {
+                                acts.push(a);
+                            }
+                        }
+                    }
+                    for (key, title, pages) in [("backup", "Backup", &BACKUP_PAGES[..]), ("tools", "Tools", &TOOL_PAGES[..])] {
+                        if section_head(ui, app, key, title) {
+                            for (t, ic, name) in pages {
+                                let r = side_item(ui, app, here == Place::Page(*t), Glyph::Font(ic), name);
+                                if r.clicked() {
+                                    go(app, Place::Page(*t));
+                                }
+                                if r.middle_clicked() {
+                                    new(app, Place::Page(*t), true);
+                                }
+                            }
+                        }
+                    }
+                });
+            ui.add_space((ui.available_height() - bottom).max(0.0));
+            ui.separator();
+            if side_item(ui, app, here == Place::Page(Tab::Settings), Glyph::Font(icon::SETTINGS), "Settings").clicked() {
+                go(app, Place::Page(Tab::Settings));
+            }
+            ui.add_space(4.0);
+            app.scheduler_card(ui);
+            for a in acts {
+                match explorer::apply(app, ctx, a) {
+                    Ok(Some(m)) => app.toast(m, true),
+                    Ok(None) => {}
+                    Err(e) => app.toast(e, false),
+                }
+            }
+        });
+}
+
+fn card_click(ui: &mut egui::Ui, size: egui::Vec2, add: impl FnOnce(&mut egui::Ui, Rect)) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+    ui.painter().rect(rect, 8, if r.hovered() { HOVER } else { style::SURFACE }, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+    add(ui, rect);
+    r
+}
+
+/// The Home page: pinned folders, drives and how the backups are doing.
+pub fn home(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let mut acts = Vec::new();
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(6.0);
+        ui.label(RichText::new("Quick access").size(15.0).family(style::semibold()));
+        ui.add_space(6.0);
+        let mut folders: Vec<(String, String)> = app.known.clone();
+        folders.extend(app.settings.pins.iter().map(|p| (folder_title(p), p.clone())));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+            for (name, path) in &folders {
+                let r = card_click(ui, vec2(210.0, 62.0), |ui, rect| {
+                    let ir = Rect::from_center_size(rect.left_center() + vec2(26.0, 0.0), vec2(16.0, 16.0));
+                    app.icons.paint(ui.painter(), ir.expand(4.0), path, true, true);
+                    ui.painter().text(rect.left_center() + vec2(50.0, -8.0), egui::Align2::LEFT_CENTER, name, egui::FontId::new(13.0, style::semibold()), TEXT);
+                    let short = if path.chars().count() > 26 { format!("...{}", path.chars().rev().take(23).collect::<Vec<_>>().into_iter().rev().collect::<String>()) } else { path.clone() };
+                    ui.painter().text(rect.left_center() + vec2(50.0, 10.0), egui::Align2::LEFT_CENTER, short, egui::FontId::proportional(11.0), MUTED);
+                });
+                if r.clicked() {
+                    acts.push(explorer::Act::Open(vec![path.clone()]));
+                }
+                if r.middle_clicked() {
+                    acts.push(explorer::Act::NewTab(path.clone()));
+                }
+                r.on_hover_text(path);
+            }
+        });
+        ui.add_space(18.0);
+        ui.label(RichText::new("Drives").size(15.0).family(style::semibold()));
+        ui.add_space(6.0);
+        let ds: Vec<drives::Drive> = app.drives.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+            for d in ds.iter().filter(|d| d.total.is_some()) {
+                let r = card_click(ui, vec2(270.0, 78.0), |ui, rect| {
+                    let ir = Rect::from_center_size(rect.left_top() + vec2(26.0, 26.0), vec2(20.0, 20.0));
+                    app.icons.paint(ui.painter(), ir, &d.root, true, true);
+                    ui.painter().text(rect.left_top() + vec2(50.0, 18.0), egui::Align2::LEFT_CENTER, folder_title(&d.root), egui::FontId::new(13.0, style::semibold()), TEXT);
+                    if let (Some(f), Some(t)) = (d.free, d.total) {
+                        let used = if t > 0 { 1.0 - f as f32 / t as f32 } else { 0.0 };
+                        let bar = Rect::from_min_size(rect.left_top() + vec2(50.0, 34.0), vec2(rect.width() - 66.0, 6.0));
+                        ui.painter().rect_filled(bar, 3, BORDER);
+                        ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * used, 6.0)), 3, if used > 0.9 { style::RED } else { ACCENT });
+                        ui.painter().text(rect.left_top() + vec2(50.0, 56.0), egui::Align2::LEFT_CENTER, format!("{} free of {}", human_bytes(f), human_bytes(t)), egui::FontId::proportional(11.0), MUTED);
+                    }
+                });
+                if r.clicked() {
+                    acts.push(explorer::Act::Open(vec![d.root.clone()]));
+                }
+                if r.middle_clicked() {
+                    acts.push(explorer::Act::NewTab(d.root.clone()));
+                }
+            }
+        });
+        ui.add_space(18.0);
+        ui.label(RichText::new("Backups").size(15.0).family(style::semibold()));
+        ui.add_space(6.0);
+        let now = now_secs();
+        let jobs: Vec<_> = app.cfg.jobs.iter().filter(|j| j.enabled).collect();
+        let r = card_click(ui, vec2(550.0, 70.0), |ui, rect| {
+            let healths: Vec<_> = jobs.iter().map(|j| job_health(j, &app.state, now)).collect();
+            let red = healths.iter().filter(|h| h.0 == style::RED).count();
+            let amber = healths.iter().filter(|h| h.0 == style::AMBER).count();
+            let (c, ic, text) = if jobs.is_empty() {
+                (MUTED, icon::INFO, "No backups set up yet".to_string())
+            } else if red > 0 {
+                (style::RED, icon::ERROR, format!("{red} of {} backups failed", jobs.len()))
+            } else if amber > 0 {
+                (style::AMBER, icon::WARNING, format!("{amber} of {} backups need a look", jobs.len()))
+            } else {
+                (style::GREEN, icon::DONE, format!("All {} backups OK", jobs.len()))
+            };
+            ui.painter().text(rect.left_center() + vec2(26.0, 0.0), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(22.0), c);
+            ui.painter().text(rect.left_center() + vec2(52.0, -9.0), egui::Align2::LEFT_CENTER, text, egui::FontId::new(14.0, style::semibold()), TEXT);
+            let newest = app.state.last_ok.values().map(|r| r.finished).max();
+            let sub = match newest {
+                Some(t) => format!("Last backup {}", btu_core::time::ago(t, now)),
+                None => "Open Backups to set one up".into(),
+            };
+            ui.painter().text(rect.left_center() + vec2(52.0, 11.0), egui::Align2::LEFT_CENTER, sub, egui::FontId::proportional(11.5), MUTED);
+        });
+        if r.clicked() {
+            go(app, Place::Page(Tab::Dashboard));
+        }
+    });
+    for a in acts {
+        match explorer::apply(app, ctx, a) {
+            Ok(Some(m)) => app.toast(m, true),
+            Ok(None) => {}
+            Err(e) => app.toast(e, false),
+        }
+    }
+}
+
+/// The standard folders for the sidebar, in order.
+pub fn known_folders() -> Vec<(String, String)> {
+    btu_shell::com_init();
+    Known::PINNED
+        .iter()
+        .filter_map(|k| k.path().filter(|p| Path::new(p).is_dir()).map(|p| (k.name().to_string(), p)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breadcrumbs_from_the_drive_down() {
+        let c = crumbs("C:\\Users\\me");
+        let paths: Vec<_> = c.iter().map(|x| x.1.as_str()).collect();
+        assert_eq!(paths, ["C:\\", "C:\\Users", "C:\\Users\\me"]);
+        assert_eq!(c[2].0, "me");
+    }
+
+    #[test]
+    fn environment_variables_expand() {
+        let home = std::env::var("USERPROFILE").unwrap();
+        assert_eq!(expand_env("%USERPROFILE%\\x"), format!("{home}\\x"));
+        assert_eq!(expand_env("%NOPE_NOT_SET%"), "%NOPE_NOT_SET%");
+    }
+}
