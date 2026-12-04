@@ -37,6 +37,11 @@ pub struct CleanPrefs {
     /// Kinds of junk ticked (true) or not (false) by hand. Without a
     /// choice every kind is ticked after a look but the recycle bin.
     pub ticks: std::collections::BTreeMap<String, bool>,
+    /// File types (ids of `btu_clean::FILE_TYPES`) not looked for, so a new
+    /// type starts turned on.
+    pub types_off: Vec<String>,
+    /// More file name patterns to look for everywhere (`*.xyz`).
+    pub types_extra: Vec<String>,
 }
 
 impl Default for Settings {

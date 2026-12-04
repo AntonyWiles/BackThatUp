@@ -5,7 +5,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use btu_clean::{Options, Outcome, Preview, Report, apply, display, drive_of, known_rules, now_filetime};
+use btu_clean::{
+    FILE_TYPES, Options, Outcome, Preview, Report, apply, check_type_pattern, display, drive_of, known_rules,
+    known_rules_with, now_filetime, type_patterns,
+};
 use btu_scan::drives::DriveKind;
 use btu_scan::human_bytes;
 use egui::{self, Align2, Color32, FontId, Margin, RichText, Sense, Stroke};
@@ -90,6 +93,9 @@ pub struct View {
     /// look is being made on.
     scanned: Vec<char>,
     scanning: Vec<char>,
+    /// The file type patterns the last look and the running one took.
+    scanned_types: Vec<String>,
+    scanning_types: Vec<String>,
     /// Kinds of junk ticked for deletion.
     pub selected: HashSet<String>,
     /// The "are you sure" question is showing.
@@ -123,6 +129,8 @@ pub struct View {
     res_key: Option<(Option<Outcome>, String, u64)>,
     /// The "never delete" field while it is being typed in.
     skip_text: Option<String>,
+    /// The "also these types" field while it is being typed in.
+    types_text: Option<String>,
 }
 
 impl View {
@@ -144,6 +152,7 @@ impl View {
     /// A new look: pick from it with `opts`, ticks fresh from the saved ones.
     pub fn set_preview(&mut self, raw: Preview, opts: &Options) {
         self.scanned = std::mem::take(&mut self.scanning);
+        self.scanned_types = std::mem::take(&mut self.scanning_types);
         self.raw = Some(raw);
         self.preview = None;
         self.refilter(opts);
@@ -379,11 +388,13 @@ pub fn start_scan(app: &mut App, ctx: &egui::Context, drives: Option<Vec<char>>)
     if opts.drives.is_empty() {
         return Err("pick at least one drive to look on".into());
     }
+    let types = type_patterns(&prefs.types_off, &prefs.types_extra);
     app.clean.scanning = opts.drives.clone();
+    app.clean.scanning_types = types.clone();
     app.clean.report = None;
     app.spawn(ctx, "Looking for junk", None, move |set, cancel| {
         Done::CleanPreview(Box::new(btu_clean::preview_with(
-            &known_rules(),
+            &known_rules_with(&types),
             &opts,
             &mut |m| set(m),
             cancel,
@@ -687,6 +698,69 @@ fn options_card(app: &mut App, ui: &mut egui::Ui) {
                 app.clean.skip_text = None;
             }
         });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_sized([150.0, 26.0], egui::Label::new(RichText::new("File types to look for").color(MUTED)))
+                .on_hover_text("Looked for everywhere on the drives, Windows, program and app-data folders too (\"Files by type, everywhere\" below)");
+            for t in &FILE_TYPES {
+                let on = !prefs.types_off.iter().any(|x| x == t.id);
+                let text = format!("{}  ({})", t.name, t.patterns[0]);
+                let c = style::chip(ui, &text, on, ACCENT, false, false);
+                if let Some(r) = &c.response {
+                    r.clone().on_hover_text(t.about);
+                }
+                if c.clicked {
+                    if on {
+                        prefs.types_off.push(t.id.to_string());
+                    } else {
+                        prefs.types_off.retain(|x| x != t.id);
+                    }
+                    changed = true;
+                }
+            }
+            ui.add_space(6.0);
+            if ui.small_button("All").clicked() {
+                prefs.types_off.clear();
+                changed = true;
+            }
+            if ui.small_button("None").clicked() {
+                prefs.types_off = FILE_TYPES.iter().map(|t| t.id.to_string()).collect();
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_sized([150.0, 22.0], egui::Label::new(RichText::new("Also these types").color(MUTED)));
+            let text = app.clean.types_text.get_or_insert_with(|| prefs.types_extra.join(", "));
+            let r = ui
+                .add(egui::TextEdit::singleline(text).desired_width(280.0))
+                .on_hover_text("More file types to look for everywhere, separated by commas: an extension or a name pattern (pdb, *.cache, crash*.txt)");
+            if r.changed() {
+                prefs.types_extra = text
+                    .split([',', ';'])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                changed = true;
+            }
+            if r.lost_focus() {
+                app.clean.types_text = None;
+            }
+            for e in &prefs.types_extra {
+                if let Err(why) = check_type_pattern(e) {
+                    ui.label(RichText::new(style::label(icon::WARNING, &why)).color(AMBER).size(12.5));
+                }
+            }
+        });
+        if app.clean.raw.is_some()
+            && type_patterns(&prefs.types_off, &prefs.types_extra) != app.clean.scanned_types
+        {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(style::label(icon::INFO, "The file types changed since the last look: look again to use them"))
+                    .color(AMBER)
+                    .size(12.5),
+            );
+        }
         // Ages, sizes and names apply at once; only a drive the last look
         // didn't cover needs a new one.
         let missing: Vec<String> = options(app, &prefs)

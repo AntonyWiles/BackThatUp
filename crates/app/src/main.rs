@@ -212,6 +212,11 @@ CLEAN UP:
                                     largest files; --drives looks only on those drives;
                                     --min-size leaves smaller files; --skip leaves
                                     files whose name matches (*.iso)
+          [--types ID,ID] [--also PATTERN]...
+                                    The file-types rule looks everywhere (Windows,
+                                    programs, app data too) for: log, etl, evtx, bak,
+                                    dmp, tmp (all unless --types names some, or none);
+                                    --also adds more (pdb, *.cache)
     clean ... --delete [--yes]      Then delete what was shown. Files in use or changed
                                     since the preview are left alone
     clean --list                    The rules and the folders each one looks in
@@ -379,7 +384,7 @@ fn main() -> ExitCode {
         "service" => cmd_service(&store, rest),
         "clean" => Args::parse(
             rest,
-            &["--only", "--min-age", "--top", "--drives", "--min-size", "--skip"],
+            &["--only", "--min-age", "--top", "--drives", "--min-size", "--skip", "--types", "--also"],
             &["--delete", "--yes", "--list"],
         )
         .and_then(|a| cmd_clean(&a)),
@@ -1384,9 +1389,34 @@ fn cmd_clean(a: &Args) -> Result<(), String> {
     a.positional(
         0,
         0,
-        "clean [--only ID,ID] [--min-age HOURS] [--top N] [--drives C,D] [--min-size SIZE] [--skip PATTERN] [--delete [--yes]]",
+        "clean [--only ID,ID] [--min-age HOURS] [--top N] [--drives C,D] [--min-size SIZE] [--skip PATTERN] [--types ID,ID] [--also PATTERN] [--delete [--yes]]",
     )?;
-    let mut rules = btu_clean::known_rules();
+    // The file types the "file-types" rule looks for: all, or the ones named.
+    let mut types_off: Vec<String> = Vec::new();
+    let named: Vec<String> = a
+        .opts_all("--types")
+        .flat_map(|v| v.split([',', ' ']))
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !named.is_empty() {
+        for n in &named {
+            if n != "none" && !btu_clean::FILE_TYPES.iter().any(|t| t.id == n) {
+                let ids: Vec<&str> = btu_clean::FILE_TYPES.iter().map(|t| t.id).collect();
+                return Err(format!("no file type '{n}' (there are: {}, or none)", ids.join(", ")));
+            }
+        }
+        types_off = btu_clean::FILE_TYPES
+            .iter()
+            .filter(|t| !named.iter().any(|n| n == t.id))
+            .map(|t| t.id.to_string())
+            .collect();
+    }
+    let also: Vec<String> = a.opts_all("--also").flat_map(|v| v.split(',')).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    for p in &also {
+        btu_clean::check_type_pattern(p).map_err(|e| format!("--also {e}"))?;
+    }
+    let mut rules = btu_clean::known_rules_with(&btu_clean::type_patterns(&types_off, &also));
     if a.flag("--list") {
         for r in &rules {
             println!("{:<21} {}  ({})", r.id, r.name, r.about);

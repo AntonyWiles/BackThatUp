@@ -17,6 +17,11 @@
 //! - The "anywhere" rule walks whole drives, but only takes a short list of
 //!   well-known junk names, never goes into system, program or app-data
 //!   folders, and never into a BackThatUp backup.
+//! - The "file types" rule walks whole drives for the types picked before
+//!   the look (logs, backups, dumps...), Windows, program and app-data
+//!   folders too. It never goes into the registry, the component store,
+//!   installer caches or backups, and leaves alone every folder that holds
+//!   a database whose `.log` files are its journal (LevelDB, ESE, CLFS).
 //!
 //! A look is two steps: [`scan`] finds every candidate file once (slow, every
 //! drive at the same time), then [`apply`] picks from it by age, size, names
@@ -62,6 +67,10 @@ pub struct Location {
     /// A whole drive: allowed at the drive root, but only with `names`, and
     /// the walk skips system, program and app-data folders and backups.
     pub anywhere: bool,
+    /// With `anywhere`: go into system, program and app-data folders too,
+    /// skipping only the few that must never be touched ([`SYSTEM_SKIP`])
+    /// and folders holding a database journal.
+    pub system: bool,
 }
 
 impl Location {
@@ -72,6 +81,7 @@ impl Location {
             skip: Vec::new(),
             recurse: true,
             anywhere: false,
+            system: false,
         }
     }
 
@@ -179,9 +189,109 @@ pub const STRAY_NAMES: [&str; 10] = [
     "*.part",
 ];
 
-/// The cleanup rules for this machine. These are the only places cleanup
-/// ever deletes from.
+/// A kind of file the "file types" rule can look for everywhere.
+pub struct FileType {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub patterns: &'static [&'static str],
+    pub about: &'static str,
+}
+
+/// The file types to pick from before a look. Each is looked for unless
+/// turned off.
+pub const FILE_TYPES: [FileType; 6] = [
+    FileType {
+        id: "log",
+        name: "Log files",
+        patterns: &["*.log", "*.log.?", "*.log.old", "*.log.bak"],
+        about: "*.log written by apps, games, drivers and Windows",
+    },
+    FileType {
+        id: "etl",
+        name: "Trace logs",
+        patterns: &["*.etl"],
+        about: "*.etl event traces (Windows, Defender, Teams, drivers); running ones are in use and kept",
+    },
+    FileType {
+        id: "evtx",
+        name: "Event logs",
+        patterns: &["*.evtx"],
+        about: "*.evtx: Event Viewer history; the logs Windows is writing are in use and kept",
+    },
+    FileType {
+        id: "bak",
+        name: "Backup copies",
+        patterns: &["*.bak", "*.old", "*.bak?"],
+        about: "*.bak and *.old copies apps and installers leave (auto saves too: look before you tick)",
+    },
+    FileType {
+        id: "dmp",
+        name: "Crash dumps",
+        patterns: &["*.dmp", "*.mdmp", "*.hdmp"],
+        about: "*.dmp memory dumps written when something crashed",
+    },
+    FileType {
+        id: "tmp",
+        name: "Temporary files",
+        patterns: &["*.tmp", "*.temp", "~*.tmp"],
+        about: "*.tmp and *.temp files left behind",
+    },
+];
+
+/// File extensions never to look for by type, whatever is typed: Windows
+/// and programs need them.
+const NEVER_TYPES: [&str; 20] = [
+    "exe", "dll", "sys", "drv", "efi", "msi", "msp", "mui", "cat", "inf", "ini", "dat", "reg", "lnk", "cpl", "ocx",
+    "com", "bat", "cmd", "ps1",
+];
+
+/// Check one typed file pattern (`*.xyz`, `name.ext`): lowercase it, or say
+/// why it can't be used.
+pub fn check_type_pattern(p: &str) -> Result<String, String> {
+    let p = p.trim().to_lowercase();
+    let p = if !p.contains(['*', '?', '.']) { format!("*.{p}") } else { p };
+    let p = if p.starts_with('.') { format!("*{p}") } else { p };
+    if p.contains(['\\', '/', ':']) {
+        return Err(format!("'{p}': a file name pattern, not a path"));
+    }
+    let ext = p.rsplit('.').next().unwrap_or("");
+    if !p.contains('.') || ext.is_empty() || ext.chars().all(|c| c == '*' || c == '?') {
+        return Err(format!("'{p}': needs a real extension, such as *.log"));
+    }
+    if NEVER_TYPES.contains(&ext) {
+        return Err(format!("'{p}': Windows and programs need .{ext} files, never looked for"));
+    }
+    Ok(p)
+}
+
+/// The name patterns for the picked file types: every type but the ones in
+/// `off`, and the extra patterns (bad ones are dropped).
+pub fn type_patterns(off: &[String], extra: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in &FILE_TYPES {
+        if !off.iter().any(|o| o.eq_ignore_ascii_case(t.id)) {
+            out.extend(t.patterns.iter().map(|p| p.to_string()));
+        }
+    }
+    for e in extra {
+        if let Ok(p) = check_type_pattern(e)
+            && !out.contains(&p)
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The cleanup rules for this machine, looking for every file type. These
+/// are the only places cleanup ever deletes from.
 pub fn known_rules() -> Vec<Rule> {
+    known_rules_with(&type_patterns(&[], &[]))
+}
+
+/// [`known_rules`], with the "file types" rule taking these name patterns
+/// (see [`type_patterns`]). Empty: that rule finds nothing.
+pub fn known_rules_with(types: &[String]) -> Vec<Rule> {
     let drives = local_drives();
     let drive = env_path("SystemDrive").unwrap_or_else(|| PathBuf::from("C:"));
     let drive_root = {
@@ -415,6 +525,32 @@ pub fn known_rules() -> Vec<Rule> {
     stray.remove_empty_dirs = false;
     stray.ticked = false;
 
+    let types: Vec<String> = types.iter().filter_map(|t| check_type_pattern(t).ok()).collect();
+    let mut by_type = rule(
+        "file-types",
+        "Files by type, everywhere",
+        "The file types picked above (logs, trace and event logs, backup copies, dumps, temp files), anywhere \
+         on the drives: Windows, program and app-data folders too, but never the registry, component store, \
+         installer caches, databases or backups; look before you tick",
+        if types.is_empty() {
+            Vec::new()
+        } else {
+            drives
+                .iter()
+                .map(|d| {
+                    let mut l = Location::new(d.clone());
+                    l.names = types.clone();
+                    l.anywhere = true;
+                    l.system = true;
+                    l
+                })
+                .collect()
+        },
+        24 * 7,
+    );
+    by_type.remove_empty_dirs = false;
+    by_type.ticked = false;
+
     let mut upgrade = rule(
         "upgrade-leftovers",
         "Windows upgrade leftovers",
@@ -509,6 +645,7 @@ pub fn known_rules() -> Vec<Rule> {
         upgrade,
         dev,
         stray,
+        by_type,
         bin,
     ]
 }
@@ -794,6 +931,59 @@ const SKIP_TOP: [&str; 8] = [
     "intel",
 ];
 
+/// Folder names a whole-drive walk into system folders never goes into.
+const SYSTEM_SKIP_DIRS: [&str; 13] = [
+    "$recycle.bin",
+    "system volume information",
+    ".git",
+    ".svn",
+    ".hg",
+    "node_modules",
+    "windowsapps",
+    "winsxs",
+    "$winreagent",
+    "$sysreset",
+    "$windows.~bt",
+    "config.msi",
+    "windows.old",
+];
+
+/// Folders (from the drive root) a whole-drive walk into system folders
+/// never goes into: the registry, the component store, installer caches,
+/// driver store and WMI's database.
+pub const SYSTEM_SKIP: [&str; 13] = [
+    "windows\\system32\\config",
+    "windows\\syswow64\\config",
+    "windows\\system32\\sru",
+    "windows\\system32\\wbem\\repository",
+    "windows\\system32\\driverstore",
+    "windows\\system32\\catroot",
+    "windows\\system32\\catroot2",
+    "windows\\installer",
+    "windows\\servicing",
+    "windows\\winsxs",
+    "windows\\csc",
+    "windows\\ntds",
+    "windows\\security\\database",
+];
+
+/// Names never taken by a walk into system folders, whatever the types:
+/// registry hive journals.
+const SYSTEM_SKIP_NAMES: [&str; 3] = ["ntuser*", "usrclass*", "*.dat.log*"];
+
+/// Does this folder listing hold a database whose `.log` files are its
+/// journal (LevelDB, RocksDB, ESE, CLFS, the registry, Kafka)? Its files are
+/// then never taken.
+fn is_database(names: &[(String, bool)]) -> bool {
+    // LevelDB also writes `LOG`, `LOG.old` and `LOCK` (no `CURRENT` in a
+    // half-made one).
+    const MARKS: [&str; 15] = [
+        "current", "log", "log.old", "lock", "manifest-*", "*.ldb", "*.sst", "*.chk", "*.edb", "*.jrs", "*.jfm", "*.blf", "*.regtrans-ms",
+        "*.mdb", "*.timeindex",
+    ];
+    names.iter().any(|(n, dir)| !dir && MARKS.iter().any(|m| glob(m, n)))
+}
+
 /// One folder to walk.
 struct Job<'a> {
     group: usize,
@@ -839,6 +1029,7 @@ fn walk(job: &Job, never: &[String], cancel: &AtomicBool, looked: &std::sync::at
             }
         }
         looked.fetch_add(entries.len() as u64 + 1, Ordering::Relaxed);
+        let mut take_files = true;
         if loc.anywhere {
             let names: Vec<(String, bool)> = entries
                 .iter()
@@ -847,6 +1038,7 @@ fn walk(job: &Job, never: &[String], cancel: &AtomicBool, looked: &std::sync::at
             if is_backup(&names) {
                 continue;
             }
+            take_files = !(loc.system && is_database(&names));
         }
         for (e, md) in entries {
             if is_reparse(&md) {
@@ -859,10 +1051,21 @@ fn walk(job: &Job, never: &[String], cancel: &AtomicBool, looked: &std::sync::at
                 if !loc.recurse {
                     continue;
                 }
+                if loc.anywhere && never.iter().any(|n| key(&path) == *n) {
+                    continue;
+                }
                 if loc.anywhere
-                    && (SKIP_DIRS.contains(&name.as_str())
-                        || (depth == 0 && SKIP_TOP.contains(&name.as_str()))
-                        || never.iter().any(|n| key(&path) == *n))
+                    && !loc.system
+                    && (SKIP_DIRS.contains(&name.as_str()) || (depth == 0 && SKIP_TOP.contains(&name.as_str())))
+                {
+                    continue;
+                }
+                if loc.system && SYSTEM_SKIP_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                if loc.system
+                    && let Ok(rel) = path.strip_prefix(&job.root)
+                    && SYSTEM_SKIP.contains(&key(rel).as_str())
                 {
                     continue;
                 }
@@ -872,7 +1075,13 @@ fn walk(job: &Job, never: &[String], cancel: &AtomicBool, looked: &std::sync::at
                 stack.push((path, depth + 1));
                 continue;
             }
+            if !take_files {
+                continue;
+            }
             if !loc.names.is_empty() && !loc.names.iter().any(|p| glob(p, &name)) {
+                continue;
+            }
+            if loc.system && SYSTEM_SKIP_NAMES.iter().any(|p| glob(p, &name)) {
                 continue;
             }
             if loc.skip.iter().any(|p| glob(p, &name)) {

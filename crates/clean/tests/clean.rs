@@ -20,6 +20,7 @@ fn loc(p: &Path) -> Location {
         skip: Vec::new(),
         recurse: true,
         anywhere: false,
+        system: false,
     }
 }
 
@@ -189,6 +190,7 @@ fn names_skip_flat_and_age() {
         skip: vec!["desktop.ini".into()],
         recurse: false,
         anywhere: false,
+        system: false,
     };
     let p = scan(&[rule("t", vec![l.clone()], 0)]);
     let names: Vec<String> = p.groups[0]
@@ -369,5 +371,70 @@ fn whole_drive_walk_takes_only_junk_names_and_skips_system_and_backups() {
         ["Thumbs.db", "a.tmp", "deep/er/.DS_Store", "deep/movie.mkv.part", "deep/windows/x.tmp", "~$report.docx"]
     );
     assert!(g.dirs.is_empty(), "never folders");
+    fs::remove_dir_all(&b).unwrap();
+}
+
+#[test]
+fn file_types_walk_goes_into_system_folders_but_never_databases_or_the_registry() {
+    let b = base("types");
+    for f in [
+        "Windows/System32/PktMon.etl",
+        "Windows/System32/winevt/Logs/Old.evtx",
+        "Windows/System32/config/SYSTEM.log",
+        "Windows/WinSxS/x.log",
+        "Program Files/Adobe/Photoshop.exe.bak",
+        "Program Files/Adobe/Photoshop.exe",
+        "Users/me/AppData/Local/Corsair/Logs/a.log",
+        "Users/me/AppData/Local/Chrome/leveldb/000003.log",
+        "Users/me/AppData/Local/Chrome/leveldb/CURRENT",
+        "Users/me/AppData/Local/Steam/half.leveldb/000003.log",
+        "Users/me/AppData/Local/Steam/half.leveldb/LOG",
+        "Users/me/AppData/Local/Microsoft/Windows/WebCache/V01.log",
+        "Users/me/AppData/Local/Microsoft/Windows/WebCache/V01.chk",
+        "Users/me/NTUSER.DAT.LOG",
+        "Users/me/Documents/song.bak",
+        "Users/me/Documents/song.cpr",
+        "$Recycle.Bin/S-1/x.log",
+        "proj/.git/x.log",
+        "backup/config",
+        "backup/chunks/x.log",
+        "backup/snapshots/y.log",
+    ] {
+        write(&b.join(f), 3);
+    }
+    let mut l = loc(&b);
+    l.names = btu_clean::type_patterns(&[], &[]);
+    l.anywhere = true;
+    l.system = true;
+    let mut r = rule("file-types", vec![l], 0);
+    r.remove_empty_dirs = false;
+    let p = scan(&[r]);
+    let g = &p.groups[0];
+    assert!(g.refused.is_empty(), "{:?}", g.refused);
+    let mut got: Vec<String> = g
+        .files
+        .iter()
+        .map(|i| i.path.strip_prefix(&g.roots[0]).unwrap().to_string_lossy().replace('\\', "/"))
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "Program Files/Adobe/Photoshop.exe.bak",
+            "Users/me/AppData/Local/Corsair/Logs/a.log",
+            "Users/me/Documents/song.bak",
+            "Windows/System32/PktMon.etl",
+            "Windows/System32/winevt/Logs/Old.evtx",
+        ]
+    );
+    // Turning types off leaves them out.
+    let off = btu_clean::type_patterns(&["log".into(), "evtx".into()], &["*.cpr".into(), "*.exe".into()]);
+    assert!(!off.iter().any(|p| p == "*.log" || p == "*.evtx"));
+    assert!(off.iter().any(|p| p == "*.cpr"));
+    assert!(!off.iter().any(|p| p == "*.exe"), "never programs");
+    assert!(btu_clean::check_type_pattern("*").is_err());
+    assert!(btu_clean::check_type_pattern("*.*").is_err());
+    assert_eq!(btu_clean::check_type_pattern("PDB").unwrap(), "*.pdb");
+    assert_eq!(btu_clean::check_type_pattern(".dmp").unwrap(), "*.dmp");
     fs::remove_dir_all(&b).unwrap();
 }
