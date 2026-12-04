@@ -92,6 +92,8 @@ pub mod icon {
     pub const UP_SMALL: &str = "\u{E70E}";
     pub const DOWN_SMALL: &str = "\u{E70D}";
     pub const BACK: &str = "\u{E72B}";
+    pub const SPLIT: &str = "\u{E8A0}";
+    pub const UNSPLIT: &str = "\u{E89F}";
 }
 
 /// Text in the semibold face, for titles.

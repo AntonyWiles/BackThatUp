@@ -29,6 +29,7 @@ mod skip;
 mod skiplist;
 mod soft;
 mod style;
+mod tree;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -213,6 +214,10 @@ pub struct App {
     search_focus: bool,
     /// Sidebar sections folded away.
     collapsed: std::collections::HashSet<&'static str>,
+    /// The sidebar's folder tree.
+    tree: tree::Tree,
+    /// The pane being drawn is the one the keyboard works in.
+    pane_focus: bool,
 }
 
 /// How expensive drawing is, for the control API.
@@ -298,6 +303,8 @@ impl App {
             address_edit: None,
             search_focus: false,
             collapsed: Default::default(),
+            tree: tree::Tree::new(),
+            pane_focus: true,
         };
         app.reload();
         if !recovery {
@@ -762,6 +769,7 @@ impl App {
             recovery::nav(self, ui);
         } else {
             self.icons.frame(&ctx);
+            self.tree.poll();
             explorer::poll_ops(self);
             chrome::keys(self, &ctx);
             chrome::tab_strip(self, ui);
@@ -770,12 +778,48 @@ impl App {
             chrome::sidebar(self, ui, &ctx);
         }
 
-        let frame = match self.tab {
+        let split = !self.recovery && self.tabs[self.cur].panes.len() > 1;
+        let frame = if split {
+            egui::Frame::new().fill(style::BG)
+        } else {
+            self.page_frame(&ctx)
+        };
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            if split {
+                chrome::split_view(self, ui, &ctx);
+            } else {
+                self.page(ui, &ctx);
+            }
+        });
+        explorer::drag_ghost(&ctx);
+        self.running_window(&ctx);
+        self.toast_area(&ctx);
+        // Drops only count on the tab they were made on.
+        self.drops.clear();
+        if let Some(r) = menu::take(&ctx) {
+            match menu::apply(self, &ctx, r) {
+                Ok(m) => self.toast(m, true),
+                Err(e) => self.toast(e, false),
+            }
+        }
+        if !self.recovery {
+            chrome::track(self);
+        }
+    }
+
+    /// The margins and fill around the current page.
+    fn page_frame(&self, ctx: &egui::Context) -> egui::Frame {
+        match self.tab {
             Tab::Files => egui::Frame::new().fill(style::BG),
             Tab::Home => egui::Frame::new().fill(style::BG).inner_margin(Margin::symmetric(24, 12)),
             _ => egui::Frame::central_panel(&ctx.global_style()).fill(style::BG),
-        };
-        egui::CentralPanel::default().frame(frame).show(ui, |ui| match self.tab {
+        }
+    }
+
+    /// The current page's contents.
+    fn page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        match self.tab {
             Tab::Home => chrome::home(self, ui, &ctx),
             Tab::Files => explorer::show(self, ui, &ctx),
             Tab::Dashboard => self.dashboard(ui, &ctx),
@@ -791,19 +835,6 @@ impl App {
             Tab::Settings => prefs::show(self, ui, &ctx),
             Tab::Drives => recovery::show(self, ui, &ctx),
             Tab::Disks => disks::show(self, ui, &ctx),
-        });
-        self.running_window(&ctx);
-        self.toast_area(&ctx);
-        // Drops only count on the tab they were made on.
-        self.drops.clear();
-        if let Some(r) = menu::take(&ctx) {
-            match menu::apply(self, &ctx, r) {
-                Ok(m) => self.toast(m, true),
-                Err(e) => self.toast(e, false),
-            }
-        }
-        if !self.recovery {
-            chrome::track(self);
         }
     }
 

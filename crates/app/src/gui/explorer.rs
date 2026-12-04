@@ -483,9 +483,58 @@ pub enum Act {
     Unpin(String),
     Path(String, PathAct),
     Commander(String),
-    Drop(Vec<String>),
+    /// Files dropped on `folder` (dragged inside the window or from
+    /// another program).
+    DropInto(Vec<String>, String),
+    /// Show a folder in the tab's other pane (splitting the tab if needed).
+    OtherPane(String),
     StartRename,
     Refresh,
+}
+
+/// Files being dragged inside the window.
+pub struct DragFiles(pub Vec<String>);
+
+/// What dropping `paths` on `dest` does, as in Explorer: Ctrl copies,
+/// Shift moves, otherwise move within a drive and copy between drives.
+/// `None` when it would do nothing (dropped where they already are, or a
+/// folder onto itself).
+pub fn drop_op(paths: &[String], dest: &str, m: egui::Modifiers) -> Option<Op> {
+    let low = |p: &str| p.trim_end_matches('\\').to_lowercase();
+    let d = low(dest);
+    if paths.is_empty() || d.is_empty() {
+        return None;
+    }
+    let pointless = paths.iter().all(|p| {
+        let parent = Path::new(p).parent().map(|x| low(&x.to_string_lossy())).unwrap_or_default();
+        parent == d
+    }) || paths.iter().any(|p| d == low(p) || d.starts_with(&format!("{}\\", low(p))));
+    if pointless {
+        return None;
+    }
+    let drive = |p: &str| p.chars().take(2).collect::<String>().to_lowercase();
+    Some(if m.ctrl {
+        Op::Copy
+    } else if m.shift || paths.iter().all(|p| drive(p) == drive(dest)) {
+        Op::Move
+    } else {
+        Op::Copy
+    })
+}
+
+/// While files are dragged: how many, next to the pointer.
+pub fn drag_ghost(ctx: &egui::Context) {
+    let Some(d) = egui::DragAndDrop::payload::<DragFiles>(ctx) else { return };
+    let Some(pos) = ctx.pointer_latest_pos() else { return };
+    let text = match d.0.as_slice() {
+        [one] => Path::new(one).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        many => format!("{} items", many.len()),
+    };
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("drag_ghost")));
+    let g = painter.layout_no_wrap(text, egui::FontId::proportional(12.5), TEXT);
+    let r = Rect::from_min_size(pos + vec2(14.0, 10.0), g.size() + vec2(16.0, 10.0));
+    painter.rect(r, 6, SURFACE, Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
+    painter.galley(r.min + vec2(8.0, 5.0), g, TEXT);
 }
 
 /// A file operation finished on its worker thread.
@@ -522,21 +571,20 @@ pub fn poll_ops(app: &mut App) {
             Ok(Outcome::Aborted) => app.toast(format!("{}: stopped", d.what), false),
             Err(e) => app.toast(format!("{}: {e}", d.what), false),
         }
-        for t in app.tabs.iter_mut() {
-            if !t.ex.dir.is_empty() {
+        for p in app.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
+            if !p.ex.dir.is_empty() {
                 if let Some((dir, name)) = &d.select
-                    && dir.eq_ignore_ascii_case(&t.ex.dir)
+                    && dir.eq_ignore_ascii_case(&p.ex.dir)
                 {
-                    t.ex.select_after = Some((name.to_lowercase(), false));
+                    p.ex.select_after = Some((name.to_lowercase(), false));
                 }
-                t.ex.reload();
+                p.ex.reload();
             }
         }
     }
 }
 
 pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String>, String> {
-    let cur = app.cur;
     match a {
         Act::Open(paths) => {
             let (dirs, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| Path::new(p).is_dir());
@@ -579,17 +627,20 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
             });
             Ok(None)
         }
-        Act::Drop(paths) => {
-            let dir = app.tabs[cur].ex.dir.clone();
-            if dir.is_empty() || paths.is_empty() {
+        Act::DropInto(paths, dir) => {
+            let Some(op) = drop_op(&paths, &dir, ctx.input(|i| i.modifiers)) else {
                 return Ok(None);
-            }
-            // As Explorer: move within a drive, copy between drives.
-            let drive = |p: &str| p.chars().take(2).collect::<String>().to_lowercase();
-            let same = paths.iter().all(|p| drive(p) == drive(&dir));
-            let op = if same { Op::Move } else { Op::Copy };
-            let what = format!("{} {}", if same { "Moving" } else { "Copying" }, count(paths.len(), "item"));
-            file_op(app, ctx, what, None, move || fileop::transfer(op, &paths, &dir));
+            };
+            let what = format!("{} {}", if op == Op::Move { "Moving" } else { "Copying" }, count(paths.len(), "item"));
+            let select = paths
+                .first()
+                .and_then(|p| Path::new(p).file_name())
+                .map(|n| (dir.clone(), n.to_string_lossy().into_owned()));
+            file_op(app, ctx, what, select, move || fileop::transfer(op, &paths, &dir));
+            Ok(None)
+        }
+        Act::OtherPane(dir) => {
+            chrome::show_in_other_pane(app, &dir);
             Ok(None)
         }
         Act::Delete(paths, recycle) => {
@@ -614,7 +665,7 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
                 n += 1;
             }
             std::fs::create_dir(Path::new(&dir).join(&name)).map_err(|e| format!("can't make a folder here: {e}"))?;
-            let v = &mut app.tabs[cur].ex;
+            let v = &mut app.pane_mut().ex;
             v.select_after = Some((name.to_lowercase(), true));
             v.reload();
             Ok(None)
@@ -645,11 +696,11 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
             Ok(None)
         }
         Act::StartRename => {
-            app.tabs[cur].ex.start_rename();
+            app.pane_mut().ex.start_rename();
             Ok(None)
         }
         Act::Refresh => {
-            app.tabs[cur].ex.reload();
+            app.pane_mut().ex.reload();
             Ok(None)
         }
     }
@@ -657,29 +708,29 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
 
 /// The folder view for the current tab.
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
-    let cur = app.cur;
     let prefs = app.settings.explorer;
-    let mut v = std::mem::take(&mut app.tabs[cur].ex);
+    let salt = (app.cur, app.tabs[app.cur].active);
+    let mut v = std::mem::take(&mut app.pane_mut().ex);
     v.poll(ctx, prefs);
     // The Enter or Esc that ends a rename mustn't also act on the list.
     let was_renaming = v.rename.is_some();
     let mut acts = Vec::new();
     let mut new_prefs = prefs;
-    let drops = std::mem::take(&mut app.drops);
-    if !drops.is_empty() {
-        acts.push(Act::Drop(drops));
+    // Files dropped from other programs land in the pane with the keyboard.
+    if app.pane_focus && !app.drops.is_empty() && !v.dir.is_empty() {
+        acts.push(Act::DropInto(std::mem::take(&mut app.drops), v.dir.clone()));
     }
-    command_bar(&v, ui, &mut new_prefs, &mut acts);
-    status_bar(&v, ui);
+    command_bar(&v, ui, &mut new_prefs, &mut acts, salt);
+    status_bar(&v, ui, salt);
     egui::CentralPanel::default()
         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 0)))
         .show(ui, |ui| {
-            list(&mut v, app, ui, &mut acts);
+            list(&mut v, app, ui, &mut acts, salt);
         });
-    if !ctx.egui_wants_keyboard_input() && v.rename.is_none() && !was_renaming {
+    if app.pane_focus && !ctx.egui_wants_keyboard_input() && v.rename.is_none() && !was_renaming {
         keys(&mut v, app, ctx, &mut acts);
     }
-    app.tabs[cur].ex = v;
+    app.pane_mut().ex = v;
     if new_prefs != prefs {
         app.settings.explorer = new_prefs;
         app.save_settings();
@@ -763,8 +814,8 @@ fn bar_button(ui: &mut egui::Ui, enabled: bool, ic: &str, text: &str, hover: &st
     ui.add_enabled(enabled, b).on_hover_text(hover)
 }
 
-fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Act>) {
-    egui::Panel::top("ex_commands")
+fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Act>, salt: (usize, usize)) {
+    egui::Panel::top(("ex_commands", salt))
         .frame(
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(10, 4))
@@ -825,8 +876,8 @@ fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Ac
         });
 }
 
-fn status_bar(v: &View, ui: &mut egui::Ui) {
-    egui::Panel::bottom("ex_status")
+fn status_bar(v: &View, ui: &mut egui::Ui, salt: (usize, usize)) {
+    egui::Panel::bottom(("ex_status", salt))
         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 4)))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -887,7 +938,7 @@ fn header(ui: &mut egui::Ui, v: &View, prefs: Prefs, name_w: f32) -> Option<Col>
     clicked
 }
 
-fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, salt: (usize, usize)) {
     let prefs = app.settings.explorer;
     if let Some(e) = &v.error {
         ui.add_space(30.0);
@@ -955,7 +1006,7 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
             if renaming {
                 let rn = v.rename.as_mut().expect("renaming");
                 let edit_rect = Rect::from_min_size(rect.left_top() + vec2(32.0, 3.0), vec2(name_w - 40.0, ROW_H - 6.0));
-                let id = egui::Id::unique(("ex_rename", &e.path));
+                let id = egui::Id::unique(("ex_rename", &e.path, salt));
                 let resp = ui.put(edit_rect, egui::TextEdit::singleline(&mut rn.text).id(id).margin(vec2(4.0, 2.0)));
                 if !rn.started {
                     rn.started = true;
@@ -1006,6 +1057,25 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
             if r.clicked() {
                 v.click(i, ui.input(|inp| inp.modifiers));
             }
+            if r.drag_started() && !selected {
+                v.set_focus(i, false, false);
+                v.scroll_to_focus = false;
+            }
+            if r.dragged() {
+                let paths = if v.sel.contains(&e.key) { v.selected() } else { vec![e.path.clone()] };
+                r.dnd_set_drag_payload(DragFiles(paths));
+            }
+            if e.dir {
+                let hover = r.dnd_hover_payload::<DragFiles>().is_some_and(|d| !d.0.contains(&e.path));
+                if hover {
+                    ui.painter().rect_stroke(rect.shrink2(vec2(0.0, 1.0)), 4, Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+                }
+                if let Some(d) = r.dnd_release_payload::<DragFiles>()
+                    && !d.0.contains(&e.path)
+                {
+                    acts.push(Act::DropInto(d.0.clone(), e.path.clone()));
+                }
+            }
             if r.secondary_clicked() && !selected {
                 v.set_focus(i, false, false);
                 v.scroll_to_focus = false;
@@ -1021,11 +1091,19 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         }
     });
     v.scroll_y = out.state.clamped_offset().y;
+    // Dropped anywhere else in the list: into this folder.
+    let released_here = ui.input(|i| i.pointer.any_released() && i.pointer.interact_pos().is_some_and(|p| out.inner_rect.contains(p)));
+    if released_here
+        && let Some(d) = egui::DragAndDrop::take_payload::<DragFiles>(ui.ctx())
+        && !v.dir.is_empty()
+    {
+        acts.push(Act::DropInto(d.0.clone(), v.dir.clone()));
+    }
     // The empty space below the rows: click to clear, right-click for the
     // folder's own menu.
     let rest = Rect::from_min_max(egui::pos2(out.inner_rect.left(), out.inner_rect.top() + (n as f32 * ROW_H - out.state.clamped_offset().y).max(0.0)), out.inner_rect.max);
     if rest.height() > 4.0 {
-        let r = ui.interact(rest, egui::Id::unique("ex_background"), Sense::click());
+        let r = ui.interact(rest, egui::Id::unique(("ex_background", salt)), Sense::click());
         if r.clicked() {
             v.sel.clear();
         }
@@ -1052,6 +1130,7 @@ fn item_menu(r: &egui::Response, e: &Entry, sel: Vec<String>, dir: &str, pins: &
         menu_item(ui, acts, icon::OPEN_FOLDER, "Open", Act::Open(sel.clone()));
         if e.dir {
             menu_item(ui, acts, icon::ADD, "Open in new tab", Act::NewTab(e.path.clone()));
+            menu_item(ui, acts, icon::SPLIT, "Open in other pane", Act::OtherPane(e.path.clone()));
         } else {
             menu_item(ui, acts, icon::OPEN_WITH, "Open with...", Act::OpenWith(e.path.clone()));
         }
@@ -1144,6 +1223,19 @@ mod tests {
         assert_eq!(norm_dir("C:\\"), "C:\\");
         assert_eq!(norm_dir("C:\\Users\\"), "C:\\Users");
         assert_eq!(norm_dir("\"D:\\x\""), "D:\\x");
+    }
+
+    #[test]
+    fn drops_follow_explorer_rules() {
+        let none = egui::Modifiers::NONE;
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..none };
+        let f = vec!["C:\\a\\x.txt".to_string()];
+        assert_eq!(drop_op(&f, "C:\\b", none), Some(Op::Move));
+        assert_eq!(drop_op(&f, "D:\\b", none), Some(Op::Copy));
+        assert_eq!(drop_op(&f, "C:\\b", ctrl), Some(Op::Copy));
+        assert_eq!(drop_op(&f, "C:\\a", none), None, "already there");
+        let d = vec!["C:\\a".to_string()];
+        assert_eq!(drop_op(&d, "C:\\a\\sub", none), None, "into itself");
     }
 
     #[test]

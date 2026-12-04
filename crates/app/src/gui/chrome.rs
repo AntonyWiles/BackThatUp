@@ -2,9 +2,11 @@
 //! toolbar with back/forward/up, the address bar and search, the sidebar on
 //! the left, and the Home page.
 //!
-//! Every tab is a place: Home, a folder, or one of the backup pages. Each
-//! tab keeps its own history. `App::tab` is always the current tab's page,
-//! so code that switches pages by setting it keeps working.
+//! Every tab holds one pane, or two side by side, and each pane is a place
+//! (Home, a folder, or one of the backup pages) with its own history.
+//! `App::tab` is always the active pane's page, so code that switches pages
+//! by setting it keeps working. To draw the other pane it is made the
+//! active one for a moment (`split_view`).
 
 use std::path::Path;
 
@@ -18,7 +20,7 @@ use super::{App, Tab, job_health, now_secs};
 
 /// Where a tab is.
 #[derive(Clone, Debug)]
-pub enum Place {
+pub(super) enum Place {
     Page(Tab),
     Folder(String),
 }
@@ -33,25 +35,57 @@ impl PartialEq for Place {
     }
 }
 
-pub struct BTab {
-    pub page: Tab,
+/// One side of a tab.
+pub struct Pane {
+    pub(super) page: Tab,
     pub ex: explorer::View,
     back: Vec<Place>,
     fwd: Vec<Place>,
     last: Option<Place>,
 }
 
+pub struct BTab {
+    /// One pane, or two side by side.
+    pub panes: Vec<Pane>,
+    pub active: usize,
+    /// How much of the width the left pane takes.
+    split: f32,
+}
+
 impl BTab {
-    pub fn new(place: Place) -> BTab {
+    pub(super) fn new(place: Place) -> BTab {
+        BTab {
+            panes: vec![Pane::new(place)],
+            active: 0,
+            split: 0.5,
+        }
+    }
+}
+
+impl App {
+    /// The active pane of the current tab.
+    pub fn pane(&self) -> &Pane {
+        let t = &self.tabs[self.cur];
+        &t.panes[t.active]
+    }
+
+    pub fn pane_mut(&mut self) -> &mut Pane {
+        let t = &mut self.tabs[self.cur];
+        &mut t.panes[t.active]
+    }
+}
+
+impl Pane {
+    pub(super) fn new(place: Place) -> Pane {
         match place {
-            Place::Page(t) => BTab {
+            Place::Page(t) => Pane {
                 page: t,
                 ex: explorer::View::default(),
                 back: Vec::new(),
                 fwd: Vec::new(),
                 last: None,
             },
-            Place::Folder(d) => BTab {
+            Place::Folder(d) => Pane {
                 page: Tab::Files,
                 ex: explorer::View::at(&d),
                 back: Vec::new(),
@@ -91,9 +125,9 @@ fn page_info(t: Tab) -> (&'static str, &'static str, Option<&'static str>) {
     (icon::FOLDER, "Files", None)
 }
 
-pub fn current(app: &App) -> Place {
+pub(super) fn current(app: &App) -> Place {
     if app.tab == Tab::Files {
-        Place::Folder(app.tabs[app.cur].ex.dir.clone())
+        Place::Folder(app.pane().ex.dir.clone())
     } else {
         Place::Page(app.tab)
     }
@@ -104,7 +138,7 @@ fn go(app: &mut App, p: Place) {
         Place::Page(t) => app.tab = t,
         Place::Folder(d) => {
             app.tab = Tab::Files;
-            app.tabs[app.cur].ex.navigate(&d);
+            app.pane_mut().ex.navigate(&d);
         }
     }
 }
@@ -113,7 +147,7 @@ fn go(app: &mut App, p: Place) {
 pub fn track(app: &mut App) {
     let now = current(app);
     let page = app.tab;
-    let t = &mut app.tabs[app.cur];
+    let t = app.pane_mut();
     t.page = page;
     match &t.last {
         Some(l) if *l == now => {}
@@ -132,7 +166,7 @@ pub fn track(app: &mut App) {
 
 pub fn back(app: &mut App) {
     let now = current(app);
-    let t = &mut app.tabs[app.cur];
+    let t = app.pane_mut();
     if let Some(p) = t.back.pop() {
         t.fwd.push(now);
         t.last = Some(p.clone());
@@ -142,7 +176,7 @@ pub fn back(app: &mut App) {
 
 pub fn forward(app: &mut App) {
     let now = current(app);
-    let t = &mut app.tabs[app.cur];
+    let t = app.pane_mut();
     if let Some(p) = t.fwd.pop() {
         t.back.push(now);
         t.last = Some(p.clone());
@@ -152,7 +186,7 @@ pub fn forward(app: &mut App) {
 
 pub fn up(app: &mut App) {
     if app.tab == Tab::Files
-        && let Some(p) = app.tabs[app.cur].ex.parent()
+        && let Some(p) = app.pane().ex.parent()
     {
         go(app, Place::Folder(p));
     } else if app.tab != Tab::Home {
@@ -170,7 +204,7 @@ pub fn open_folder(app: &mut App, dir: &str, new_tab: bool) {
 }
 
 /// Open a page (or folder) in a new tab, switching to it unless `behind`.
-pub fn new(app: &mut App, p: Place, behind: bool) {
+pub(super) fn new(app: &mut App, p: Place, behind: bool) {
     let t = BTab::new(p);
     app.tabs.insert(app.cur + 1, t);
     if !behind {
@@ -182,10 +216,108 @@ pub fn switch(app: &mut App, i: usize) {
     if i >= app.tabs.len() || i == app.cur {
         return;
     }
-    app.tabs[app.cur].page = app.tab;
+    let page = app.tab;
+    app.pane_mut().page = page;
     app.cur = i;
-    app.tab = app.tabs[i].page;
+    app.tab = app.pane().page;
     app.address_edit = None;
+}
+
+/// Make pane `k` of the current tab the active one (no other effects).
+fn set_active(app: &mut App, k: usize) {
+    let page = app.tab;
+    app.pane_mut().page = page;
+    app.tabs[app.cur].active = k;
+    app.tab = app.pane().page;
+}
+
+/// Make pane `k` the one the toolbar and keyboard work on.
+pub fn activate(app: &mut App, k: usize) {
+    if k != app.tabs[app.cur].active && k < app.tabs[app.cur].panes.len() {
+        set_active(app, k);
+        app.address_edit = None;
+    }
+}
+
+/// Split the tab into two panes (the new one opens where this one is), or
+/// close the active pane if it is split already.
+pub fn toggle_split(app: &mut App) {
+    if app.tabs[app.cur].panes.len() > 1 {
+        close_pane(app);
+        return;
+    }
+    let here = current(app);
+    app.tabs[app.cur].panes.push(Pane::new(here));
+    activate(app, 1);
+}
+
+pub fn close_pane(app: &mut App) {
+    let t = &mut app.tabs[app.cur];
+    if t.panes.len() < 2 {
+        return;
+    }
+    t.panes.remove(t.active);
+    t.active = 0;
+    app.tab = app.pane().page;
+    app.address_edit = None;
+}
+
+/// Show `dir` in the other pane, splitting the tab first if needed.
+pub fn show_in_other_pane(app: &mut App, dir: &str) {
+    let t = &mut app.tabs[app.cur];
+    if t.panes.len() < 2 {
+        t.panes.push(Pane::new(Place::Folder(dir.to_string())));
+    } else {
+        let other = 1 - t.active;
+        t.panes[other].page = Tab::Files;
+        t.panes[other].ex.navigate(dir);
+    }
+}
+
+/// Both panes of a split tab side by side, with a bar between them to
+/// drag. Clicking in a pane makes it the active one.
+pub fn split_view(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let full = ui.available_rect_before_wrap();
+    let cur = app.cur;
+    let x = full.left() + full.width() * app.tabs[cur].split;
+    let rects = [
+        Rect::from_min_max(full.min, egui::pos2(x - 2.0, full.bottom())),
+        Rect::from_min_max(egui::pos2(x + 2.0, full.top()), full.max),
+    ];
+    let pressed = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
+    if let Some(p) = pressed
+        && let Some(k) = rects.iter().position(|r| r.contains(p))
+    {
+        activate(app, k);
+    }
+    let bar = Rect::from_min_max(egui::pos2(x - 3.0, full.top()), egui::pos2(x + 3.0, full.bottom()));
+    let r = ui.interact(bar, egui::Id::unique(("pane_splitter", cur)), Sense::drag());
+    if r.hovered() || r.dragged() {
+        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if r.dragged()
+        && let Some(p) = r.interact_pointer_pos()
+    {
+        app.tabs[cur].split = ((p.x - full.left()) / full.width()).clamp(0.2, 0.8);
+    }
+    ui.painter().vline(x, full.y_range(), Stroke::new(1.0, if r.hovered() { ACCENT } else { BORDER }));
+
+    let real = app.tabs[cur].active;
+    for (k, rect) in rects.into_iter().enumerate() {
+        set_active(app, k);
+        app.pane_focus = k == real;
+        let inner = rect - app.page_frame(ctx).inner_margin;
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+        child.set_clip_rect(rect);
+        app.page(&mut child, ctx);
+        if k != real {
+            // Dim the pane the keyboard isn't in, as Files does.
+            ui.painter().rect_filled(rect, 0, Color32::from_black_alpha(28));
+        }
+    }
+    set_active(app, real);
+    app.pane_focus = true;
+    ui.painter().rect_stroke(rects[real], 0, Stroke::new(1.0, ACCENT.gamma_multiply(0.5)), egui::StrokeKind::Inside);
 }
 
 pub fn close(app: &mut App, i: usize) {
@@ -194,18 +326,19 @@ pub fn close(app: &mut App, i: usize) {
         app.tab = Tab::Home;
         return;
     }
-    app.tabs[app.cur].page = app.tab;
+    let page = app.tab;
+    app.pane_mut().page = page;
     app.tabs.remove(i);
     if app.cur >= app.tabs.len() || app.cur > i {
         app.cur = app.cur.saturating_sub(1).min(app.tabs.len() - 1);
     }
-    app.tab = app.tabs[app.cur].page;
+    app.tab = app.pane().page;
 }
 
 fn tab_label(t: &BTab, page: Tab) -> (String, Option<String>, &'static str) {
     if page == Tab::Files {
-        let title = t.ex.title();
-        (title, Some(t.ex.dir.clone()), icon::FOLDER)
+        let ex = &t.panes[t.active].ex;
+        (ex.title(), Some(ex.dir.clone()), icon::FOLDER)
     } else {
         let (ic, name, _) = page_info(page);
         (name.to_string(), None, ic)
@@ -232,7 +365,13 @@ pub fn keys(app: &mut App, ctx: &egui::Context) {
         let egui::Event::Key { key, pressed: true, modifiers: m, .. } = e else { continue };
         match key {
             Key::T if m.command => new(app, Place::Page(Tab::Home), false),
+            Key::W if m.command && m.shift => close_pane(app),
             Key::W if m.command => close(app, app.cur),
+            Key::Equals | Key::Plus if m.alt && m.shift => {
+                if app.tabs[app.cur].panes.len() < 2 {
+                    toggle_split(app);
+                }
+            }
             Key::Tab if m.command => {
                 let n = app.tabs.len();
                 let i = if m.shift { (app.cur + n - 1) % n } else { (app.cur + 1) % n };
@@ -264,7 +403,7 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
                 let mut switch_to = None;
                 let mut close_it = None;
                 for i in 0..n {
-                    let page = if i == app.cur { app.tab } else { app.tabs[i].page };
+                    let page = if i == app.cur { app.tab } else { app.tabs[i].panes[app.tabs[i].active].page };
                     let (title, path, ic) = tab_label(&app.tabs[i], page);
                     let active = i == app.cur;
                     let (rect, r) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
@@ -302,7 +441,8 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
                     let r = r.on_hover_text(path.unwrap_or(title));
                     r.context_menu(|ui| {
                         if ui.button("Duplicate tab").clicked() {
-                            let pl = if page == Tab::Files { Place::Folder(app.tabs[i].ex.dir.clone()) } else { Place::Page(page) };
+                            let t = &app.tabs[i];
+                            let pl = if page == Tab::Files { Place::Folder(t.panes[t.active].ex.dir.clone()) } else { Place::Page(page) };
                             app.tabs.insert(i + 1, BTab::new(pl));
                             if app.cur > i {
                                 app.cur += 1;
@@ -335,7 +475,7 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
 /// The address bar's text when typing: the folder's path.
 fn address_text(app: &App) -> String {
     if app.tab == Tab::Files {
-        app.tabs[app.cur].ex.dir.clone()
+        app.pane().ex.dir.clone()
     } else {
         String::new()
     }
@@ -374,7 +514,7 @@ pub fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let t = &app.tabs[app.cur];
+                let t = app.pane();
                 let (can_back, can_fwd) = (!t.back.is_empty(), !t.fwd.is_empty());
                 if nav_button(ui, can_back, icon::BACK, "Back (Alt+Left)").clicked() {
                     back(app);
@@ -387,15 +527,25 @@ pub fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                     up(app);
                 }
                 if nav_button(ui, app.tab == Tab::Files, icon::REFRESH, "Refresh (F5)").clicked() {
-                    app.tabs[app.cur].ex.reload();
+                    app.pane_mut().ex.reload();
                 }
                 ui.add_space(6.0);
                 let search_w = if app.tab == Tab::Files { 260.0 } else { 0.0 };
-                let addr_w = (ui.available_width() - search_w - 10.0).max(200.0);
+                let addr_w = (ui.available_width() - search_w - 52.0).max(200.0);
                 address_bar(app, ui, addr_w);
                 if app.tab == Tab::Files {
                     ui.add_space(8.0);
                     search_box(app, ui, search_w);
+                }
+                ui.add_space(6.0);
+                let split = app.tabs[app.cur].panes.len() > 1;
+                let (ic, hover) = if split {
+                    (icon::UNSPLIT, "Close this pane (Ctrl+Shift+W)")
+                } else {
+                    (icon::SPLIT, "Split into two panes (Alt+Shift+=)")
+                };
+                if nav_button(ui, true, ic, hover).clicked() {
+                    toggle_split(app);
                 }
             });
         });
@@ -449,7 +599,7 @@ fn address_bar(app: &mut App, ui: &mut egui::Ui, width: f32) {
             ui.spacing_mut().item_spacing.x = 0.0;
             let mut target = None;
             if app.tab == Tab::Files {
-                let dir = app.tabs[app.cur].ex.dir.clone();
+                let dir = app.pane().ex.dir.clone();
                 let ir = ui.allocate_exact_size(vec2(22.0, 16.0), Sense::hover()).0;
                 app.icons.paint(ui.painter(), Rect::from_center_size(ir.center(), vec2(16.0, 16.0)), &dir, true, true);
                 for (k, (label, path)) in crumbs(&dir).into_iter().enumerate() {
@@ -537,14 +687,15 @@ fn expand_env(s: &str) -> String {
 }
 
 fn search_box(app: &mut App, ui: &mut egui::Ui, width: f32) {
-    let title = app.tabs[app.cur].ex.title();
-    let id = egui::Id::unique(("search", app.cur));
+    let title = app.pane().ex.title();
+    let id = egui::Id::unique(("search", app.cur, app.tabs[app.cur].active));
     field_frame().show(ui, |ui| {
         ui.set_width(width - 14.0);
         ui.set_height(30.0);
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new(icon::SEARCH).size(12.0).color(MUTED));
-            let v = &mut app.tabs[app.cur].ex;
+            let focus = std::mem::take(&mut app.search_focus);
+            let v = &mut app.pane_mut().ex;
             let r = ui.add(
                 egui::TextEdit::singleline(&mut v.filter)
                     .id(id)
@@ -552,8 +703,7 @@ fn search_box(app: &mut App, ui: &mut egui::Ui, width: f32) {
                     .desired_width(width - 60.0)
                     .hint_text(format!("Search {title}")),
             );
-            if app.search_focus {
-                app.search_focus = false;
+            if focus {
                 r.request_focus();
             }
             if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -594,61 +744,136 @@ enum Glyph<'a> {
     Shell(&'a str),
 }
 
-fn side_item(ui: &mut egui::Ui, app: &mut App, selected: bool, g: Glyph, text: &str) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+/// What happened to a sidebar row.
+struct Row {
+    r: egui::Response,
+    /// The chevron was clicked (open or close the folder in the tree).
+    toggled: bool,
+    /// Files dropped on it.
+    dropped: Option<Vec<String>>,
+}
+
+/// One sidebar row, indented `depth` levels. `open` gives it a chevron;
+/// `drop_on` makes it take dropped files.
+#[allow(clippy::too_many_arguments)]
+fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Option<bool>, selected: bool, g: Glyph, text: &str, drop_on: Option<&str>) -> Row {
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    let indent = depth as f32 * 14.0;
+    let mut dropped = None;
+    let mut drop_hover = false;
+    if let Some(dir) = drop_on {
+        drop_hover = r.dnd_hover_payload::<explorer::DragFiles>().is_some();
+        if let Some(d) = r.dnd_release_payload::<explorer::DragFiles>()
+            && !d.0.iter().any(|p| p.eq_ignore_ascii_case(dir))
+        {
+            dropped = Some(d.0.clone());
+        }
+    }
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, 6, ACCENT_BG);
-        p.rect_filled(Rect::from_min_size(rect.left_top() + vec2(0.0, 9.0), vec2(3.0, 14.0)), 2, ACCENT);
+        p.rect_filled(Rect::from_min_size(rect.left_top() + vec2(0.0, 8.0), vec2(3.0, 14.0)), 2, ACCENT);
     } else if r.hovered() {
         p.rect_filled(rect, 6, SURFACE);
     }
-    let ir = Rect::from_center_size(rect.left_center() + vec2(20.0, 0.0), vec2(16.0, 16.0));
+    if drop_hover {
+        p.rect_stroke(rect, 6, Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+    }
+    let mut toggled = false;
+    if let Some(o) = open {
+        let chev = Rect::from_center_size(rect.left_center() + vec2(12.0 + indent, 0.0), vec2(18.0, 24.0));
+        let cr = ui.interact(chev, egui::Id::unique(("side_chevron", drop_on, depth)), Sense::click());
+        let col = if cr.hovered() { TEXT } else { MUTED.gamma_multiply(0.8) };
+        ui.painter().text(chev.center(), egui::Align2::CENTER_CENTER, if o { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT }, egui::FontId::proportional(9.0), col);
+        toggled = cr.clicked();
+    }
+    let ir = Rect::from_center_size(rect.left_center() + vec2(32.0 + indent, 0.0), vec2(16.0, 16.0));
     match g {
         Glyph::Font(ic) => {
-            p.text(ir.center(), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(14.0), if selected { ACCENT } else { MUTED });
+            ui.painter().text(ir.center(), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(14.0), if selected { ACCENT } else { MUTED });
         }
-        Glyph::Shell(path) => app.icons.paint(p, ir, path, true, true),
+        Glyph::Shell(path) => app.icons.paint(ui.painter(), ir, path, true, true),
     }
-    let tr = Rect::from_min_max(rect.left_top() + vec2(38.0, 0.0), rect.right_bottom() - vec2(6.0, 0.0));
+    let tr = Rect::from_min_max(rect.left_top() + vec2(48.0 + indent, 0.0), rect.right_bottom() - vec2(6.0, 0.0));
     let col = if selected { Color32::WHITE } else { TEXT };
-    let g = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(13.0), col);
-    ui.painter().with_clip_rect(tr).galley(egui::pos2(tr.left(), rect.center().y - g.size().y / 2.0), g, col);
-    r
+    let gal = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(13.0), col);
+    ui.painter().with_clip_rect(tr).galley(egui::pos2(tr.left(), rect.center().y - gal.size().y / 2.0), gal, col);
+    Row { r, toggled, dropped }
 }
 
-fn folder_menu(r: &egui::Response, app: &mut App, path: &str, pinned: bool) -> Option<explorer::Act> {
+fn folder_menu(r: &egui::Response, path: &str, pinned: bool) -> Option<explorer::Act> {
     let mut out = None;
     r.context_menu(|ui| {
         ui.set_min_width(190.0);
-        if ui.button(format!("{}   Open in new tab", icon::ADD)).clicked() {
-            out = Some(explorer::Act::NewTab(path.to_string()));
-            ui.close();
+        let mut item = |ui: &mut egui::Ui, ic: &str, text: &str, a: explorer::Act| {
+            if ui.button(format!("{ic}   {text}")).clicked() {
+                out = Some(a);
+                ui.close();
+            }
+        };
+        item(ui, icon::ADD, "Open in new tab", explorer::Act::NewTab(path.to_string()));
+        item(ui, icon::SPLIT, "Open in other pane", explorer::Act::OtherPane(path.to_string()));
+        if pinned {
+            item(ui, icon::UNPIN, "Unpin from sidebar", explorer::Act::Unpin(path.to_string()));
         }
-        if pinned && ui.button(format!("{}   Unpin from sidebar", icon::UNPIN)).clicked() {
-            out = Some(explorer::Act::Unpin(path.to_string()));
-            ui.close();
-        }
-        if ui.button(format!("{}   Open in Terminal", icon::TERMINAL)).clicked() {
-            out = Some(explorer::Act::Terminal(path.to_string()));
-            ui.close();
-        }
-        if ui.button(format!("{}   Properties", icon::INFO)).clicked() {
-            out = Some(explorer::Act::Properties(path.to_string()));
-            ui.close();
-        }
+        item(ui, icon::TERMINAL, "Open in Terminal", explorer::Act::Terminal(path.to_string()));
+        item(ui, icon::INFO, "Properties", explorer::Act::Properties(path.to_string()));
     });
-    let _ = app;
     out
 }
 
-/// The sidebar: Home, pinned folders, drives, the backup pages, tools and
-/// settings.
+/// A folder in the sidebar, with its subfolders below it when opened.
+#[allow(clippy::too_many_arguments)]
+fn folder_rows(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, here: &Place, depth: usize, name: &str, path: &str, pinned: bool, hover: &str, usage: Option<f32>, acts: &mut Vec<explorer::Act>) {
+    let open = app.tree.is_open(path);
+    let sel = *here == Place::Folder(path.to_string());
+    let row = side_row(ui, app, depth, Some(open), sel, Glyph::Shell(path), name, Some(path));
+    if let Some(used) = usage {
+        let rr = row.r.rect;
+        let full = Rect::from_min_size(rr.left_bottom() + vec2(48.0, -5.0), vec2(rr.width() - 60.0, 2.0));
+        ui.painter().rect_filled(full, 1, BORDER);
+        let bar = Rect::from_min_size(full.min, vec2(full.width() * used, 2.0));
+        ui.painter().rect_filled(bar, 1, if used > 0.9 { style::RED } else { ACCENT.gamma_multiply(0.8) });
+    }
+    if row.toggled {
+        app.tree.toggle(path, ctx);
+    } else if row.r.clicked() {
+        go(app, Place::Folder(path.to_string()));
+    }
+    if row.r.middle_clicked() {
+        acts.push(explorer::Act::NewTab(path.to_string()));
+    }
+    if let Some(d) = row.dropped {
+        acts.push(explorer::Act::DropInto(d, path.to_string()));
+    }
+    let r = row.r.on_hover_text(hover);
+    if let Some(a) = folder_menu(&r, path, pinned) {
+        acts.push(a);
+    }
+    if open {
+        match app.tree.children(path).cloned() {
+            Some(kids) => {
+                for (n, p) in kids {
+                    folder_rows(ui, app, ctx, here, depth + 1, &n, &p, false, &p, None, acts);
+                }
+            }
+            None => {
+                ui.horizontal(|ui| {
+                    ui.add_space(48.0 + (depth + 1) as f32 * 14.0);
+                    ui.label(RichText::new("Loading...").size(12.0).color(MUTED));
+                });
+            }
+        }
+    }
+}
+
+/// The sidebar: Home, pinned folders and drives (each a folder tree), the
+/// backup pages, tools and settings.
 pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     egui::Panel::left("sidebar")
         .resizable(true)
-        .default_size(230.0)
-        .size_range(180.0..=380.0)
+        .default_size(240.0)
+        .size_range(180.0..=420.0)
         .frame(egui::Frame::new().fill(NAV).inner_margin(egui::Margin { left: 8, right: 8, top: 4, bottom: 10 }))
         .show(ui, |ui| {
             let here = current(app);
@@ -659,7 +884,7 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    if side_item(ui, app, here == Place::Page(Tab::Home), Glyph::Font(icon::HOME), "Home").clicked() {
+                    if side_row(ui, app, 0, None, here == Place::Page(Tab::Home), Glyph::Font(icon::HOME), "Home", None).r.clicked() {
                         go(app, Place::Page(Tab::Home));
                     }
                     if section_head(ui, app, "pinned", "Pinned") {
@@ -670,53 +895,23 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             .map(|(n, p)| (n, p, false))
                             .chain(pins.into_iter().map(|p| (folder_title(&p), p, true)))
                         {
-                            let sel = here == Place::Folder(path.clone());
-                            let r = side_item(ui, app, sel, Glyph::Shell(&path), &name).on_hover_text(&path);
-                            if r.clicked() {
-                                go(app, Place::Folder(path.clone()));
-                            }
-                            if r.middle_clicked() {
-                                acts.push(explorer::Act::NewTab(path.clone()));
-                            }
-                            if let Some(a) = folder_menu(&r, app, &path, pinned) {
-                                acts.push(a);
-                            }
+                            folder_rows(ui, app, ctx, &here, 0, &name, &path, pinned, &path, None, &mut acts);
                         }
                     }
                     if section_head(ui, app, "drives", "Drives") {
                         let ds = app.drives.clone();
                         for d in ds.iter().filter(|d| d.total.is_some()) {
-                            let name = folder_title(&d.root);
-                            let sel = here == Place::Folder(d.root.clone());
-                            let free = match (d.free, d.total) {
-                                (Some(f), Some(t)) => format!("{} free of {}", human_bytes(f), human_bytes(t)),
-                                _ => String::new(),
+                            let (hover, usage) = match (d.free, d.total) {
+                                (Some(f), Some(t)) if t > 0 => (format!("{} free of {}", human_bytes(f), human_bytes(t)), Some(1.0 - f as f32 / t as f32)),
+                                _ => (String::new(), None),
                             };
-                            let r = side_item(ui, app, sel, Glyph::Shell(&d.root), &name).on_hover_text(free);
-                            if let (Some(f), Some(t)) = (d.free, d.total)
-                                && t > 0
-                            {
-                                let used = 1.0 - f as f32 / t as f32;
-                                let bar = Rect::from_min_size(r.rect.left_bottom() + vec2(38.0, -5.0), vec2((r.rect.width() - 50.0) * used, 2.0));
-                                let full = Rect::from_min_size(bar.min, vec2(r.rect.width() - 50.0, 2.0));
-                                ui.painter().rect_filled(full, 1, BORDER);
-                                ui.painter().rect_filled(bar, 1, if used > 0.9 { style::RED } else { ACCENT.gamma_multiply(0.8) });
-                            }
-                            if r.clicked() {
-                                go(app, Place::Folder(d.root.clone()));
-                            }
-                            if r.middle_clicked() {
-                                acts.push(explorer::Act::NewTab(d.root.clone()));
-                            }
-                            if let Some(a) = folder_menu(&r, app, &d.root, false) {
-                                acts.push(a);
-                            }
+                            folder_rows(ui, app, ctx, &here, 0, &folder_title(&d.root), &d.root, false, &hover, usage, &mut acts);
                         }
                     }
                     for (key, title, pages) in [("backup", "Backup", &BACKUP_PAGES[..]), ("tools", "Tools", &TOOL_PAGES[..])] {
                         if section_head(ui, app, key, title) {
                             for (t, ic, name) in pages {
-                                let r = side_item(ui, app, here == Place::Page(*t), Glyph::Font(ic), name);
+                                let r = side_row(ui, app, 0, None, here == Place::Page(*t), Glyph::Font(ic), name, None).r;
                                 if r.clicked() {
                                     go(app, Place::Page(*t));
                                 }
@@ -729,7 +924,7 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 });
             ui.add_space((ui.available_height() - bottom).max(0.0));
             ui.separator();
-            if side_item(ui, app, here == Place::Page(Tab::Settings), Glyph::Font(icon::SETTINGS), "Settings").clicked() {
+            if side_row(ui, app, 0, None, here == Place::Page(Tab::Settings), Glyph::Font(icon::SETTINGS), "Settings", None).r.clicked() {
                 go(app, Place::Page(Tab::Settings));
             }
             ui.add_space(4.0);

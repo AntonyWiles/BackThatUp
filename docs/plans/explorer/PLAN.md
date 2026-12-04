@@ -38,6 +38,10 @@ is used.
      copy path, open terminal here.
    - Shell icons (SHGetFileInfo), cached per extension.
    - Status bar: item count, selection count and size.
+   - *(done)* Folder tree in the sidebar (pinned folders and drives open in
+     place) and split panes per tab (Alt+Shift+=, Ctrl+Shift+W, drag the
+     bar), with drag and drop between panes, onto folders and onto the
+     sidebar.
 3. **Backup in the explorer**: backup status column and the commander's
    details pane in every folder view; right-click: back up now, add to job,
    exclude, restore earlier version. Then retire the separate commander page.

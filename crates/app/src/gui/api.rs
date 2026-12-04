@@ -256,8 +256,13 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
         "files_tabs" => Ok(json!({
             "current": app.cur,
             "tabs": app.tabs.iter().enumerate().map(|(i, t)| {
-                let page = if i == app.cur { app.tab } else { t.page };
-                json!({ "page": format!("{page:?}"), "dir": t.ex.dir })
+                json!({
+                    "active_pane": t.active,
+                    "panes": t.panes.iter().enumerate().map(|(k, p)| {
+                        let page = if i == app.cur && k == t.active { app.tab } else { p.page };
+                        json!({ "page": format!("{page:?}"), "dir": p.ex.dir })
+                    }).collect::<Vec<_>>(),
+                })
             }).collect::<Vec<_>>(),
         })),
         "reload" => {
