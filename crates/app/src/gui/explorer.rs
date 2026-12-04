@@ -144,6 +144,8 @@ pub struct View {
     /// Name filter from the search box.
     pub filter: String,
     shown_filter: String,
+    /// The folder sizes the order was sorted with.
+    shown_sizes: u64,
     rename: Option<Rename>,
     scroll_to_focus: bool,
     /// The list's scroll position last frame.
@@ -174,6 +176,7 @@ impl Default for View {
             shown: None,
             filter: String::new(),
             shown_filter: String::new(),
+            shown_sizes: 0,
             rename: None,
             scroll_to_focus: false,
             scroll_y: 0.0,
@@ -311,7 +314,8 @@ impl View {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
-        if self.shown != Some(prefs) || self.shown_filter != self.filter {
+        let sized = prefs.sort == Col::Size && self.shown_sizes != super::sizes::generation();
+        if self.shown != Some(prefs) || self.shown_filter != self.filter || sized {
             self.sort(prefs);
         }
     }
@@ -331,6 +335,17 @@ impl View {
                 .map(|x| x.to_string_lossy().to_lowercase())
                 .unwrap_or_default()
         };
+        // A folder's size once it has been scanned.
+        let sized: std::collections::HashMap<usize, u64> = if prefs.sort == Col::Size {
+            order
+                .iter()
+                .filter(|&&i| e[i].dir)
+                .filter_map(|&i| super::sizes::get(&e[i].path).map(|s| (i, s.bytes)))
+                .collect()
+        } else {
+            Default::default()
+        };
+        let bytes = |i: usize| if e[i].dir { sized.get(&i).copied() } else { Some(e[i].size) };
         order.sort_by(|&a, &b| {
             let (x, y) = (&e[a], &e[b]);
             // Folders first whichever way the list is sorted, as in Explorer.
@@ -338,7 +353,7 @@ impl View {
                 Col::Name => natural(&x.name, &y.name),
                 Col::Modified => x.modified.cmp(&y.modified),
                 Col::Type => ext(&x.name).cmp(&ext(&y.name)),
-                Col::Size => x.size.cmp(&y.size),
+                Col::Size => bytes(a).cmp(&bytes(b)),
             }
             .then_with(|| natural(&x.name, &y.name));
             y.dir.cmp(&x.dir).then(if prefs.ascending { o } else { o.reverse() })
@@ -346,6 +361,7 @@ impl View {
         self.order = order;
         self.shown = Some(prefs);
         self.shown_filter = self.filter.clone();
+        self.shown_sizes = super::sizes::generation();
         // Forget what has gone; pick up what was asked for.
         let live: HashSet<&str> = self.entries.iter().map(|e| e.key.as_str()).collect();
         self.sel.retain(|k| live.contains(k.as_str()));
@@ -1099,6 +1115,15 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
             x += COL_TYPE;
             if !e.dir {
                 cell(x, explorer_size(e.size), true, COL_SIZE);
+            } else if let Some(s) = super::sizes::get(&e.path) {
+                // A scanned folder: its total, coloured by how big it is.
+                p.with_clip_rect(Rect::from_min_size(egui::pos2(x, rect.top()), vec2(COL_SIZE, row_h))).text(
+                    egui::pos2(x + COL_SIZE - 10.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    explorer_size(s.bytes),
+                    egui::FontId::proportional(12.5),
+                    super::sizes::color(s.bytes),
+                );
             }
 
             if r.clicked() {
@@ -1206,6 +1231,7 @@ fn item_menu(r: &egui::Response, e: &Entry, sel: Vec<String>, dir: &str, pins: &
             menu_item(ui, acts, icon::DRIVE, "Show in Backup commander", Act::Commander(folder));
             if e.dir {
                 menu_item(ui, acts, icon::LAYERS, "Map this folder", Act::Path(e.path.clone(), PathAct::Map));
+                menu_item(ui, acts, icon::RULER, "Scan folder sizes here", Act::Path(e.path.clone(), PathAct::Sizes));
             }
             menu_item(ui, acts, icon::BLOCK, "Leave out of every backup", Act::Path(e.path.clone(), PathAct::Skip));
         });

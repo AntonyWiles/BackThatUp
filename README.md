@@ -552,6 +552,21 @@ was written after the job's last good run started. A background thread
 looks through folders as they come on screen (up to 50,000 items each, again
 every half minute or on F5), and the details pane names one such file.
 
+**Folder sizes** are shown in the Backup commander (its Size column, with a
+bar for each folder's share of the open one, and in its folder tree), in both
+of the job editor's folder trees, beside them in the files pane, and in the
+file explorer's Size column. Nothing is scanned on its own: open the *Folder
+sizes* menu (next to the trees and in the commander's options row) to scan
+the folder in view, pick a drive to scan, scan everything scanned before
+again, stop a scan, switch the size bars off, or forget every size; or
+right-click any folder and choose *Scan folder sizes here* to scan just
+that one again (the folders above it are corrected to match). Scans read
+several folders at once, don't follow junctions or links, and don't count
+files that live only in the cloud. Sizes are kept in `sizes\` next to the
+job file, so they are there the next time the window opens, and each says
+when it was scanned. Big folders stand out: amber from 10 GiB, white from
+1 GiB.
+
 The keyboard works as in Explorer: arrow keys, Page Up/Down, Home and End
 move the selection (with Shift to extend it), Enter opens a folder or file,
 Backspace or Alt+Up goes up a folder (selecting the one you came out of),
@@ -574,6 +589,7 @@ btu ctl commander_open path=C:\Users\me   the Backup commander, at a folder
 btu ctl commander_rows                  its rows: status, jobs, last backup (JSON)
 btu ctl commander_act action=backup paths=C:\Users\me\Documents
 btu ctl commander_key key=down shift=true   a key press in its list
+btu ctl sizes action=scan path=C:\        scan folder sizes (get, status, stop, rescan_all, forget, bars on=)
 btu ctl pointer_click x=580 y=276 button=right   a real mouse click (in points), e.g. to open a menu
 btu ctl pointer_drag x=600 y=217 x2=700 y2=217   a real mouse drag (in points)
 btu ctl screenshot path=D:\shot.png

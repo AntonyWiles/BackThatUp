@@ -23,6 +23,8 @@ pub enum PathAct {
     Copy,
     /// Scan this folder in the PC map.
     Map,
+    /// Scan (again) how big this folder and every folder in it are.
+    Sizes,
     /// Add to the shared skip list, so no job backs it up.
     Skip,
     /// Take it off the shared skip list again.
@@ -53,6 +55,7 @@ impl PathAct {
             "reveal" => PathAct::Reveal,
             "copy" => PathAct::Copy,
             "map" => PathAct::Map,
+            "sizes" => PathAct::Sizes,
             "skip" => PathAct::Skip,
             "unskip" => PathAct::Unskip,
             _ => return None,
@@ -66,6 +69,7 @@ impl PathAct {
             PathAct::Reveal => "Show in Explorer",
             PathAct::Copy => "Copy path",
             PathAct::Map => "Map this folder",
+            PathAct::Sizes => "Scan folder sizes here",
             PathAct::Skip => "Leave out of every backup",
             PathAct::Unskip => "Back up again (remove from shared exclusions)",
         }
@@ -89,6 +93,7 @@ pub fn path_items(dir: bool, skipped: bool) -> Vec<PathAct> {
     let mut v = vec![PathAct::Open, PathAct::Reveal, PathAct::Copy];
     if dir {
         v.push(PathAct::Map);
+        v.push(PathAct::Sizes);
     }
     v.push(if skipped {
         PathAct::Unskip
@@ -239,6 +244,7 @@ fn path_action(
             ctx.copy_text(path.to_string());
             Ok(format!("copied {path}"))
         }
+        PathAct::Sizes => super::sizes::scan(path),
         PathAct::Map => {
             if !p.is_dir() {
                 return Err(format!("{path} is not a folder"));
@@ -329,7 +335,7 @@ mod tests {
     fn folder_menu_has_map_and_skip() {
         assert_eq!(
             path_items(true, false),
-            vec![PathAct::Open, PathAct::Reveal, PathAct::Copy, PathAct::Map, PathAct::Skip]
+            vec![PathAct::Open, PathAct::Reveal, PathAct::Copy, PathAct::Map, PathAct::Sizes, PathAct::Skip]
         );
     }
 
@@ -352,6 +358,7 @@ mod tests {
             ("reveal", PathAct::Reveal),
             ("copy", PathAct::Copy),
             ("map", PathAct::Map),
+            ("sizes", PathAct::Sizes),
             ("skip", PathAct::Skip),
             ("unskip", PathAct::Unskip),
         ] {

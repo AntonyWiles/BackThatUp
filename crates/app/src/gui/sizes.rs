@@ -1,0 +1,674 @@
+//! Folder sizes, shown in the Backup commander, the job trees and the file
+//! explorer.
+//!
+//! Nothing is scanned on its own: the user picks a drive or folder to scan
+//! (the Folder sizes menu, or right-click a folder) and can scan it again,
+//! or everything scanned so far, when they like. Every folder under what was
+//! scanned gets its total, kept here for every view to look up, and written
+//! to `sizes\<drive letter>.tsv` beside the job file so it is there the next
+//! time the window opens. Scanning a folder again corrects the totals of
+//! the folders above it.
+//!
+//! One scan runs at a time (with several threads of its own); the others
+//! wait their turn.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use btu_jobs::selection::norm;
+use btu_scan::human_bytes;
+use btu_scan::sizes::{self, Progress};
+use egui::{self, Color32, RichText};
+
+use super::style::{self, ACCENT, AMBER, MUTED, TEXT, icon};
+
+/// A folder's size as last scanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Size {
+    pub bytes: u64,
+    pub files: u64,
+    pub dirs: u64,
+    /// When it was scanned (unix seconds).
+    pub at: u64,
+}
+
+struct Running {
+    root: String,
+    progress: Arc<Progress>,
+    started: Instant,
+}
+
+#[derive(Default)]
+struct Store {
+    dir: Option<PathBuf>,
+    ctx: Option<egui::Context>,
+    /// By lowercase path.
+    sizes: HashMap<String, Size>,
+    /// The folders scanned (as typed), none inside another.
+    roots: Vec<String>,
+    queue: VecDeque<String>,
+    running: Option<Running>,
+    worker: bool,
+    loading: bool,
+    /// What the last scan did, for the status line.
+    last: Option<String>,
+    /// Draw a bar beside each size.
+    bars: bool,
+    /// Bumped whenever sizes change, so sorted lists sort again.
+    generation: u64,
+    drives: Option<(Vec<btu_scan::drives::Drive>, Instant)>,
+}
+
+static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| {
+    Mutex::new(Store {
+        bars: true,
+        ..Store::default()
+    })
+});
+
+fn store() -> MutexGuard<'static, Store> {
+    STORE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn key(p: &str) -> String {
+    norm(p).to_lowercase()
+}
+
+/// `inner` is `outer` or inside it (both keys).
+fn inside(inner: &str, outer: &str) -> bool {
+    inner == outer
+        || (inner.starts_with(outer) && (outer.ends_with('\\') || inner[outer.len()..].starts_with('\\')))
+}
+
+fn now() -> u64 {
+    super::now_secs()
+}
+
+/// Where the sizes are kept, and the window to wake when they change. Loads
+/// what earlier scans found, in the background.
+pub fn init(dir: &Path, ctx: &egui::Context) {
+    let dir = dir.join("sizes");
+    {
+        let mut s = store();
+        if s.dir.is_some() {
+            return;
+        }
+        s.dir = Some(dir.clone());
+        s.ctx = Some(ctx.clone());
+        s.loading = true;
+        if let Ok(o) = std::fs::read_to_string(dir.join("options.json"))
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&o)
+        {
+            s.bars = v["bars"].as_bool().unwrap_or(true);
+        }
+    }
+    std::thread::Builder::new()
+        .name("sizes-load".into())
+        .spawn(move || {
+            let (sizes, roots) = load(&dir);
+            let mut s = store();
+            for (k, v) in sizes {
+                s.sizes.entry(k).or_insert(v);
+            }
+            for r in roots {
+                add_root(&mut s.roots, &r);
+            }
+            s.loading = false;
+            s.generation += 1;
+            if let Some(c) = &s.ctx {
+                c.request_repaint();
+            }
+        })
+        .ok();
+}
+
+fn load(dir: &Path) -> (HashMap<String, Size>, Vec<String>) {
+    let mut out = HashMap::new();
+    let roots = std::fs::read_to_string(dir.join("roots.txt"))
+        .map(|t| t.lines().map(str::to_string).filter(|l| !l.is_empty()).collect())
+        .unwrap_or_default();
+    let Ok(rd) = std::fs::read_dir(dir) else { return (out, roots) };
+    for e in rd.flatten() {
+        if e.path().extension().is_none_or(|x| x != "tsv") {
+            continue;
+        }
+        let Ok(f) = std::fs::File::open(e.path()) else { continue };
+        for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+            let mut it = line.splitn(5, '\t');
+            let mut n = || it.next().and_then(|x| x.parse::<u64>().ok());
+            let (Some(bytes), Some(files), Some(dirs), Some(at)) = (n(), n(), n(), n()) else { continue };
+            if let Some(p) = it.next() {
+                out.insert(p.to_string(), Size { bytes, files, dirs, at });
+            }
+        }
+    }
+    (out, roots)
+}
+
+/// The file a path's sizes are kept in: one per drive letter.
+fn drive_file(k: &str) -> Option<String> {
+    let b = k.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| format!("{}.tsv", b[0] as char))
+}
+
+/// Write one drive's sizes (and the list of scanned folders).
+fn save(drive: &str) {
+    let (dir, rows, roots) = {
+        let s = store();
+        let Some(dir) = s.dir.clone() else { return };
+        let rows: Vec<(String, Size)> = s
+            .sizes
+            .iter()
+            .filter(|(k, _)| drive_file(k).as_deref() == Some(drive))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        (dir, rows, s.roots.clone())
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let p = dir.join(drive);
+    if rows.is_empty() {
+        let _ = std::fs::remove_file(&p);
+    } else {
+        let tmp = p.with_extension("tmp");
+        let ok = std::fs::File::create(&tmp).is_ok_and(|f| {
+            let mut w = BufWriter::new(f);
+            rows.iter()
+                .all(|(k, v)| writeln!(w, "{}\t{}\t{}\t{}\t{k}", v.bytes, v.files, v.dirs, v.at).is_ok())
+                && w.flush().is_ok()
+        });
+        if ok {
+            let _ = std::fs::rename(&tmp, &p);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    let _ = std::fs::write(dir.join("roots.txt"), roots.join("\n"));
+}
+
+fn save_options(s: &Store) {
+    if let Some(dir) = &s.dir {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(dir.join("options.json"), serde_json::json!({ "bars": s.bars }).to_string());
+    }
+}
+
+/// Add `r` to the scanned folders, dropping those inside it.
+fn add_root(roots: &mut Vec<String>, r: &str) {
+    let k = key(r);
+    if roots.iter().any(|x| inside(&k, &key(x))) {
+        return;
+    }
+    roots.retain(|x| !inside(&key(x), &k));
+    roots.push(norm(r));
+    roots.sort_by_key(|x| key(x));
+}
+
+/// The size of the folder at `path`, if it has been scanned.
+pub fn get(path: &str) -> Option<Size> {
+    store().sizes.get(&key(path)).copied()
+}
+
+/// Changes whenever any size does.
+pub fn generation() -> u64 {
+    store().generation
+}
+
+pub fn bars() -> bool {
+    store().bars
+}
+
+pub fn set_bars(on: bool) {
+    let mut s = store();
+    s.bars = on;
+    save_options(&s);
+}
+
+/// Scan `path` (again), after any scan already waiting.
+pub fn scan(path: &str) -> Result<String, String> {
+    let path = norm(path);
+    if path.is_empty() || !Path::new(&path).is_dir() {
+        return Err(format!("{path} is not a folder"));
+    }
+    let k = key(&path);
+    let mut s = store();
+    if s.running.as_ref().is_some_and(|r| inside(&k, &key(&r.root))) || s.queue.iter().any(|q| inside(&k, &key(q))) {
+        return Ok(format!("{path} is being scanned already"));
+    }
+    // A bigger scan takes in the ones waiting inside it.
+    s.queue.retain(|q| !inside(&key(q), &k));
+    s.queue.push_back(path.clone());
+    if !s.worker {
+        s.worker = true;
+        std::thread::Builder::new()
+            .name("sizes-scan".into())
+            .spawn(work)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(c) = &s.ctx {
+        c.request_repaint();
+    }
+    Ok(format!("scanning {path}"))
+}
+
+/// Scan every folder scanned before again.
+pub fn rescan_all() -> Result<String, String> {
+    let roots = store().roots.clone();
+    if roots.is_empty() {
+        return Err("nothing has been scanned yet".into());
+    }
+    let mut n = 0;
+    for r in &roots {
+        if scan(r).is_ok() {
+            n += 1;
+        }
+    }
+    Ok(format!("scanning {n} folder{} again", if n == 1 { "" } else { "s" }))
+}
+
+/// Stop the scan running and drop those waiting.
+pub fn stop() {
+    let mut s = store();
+    s.queue.clear();
+    if let Some(r) = &s.running {
+        r.progress.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Forget every size (and delete the saved ones).
+pub fn forget_all() {
+    stop();
+    let mut s = store();
+    s.sizes.clear();
+    s.roots.clear();
+    s.generation += 1;
+    s.last = None;
+    if let Some(dir) = &s.dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    save_options(&s);
+}
+
+/// The scan thread: one folder after another until none are waiting.
+fn work() {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+    loop {
+        let (root, progress) = {
+            let mut s = store();
+            let Some(root) = s.queue.pop_front() else {
+                s.worker = false;
+                s.running = None;
+                return;
+            };
+            let progress = Arc::new(Progress::default());
+            s.running = Some(Running {
+                root: root.clone(),
+                progress: progress.clone(),
+                started: Instant::now(),
+            });
+            (root, progress)
+        };
+        let t0 = Instant::now();
+        let found = sizes::scan(Path::new(&root), threads, &progress);
+        let took = t0.elapsed();
+        let mut s = store();
+        s.running = None;
+        match found {
+            None => s.last = Some(format!("Stopped scanning {root}")),
+            Some(found) => {
+                let at = now();
+                let fresh: HashMap<String, Size> = found
+                    .into_iter()
+                    .map(|(p, t)| {
+                        let size = Size { bytes: t.bytes, files: t.files, dirs: t.dirs, at };
+                        (key(&p.to_string_lossy()), size)
+                    })
+                    .collect();
+                merge(&mut s, &root, fresh);
+                let errors = progress.errors.load(Ordering::Relaxed);
+                let total = get_locked(&s, &root);
+                s.last = Some(format!(
+                    "Scanned {root}: {} in {} files, {}{}",
+                    human_bytes(total.map_or(0, |t| t.bytes)),
+                    total.map_or(0, |t| t.files),
+                    took_words(took),
+                    if errors > 0 { format!(", {errors} folders could not be read") } else { String::new() }
+                ));
+            }
+        }
+        s.generation += 1;
+        if let Some(c) = &s.ctx {
+            c.request_repaint();
+        }
+        drop(s);
+        if let Some(f) = drive_file(&key(&root)) {
+            save(&f);
+        }
+    }
+}
+
+fn get_locked(s: &Store, path: &str) -> Option<Size> {
+    s.sizes.get(&key(path)).copied()
+}
+
+fn took_words(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("took {:.1} s", d.as_secs_f32())
+    } else {
+        format!("took {} min {} s", secs / 60, secs % 60)
+    }
+}
+
+/// Put a fresh scan of `root` in place of what was known under it, and
+/// correct the folders above it by the difference.
+fn merge(s: &mut Store, root: &str, fresh: HashMap<String, Size>) {
+    let rk = key(root);
+    let old = s.sizes.get(&rk).copied();
+    let new = fresh.get(&rk).copied();
+    s.sizes.retain(|k, _| !inside(k, &rk));
+    s.sizes.extend(fresh);
+    if let (Some(new), Some(old)) = (new, old) {
+        let mut p = Path::new(&rk).parent();
+        while let Some(parent) = p {
+            if let Some(up) = s.sizes.get_mut(&key(&parent.to_string_lossy())) {
+                up.bytes = (up.bytes + new.bytes).saturating_sub(old.bytes);
+                up.files = (up.files + new.files).saturating_sub(old.files);
+                up.dirs = (up.dirs + new.dirs).saturating_sub(old.dirs);
+            }
+            p = parent.parent();
+        }
+    }
+    add_root(&mut s.roots, root);
+}
+
+/// What is going on, for the status line and the control API.
+pub struct Status {
+    /// The folder being scanned, files and bytes so far, how long.
+    pub running: Option<(String, u64, u64, Duration)>,
+    pub queued: Vec<String>,
+    pub roots: Vec<String>,
+    pub last: Option<String>,
+    pub loading: bool,
+}
+
+pub fn status() -> Status {
+    let s = store();
+    Status {
+        running: s.running.as_ref().map(|r| {
+            (
+                r.root.clone(),
+                r.progress.files.load(Ordering::Relaxed),
+                r.progress.bytes.load(Ordering::Relaxed),
+                r.started.elapsed(),
+            )
+        }),
+        queued: s.queue.iter().cloned().collect(),
+        roots: s.roots.clone(),
+        last: s.last.clone(),
+        loading: s.loading,
+    }
+}
+
+/// The drives, looked up again every 15 s at most (for the menu).
+fn drives() -> Vec<btu_scan::drives::Drive> {
+    {
+        let s = store();
+        if let Some((d, at)) = &s.drives
+            && at.elapsed() < Duration::from_secs(15)
+        {
+            return d.clone();
+        }
+    }
+    let d = btu_scan::drives::list();
+    store().drives = Some((d.clone(), Instant::now()));
+    d
+}
+
+/// The colour a size is written in: the big ones stand out.
+pub fn color(bytes: u64) -> Color32 {
+    const GIB: u64 = 1 << 30;
+    if bytes >= 10 * GIB {
+        AMBER
+    } else if bytes >= GIB {
+        TEXT
+    } else {
+        MUTED
+    }
+}
+
+/// How big `bytes` is next to `of`, 0 to 1.
+pub fn share(bytes: u64, of: Option<u64>) -> Option<f32> {
+    of.filter(|&o| o > 0).map(|o| (bytes as f64 / o as f64).clamp(0.0, 1.0) as f32)
+}
+
+/// Draw a size right-aligned against `right`, with its share of the parent
+/// as a small bar to the left of it (when bars are on and there is room
+/// right of `left`). For tree rows.
+pub fn paint_right(ui: &egui::Ui, row: egui::Rect, left: f32, right: f32, bytes: u64, of: Option<u64>) {
+    const TEXT_W: f32 = 70.0;
+    const BAR_W: f32 = 46.0;
+    let p = ui.painter();
+    let y = row.center().y;
+    p.text(
+        egui::pos2(right, y),
+        egui::Align2::RIGHT_CENTER,
+        human_bytes(bytes),
+        egui::FontId::proportional(12.0),
+        color(bytes),
+    );
+    let bar_left = right - TEXT_W - BAR_W;
+    if bars()
+        && bar_left >= left
+        && let Some(f) = share(bytes, of)
+    {
+        let r = egui::Rect::from_min_size(egui::pos2(bar_left, y - 3.0), egui::vec2(BAR_W, 6.0));
+        p.rect_filled(r, 2, style::SURFACE2);
+        let mut fill = r;
+        fill.set_width((BAR_W * f).max(if f > 0.0 { 1.0 } else { 0.0 }));
+        p.rect_filled(fill, 2, ACCENT.gamma_multiply(0.85));
+    }
+}
+
+/// How much room [`paint_right`] takes.
+pub fn right_width() -> f32 {
+    if bars() { 124.0 } else { 74.0 }
+}
+
+/// The parent folder's scanned size (to show a share of).
+pub fn parent_bytes(path: &str) -> Option<u64> {
+    Path::new(&norm(path)).parent().and_then(|p| get(&p.to_string_lossy())).map(|s| s.bytes)
+}
+
+/// "12.3 GiB in 4,012 files and 30 folders, scanned 5 min ago".
+pub fn describe(s: &Size) -> String {
+    format!("{} {}", human_bytes(s.bytes), detail(s))
+}
+
+/// [`describe`] without the size itself.
+pub fn detail(s: &Size) -> String {
+    format!(
+        "in {} files and {} folders, scanned {}",
+        thousands(s.files),
+        thousands(s.dirs),
+        btu_core::time::ago(s.at, now())
+    )
+}
+
+pub fn thousands(n: u64) -> String {
+    let d = n.to_string();
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The Folder sizes menu and, while scanning, what the scan is up to.
+/// `here` is the folder in view (offered for scanning on its own).
+pub fn controls(ui: &mut egui::Ui, here: Option<&str>) {
+    let st = status();
+    let here = here.filter(|h| !h.is_empty() && Path::new(h).is_dir());
+    let mut msg: Option<Result<String, String>> = None;
+    ui.menu_button(style::label(icon::RULER, "Folder sizes"), |ui| {
+        ui.set_min_width(260.0);
+        if let Some(h) = here {
+            let label = if get(h).is_some() { "Scan this folder again" } else { "Scan this folder" };
+            if ui.button(style::label(icon::REFRESH, label)).on_hover_text(h).clicked() {
+                msg = Some(scan(h));
+                ui.close();
+            }
+        }
+        ui.menu_button(style::label(icon::DRIVE, "Scan a drive"), |ui| {
+            ui.set_min_width(240.0);
+            for d in drives() {
+                let root = norm(&d.root);
+                let used = match (d.total, d.free) {
+                    (Some(t), Some(f)) => format!("  ({} used)", human_bytes(t.saturating_sub(f))),
+                    _ => String::new(),
+                };
+                let name = if d.label.is_empty() { root.clone() } else { format!("{root}  {}", d.label) };
+                let known = get(&root).map(|s| format!(", scanned {}", btu_core::time::ago(s.at, now()))).unwrap_or_default();
+                if ui.button(format!("{name}{used}{known}")).clicked() {
+                    msg = Some(scan(&root));
+                    ui.close();
+                }
+            }
+        });
+        if ui
+            .add_enabled(!st.roots.is_empty(), egui::Button::new(style::label(icon::SYNC, "Scan everything again")))
+            .on_hover_text(if st.roots.is_empty() { "Nothing scanned yet".to_string() } else { st.roots.join("\n") })
+            .clicked()
+        {
+            msg = Some(rescan_all());
+            ui.close();
+        }
+        if ui
+            .add_enabled(st.running.is_some() || !st.queued.is_empty(), egui::Button::new(style::label(icon::CLOSE, "Stop scanning")))
+            .clicked()
+        {
+            stop();
+            ui.close();
+        }
+        ui.separator();
+        let mut on = bars();
+        if ui.checkbox(&mut on, "Show size bars").changed() {
+            set_bars(on);
+        }
+        if ui
+            .add_enabled(!st.roots.is_empty(), egui::Button::new(style::label(icon::DELETE, "Forget all sizes")))
+            .clicked()
+        {
+            forget_all();
+            ui.close();
+        }
+        if !st.roots.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("Scanned").size(11.5).color(MUTED));
+            for r in &st.roots {
+                let when = get(r).map(|s| format!("{}, {}", human_bytes(s.bytes), btu_core::time::ago(s.at, now()))).unwrap_or_default();
+                ui.label(RichText::new(format!("{r}  ({when})")).size(11.5).color(MUTED));
+            }
+        }
+    });
+    if let Some((root, files, bytes, took)) = &st.running {
+        super::busy_marker(ui);
+        ui.label(
+            RichText::new(format!("Scanning {root}: {} files, {} ({} s)", thousands(*files), human_bytes(*bytes), took.as_secs()))
+                .size(11.5)
+                .color(MUTED),
+        );
+        if !st.queued.is_empty() {
+            ui.label(RichText::new(format!("+{} waiting", st.queued.len())).size(11.5).color(MUTED));
+        }
+        if style::icon_button(ui, icon::CLOSE, "Stop scanning").clicked() {
+            stop();
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    } else if let Some(h) = here.and_then(get) {
+        ui.label(RichText::new(describe(&h)).size(11.5).color(MUTED));
+    }
+    match msg {
+        Some(Err(e)) => {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("sizes_msg"), e));
+        }
+        Some(Ok(_)) => {
+            ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::unique("sizes_msg")));
+        }
+        None => {}
+    }
+    if let Some(e) = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::unique("sizes_msg"))) {
+        ui.colored_label(style::RED, e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inside_respects_folder_boundaries() {
+        assert!(inside("c:\\users\\a", "c:\\users"));
+        assert!(inside("c:\\users", "c:\\users"));
+        assert!(inside("c:\\users", "c:\\"));
+        assert!(!inside("c:\\users2", "c:\\users"));
+        assert!(!inside("c:\\users", "c:\\users\\a"));
+    }
+
+    #[test]
+    fn a_rescan_corrects_the_folders_above() {
+        let mut s = Store::default();
+        let sz = |bytes, files, dirs| Size { bytes, files, dirs, at: 1 };
+        s.sizes.insert("c:\\".into(), sz(1000, 10, 3));
+        s.sizes.insert("c:\\a".into(), sz(600, 6, 2));
+        s.sizes.insert("c:\\a\\b".into(), sz(400, 4, 1));
+        s.sizes.insert("c:\\a\\b\\gone".into(), sz(100, 1, 0));
+        s.roots = vec!["C:\\".into()];
+        let fresh: HashMap<String, Size> = [("c:\\a\\b".to_string(), sz(900, 5, 0))].into();
+        merge(&mut s, "C:\\a\\b", fresh);
+        assert_eq!(s.sizes["c:\\a\\b"].bytes, 900);
+        assert!(!s.sizes.contains_key("c:\\a\\b\\gone"));
+        assert_eq!(s.sizes["c:\\a"], sz(1100, 7, 1));
+        assert_eq!(s.sizes["c:\\"], sz(1500, 11, 2));
+        assert_eq!(s.roots, vec!["C:\\".to_string()]);
+    }
+
+    #[test]
+    fn roots_keep_only_the_outermost() {
+        let mut r = vec!["D:\\x\\y".to_string()];
+        add_root(&mut r, "D:\\x");
+        add_root(&mut r, "D:\\x\\z");
+        add_root(&mut r, "C:\\");
+        assert_eq!(r, vec!["C:\\".to_string(), "D:\\x".to_string()]);
+    }
+
+    #[test]
+    fn saved_sizes_load_back() {
+        let dir = std::env::temp_dir().join(format!("btu-sizes-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("c.tsv"), "100\t2\t1\t50\tc:\\a\nbad line\n7\t1\t0\t50\tc:\\a\\b\n").unwrap();
+        std::fs::write(dir.join("roots.txt"), "C:\\a\n").unwrap();
+        let (sizes, roots) = load(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(sizes.len(), 2);
+        assert_eq!(sizes["c:\\a"], Size { bytes: 100, files: 2, dirs: 1, at: 50 });
+        assert_eq!(roots, vec!["C:\\a".to_string()]);
+        assert_eq!(drive_file("c:\\a").as_deref(), Some("c.tsv"));
+        assert_eq!(drive_file("\\\\server\\share"), None);
+    }
+
+    #[test]
+    fn numbers_get_thousands_separators() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1000), "1,000");
+        assert_eq!(thousands(1272763), "1,272,763");
+    }
+}

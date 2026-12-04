@@ -399,6 +399,10 @@ fn tree_card(
                 ui.add_space(6.0);
             }
         });
+        ui.horizontal(|ui| {
+            let here = tree.selected.clone().or_else(|| sel.sources.first().cloned());
+            super::sizes::controls(ui, here.as_deref());
+        });
         ui.add_space(4.0);
         if sel.sources.is_empty() {
             return;

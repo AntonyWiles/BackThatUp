@@ -185,12 +185,17 @@ impl Default for Details {
     }
 }
 
+/// A file's size, a folder's once it has been scanned.
+fn shown_size(e: &Entry) -> Option<u64> {
+    if e.dir { super::sizes::get(&e.full).map(|s| s.bytes) } else { Some(e.size) }
+}
+
 /// Folders first, then by the chosen column.
 pub fn sort(v: &mut [Entry], by: Sort, descending: bool) {
     v.sort_by(|a, b| {
         let o = match by {
             Sort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            Sort::Size => a.size.cmp(&b.size),
+            Sort::Size => shown_size(a).cmp(&shown_size(b)),
             Sort::Type => a.type_name().cmp(&b.type_name()),
             Sort::Modified => a.modified.cmp(&b.modified),
         };
@@ -407,8 +412,9 @@ impl Details {
                                 egui::Label::new(name).truncate().sense(Sense::click()),
                             );
                             super::menu::path_menu(&nr, &e.full, e.dir);
-                            let size = if e.dir { String::new() } else { human_bytes(e.size) };
-                            cell(ui, 80.0, row_h, egui::Label::new(RichText::new(size).color(MUTED)));
+                            let size = shown_size(e).map(human_bytes).unwrap_or_default();
+                            let c = if e.dir { shown_size(e).map_or(MUTED, super::sizes::color) } else { MUTED };
+                            cell(ui, 80.0, row_h, egui::Label::new(RichText::new(size).color(c)));
                             if details {
                                 cell(
                                     ui,
@@ -484,6 +490,8 @@ fn properties(ui: &mut egui::Ui, e: &Entry, s: Status) {
             );
             if !e.dir {
                 row("Size", format!("{} ({} bytes)", human_bytes(e.size), group(e.size)));
+            } else if let Some(s) = super::sizes::get(&e.full) {
+                row("Size", super::sizes::describe(&s));
             }
             row("Created", btu_core::time::format(e.created));
             row("Modified", btu_core::time::format(e.modified));

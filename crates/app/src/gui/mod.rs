@@ -25,6 +25,7 @@ mod recovery;
 mod restore;
 mod schedule;
 mod sizer;
+mod sizes;
 mod skip;
 mod skiplist;
 mod soft;
@@ -320,6 +321,7 @@ impl App {
             session_saved: Instant::now(),
         };
         app.reload();
+        sizes::init(&app.store.dir(), ctx);
         if !recovery {
             app.tidy_jobs();
             if let Some(s) = app.settings.session.clone() {

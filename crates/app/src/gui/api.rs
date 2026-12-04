@@ -215,7 +215,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "restore_open repo= (a folder, or a .btu backup file)", "restore_select index= (or id= in a .btu)", "restore_cd path=", "restore_pick path=",
             "restore_target path=", "restore_start", "restore_image file= (a .btu backup to a .img file)", "restore_disks", "restore_new_partition disk= size=", "restore_over root=", "restore_partition_panel on=", "restore_part index=", "restore_disk_panel on=", "restore_disk target= | file= [disk=]", "restore_mount", "restore_unmount", "test_restore", "verify full=", "restore_verify on=",
             "map_scan path=", "map_zoom path=[names...]", "map_tab tab=all|largest",
-            "menu path= action=open|reveal|copy|map|skip|unskip", "menu job= action=run|edit|toggle|open_dest", "menu_items path=",
+            "menu path= action=open|reveal|copy|map|sizes|skip|unskip", "menu job= action=run|edit|toggle|open_dest", "menu_items path=",
             "clean_scan [drives=C,D]", "clean_select id= on=", "clean_page page=overview|browse|results",
             "clean_delete confirm=true",
             "log_show repo=", "agent on=",
@@ -223,10 +223,47 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "commander_open [path=]", "commander_rows", "commander_select paths=[...]",
             "commander_key key=up|down|pageup|pagedown|home|end|enter|backspace|back|all|escape|f5 [shift=]",
             "commander_act action=backup|new_job|add_to|exclude|include|run|edit|restore [job=] [paths=[...]]",
+            "sizes action=scan|get|status|stop|rescan_all|forget|bars [path=] [on=]",
             "cancel", "stop_job name=", "wait [timeout_ms=]", "screenshot path=", "quit",
             "pointer_click x= y= [button=left|right] [double=]", "pointer_drag x= y= x2= y2= [steps=]",
             "picker_open [path=]", "picker_close", "bench_frames [n=60]",
         ])),
+        "sizes" => {
+            use super::sizes;
+            let size_json = |s: Option<sizes::Size>| {
+                s.map_or(Value::Null, |s| json!({ "bytes": s.bytes, "files": s.files, "dirs": s.dirs, "at": s.at }))
+            };
+            match arg_str(body, "action")? {
+                "scan" => sizes::scan(arg_str(body, "path")?).map(Value::from),
+                "get" => Ok(size_json(sizes::get(arg_str(body, "path")?))),
+                "status" => {
+                    let st = sizes::status();
+                    Ok(json!({
+                        "running": st.running.map(|(root, files, bytes, _)| json!({ "root": root, "files": files, "bytes": bytes })),
+                        "queued": st.queued,
+                        "roots": st.roots,
+                        "last": st.last,
+                        "loading": st.loading,
+                        "bars": sizes::bars(),
+                    }))
+                }
+                "stop" => {
+                    sizes::stop();
+                    Ok(json!("stopping"))
+                }
+                "rescan_all" => sizes::rescan_all().map(Value::from),
+                "forget" => {
+                    sizes::forget_all();
+                    Ok(json!("forgotten"))
+                }
+                "bars" => {
+                    let on = body.get("on").and_then(Value::as_bool).ok_or("on= true or false")?;
+                    sizes::set_bars(on);
+                    Ok(json!(on))
+                }
+                a => Err(format!("no sizes action '{a}'")),
+            }
+        }
         "picker_open" => {
             let start = body.get("path").and_then(Value::as_str).unwrap_or("");
             app.picker = Some(super::picker::Picker::new(super::PickTarget::MapRoot, start));
@@ -665,7 +702,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             } else {
                 let path = arg_str(body, "path")?;
                 let act = menu::PathAct::parse(action).ok_or_else(|| {
-                    format!("no action '{action}'; use open, reveal, copy, map, skip or unskip")
+                    format!("no action '{action}'; use open, reveal, copy, map, sizes, skip or unskip")
                 })?;
                 menu::Request::Path(path.to_string(), act)
             };

@@ -326,12 +326,7 @@ impl Tree {
                             }
                             Row::Root(full) => (0, *full, RichText::new(*full).strong(), true),
                             Row::Dir(depth, name, full) => (*depth, *full, RichText::new(*name), true),
-                            Row::File(depth, name, full, size) => (
-                                *depth,
-                                *full,
-                                RichText::new(format!("{name}   {}", human_bytes(*size))),
-                                false,
-                            ),
+                            Row::File(depth, name, full, _) => (*depth, *full, RichText::new(*name), false),
                             Row::Note(depth, text) => {
                                 ui.add_space(*depth as f32 * 18.0 + 18.0 + 30.0);
                                 ui.weak(text);
@@ -393,7 +388,29 @@ impl Tree {
                         } else {
                             text
                         };
-                        let l = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+                        // The size at the right edge: a file's own, a
+                        // folder's once it has been scanned.
+                        let row_rect = ui.max_rect();
+                        let size = match row {
+                            Row::File(_, _, _, size) => Some(*size),
+                            _ => super::sizes::get(path).map(|s| s.bytes),
+                        };
+                        let room = if size.is_some() { super::sizes::right_width() + 8.0 } else { 0.0 };
+                        let text_w = (row_rect.right() - ui.cursor().left() - room).max(40.0);
+                        let l = ui
+                            .scope(|ui| {
+                                ui.set_max_width(text_w);
+                                ui.add(egui::Label::new(text).truncate().sense(egui::Sense::click()))
+                            })
+                            .inner;
+                        if let Some(b) = size {
+                            let of = match row {
+                                Row::Drive(..) => None,
+                                _ => super::sizes::parent_bytes(path),
+                            };
+                            let left = l.rect.right() + 6.0;
+                            super::sizes::paint_right(ui, row_rect, left, row_rect.right() - 8.0, b, of);
+                        }
                         super::menu::path_menu(&l, path, is_dir);
                         if is_dir && l.clicked() {
                             // Show its files beside the tree; a second click on

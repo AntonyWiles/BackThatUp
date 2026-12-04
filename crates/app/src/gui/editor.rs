@@ -2382,6 +2382,10 @@ fn what_to_back_up(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut 
             picker_button(ui, pick, PickTarget::JobSource, "Add a folder");
         });
     });
+    ui.horizontal(|ui| {
+        let here = ed.tree.selected.clone().or_else(|| ed.sel.sources.first().cloned());
+        super::sizes::controls(ui, here.as_deref());
+    });
     if let Some(p) = picker::inline(pick, ui, PickTarget::JobSource) {
         ed.tick(&p, true);
         ed.tree.reveal(&ed.sel);

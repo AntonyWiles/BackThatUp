@@ -600,6 +600,73 @@ fn backup_commander_keyboard_and_folders_changed_since_backup() {
     assert_eq!(row["attention"], json!(true));
 }
 
+/// Wait until no folder-size scan is running or waiting.
+fn sizes_settle(w: &Win) -> Value {
+    for _ in 0..300 {
+        let st = w.ok("sizes", json!({ "action": "status" }));
+        if st["running"].is_null() && st["queued"].as_array().unwrap().is_empty() {
+            return st;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("folder sizes never finished scanning");
+}
+
+#[test]
+fn folder_sizes_scan_on_request_and_show_in_the_commander() {
+    let w = Win::open("sizes");
+    let data = w.path("data");
+    let big = data.join("big");
+    write(&big.join("deep").join("a.bin"), &vec![1u8; 5000]);
+    write(&data.join("small").join("b.txt"), b"0123456789");
+    let s = |p: &Path| p.to_string_lossy().to_string();
+    let get = |p: &Path| w.ok("sizes", json!({ "action": "get", "path": s(p) }));
+
+    // Nothing is scanned until asked.
+    w.ok("commander_open", json!({ "path": s(&data) }));
+    assert!(get(&data).is_null());
+    assert!(cmd_row(&w, "big")["bytes"].is_null());
+    assert!(w.err("sizes", json!({ "action": "rescan_all" })).contains("nothing"));
+    assert!(w.err("sizes", json!({ "action": "scan", "path": s(&data.join("nope")) })).contains("not a folder"));
+
+    // Scan the folder: every folder in it gets its total.
+    w.ok("sizes", json!({ "action": "scan", "path": s(&data) }));
+    let st = sizes_settle(&w);
+    assert_eq!(st["roots"], json!([s(&data)]), "{st}");
+    assert!(st["last"].as_str().unwrap().contains("Scanned"), "{st}");
+    let d = get(&data);
+    assert_eq!((d["bytes"].as_u64(), d["files"].as_u64(), d["dirs"].as_u64()), (Some(5010), Some(2), Some(3)), "{d}");
+    assert_eq!(get(&big.join("deep"))["bytes"], json!(5000));
+    assert_eq!(cmd_row(&w, "big")["bytes"], json!(5000));
+    assert_eq!(cmd_row(&w, "small")["bytes"], json!(10));
+
+    // Scanning one folder again corrects the folders above it, and only
+    // that folder is read again.
+    write(&big.join("c.bin"), &vec![2u8; 1000]);
+    write(&data.join("small").join("late.txt"), b"not seen yet");
+    w.ok("menu", json!({ "path": s(&big), "action": "sizes" }));
+    sizes_settle(&w);
+    assert_eq!(get(&big)["bytes"], json!(6000));
+    assert_eq!(get(&data)["bytes"], json!(6010));
+    assert_eq!(get(&data.join("small"))["bytes"], json!(10));
+
+    // Scan everything again picks up the rest; it is kept beside the jobs.
+    w.ok("sizes", json!({ "action": "rescan_all" }));
+    sizes_settle(&w);
+    assert_eq!(get(&data)["bytes"], json!(6022));
+    let letter = s(&data).chars().next().unwrap().to_ascii_lowercase();
+    let kept = w.path("cfg").join("sizes").join(format!("{letter}.tsv"));
+    let text = fs::read_to_string(&kept).unwrap();
+    assert!(text.lines().any(|l| l.starts_with("6022\t")), "{text}");
+
+    // Bars can be switched off; forgetting clears it all.
+    assert_eq!(w.ok("sizes", json!({ "action": "bars", "on": false })), json!(false));
+    assert_eq!(w.ok("sizes", json!({ "action": "status" }))["bars"], json!(false));
+    w.ok("sizes", json!({ "action": "forget" }));
+    assert!(get(&data).is_null());
+    assert!(!kept.exists());
+}
+
 #[test]
 fn job_list_menu_runs_edits_and_toggles_jobs() {
     let w = Win::open("jobmenu");

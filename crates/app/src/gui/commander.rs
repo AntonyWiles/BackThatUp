@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use super::details::{self, Entry};
 use super::menu::{self, PathAct};
 use super::style::{self, ACCENT, ACCENT_BG, AMBER, GREEN, MUTED, RED, icon};
-use super::{App, Tab, backups, editor, files, job_health, now_secs, restore};
+use super::{App, Tab, backups, editor, files, job_health, now_secs, restore, sizes};
 
 const HIDDEN: u32 = 0x2;
 const SYSTEM: u32 = 0x4;
@@ -80,6 +80,9 @@ pub struct Row {
     pub e: Entry,
     pub hits: Vec<Hit>,
     pub look: Look,
+    /// How big it is: a file's size, a drive's used space, a folder's
+    /// scanned size (None until it is scanned).
+    pub bytes: Option<u64>,
 }
 
 /// Something to do, from a button, a menu or the control API.
@@ -813,6 +816,7 @@ impl View {
         };
         let f = self.filter.trim().to_lowercase();
         let (show, hidden) = (self.show, self.show_hidden);
+        let drive_list = self.folder.is_none();
         self.coverage(cfg);
         let cov = self.cov.as_ref().expect("just built").1.clone();
         let mut rows: Vec<Row> = all
@@ -823,7 +827,12 @@ impl View {
                 let hits = cov.hits(&e.full, e.dir, e.size);
                 let mut look = look(cfg, state, &cov, &hits, &e, now);
                 self.check_folder(&mut look, &e, ctx);
-                Row { e, hits, look }
+                let bytes = if e.dir && !drive_list {
+                    sizes::get(&e.full).map(|s| s.bytes)
+                } else {
+                    Some(e.size)
+                };
+                Row { e, hits, look, bytes }
             })
             .filter(|r| match show {
                 Show::All => true,
@@ -843,7 +852,7 @@ impl View {
         rows.sort_by(|a, b| {
             let o = match by {
                 Sort::Name => a.e.name.to_lowercase().cmp(&b.e.name.to_lowercase()),
-                Sort::Size => a.e.size.cmp(&b.e.size),
+                Sort::Size => a.bytes.cmp(&b.bytes),
                 Sort::Modified => a.e.modified.cmp(&b.e.modified),
                 Sort::Status => (rank(a.look.status), !a.look.attention)
                     .cmp(&(rank(b.look.status), !b.look.attention)),
@@ -1423,6 +1432,8 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
             }
         }
         ui.separator();
+        sizes::controls(ui, v.folder.as_deref());
+        ui.separator();
         for (st, color, text) in [
             (Status::Backed, GREEN, "Backed up"),
             (Status::Partly, ACCENT, "Partly"),
@@ -1466,9 +1477,10 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
     let partly = n(&|r| r.look.status == Status::Partly);
     let attention = n(&|r| r.look.attention);
     let not = rows.len() - backed - partly;
+    let here = v.folder.as_deref().and_then(sizes::get).map(|s| format!(" \u{00B7} {} here", human_bytes(s.bytes))).unwrap_or_default();
     ui.label(
         RichText::new(format!(
-            "{} items: {backed} backed up, {partly} partly, {not} not backed up or excluded{}",
+            "{} items: {backed} backed up, {partly} partly, {not} not backed up or excluded{}{here}",
             rows.len(),
             if attention > 0 { format!(", {attention} need a look") } else { String::new() }
         ))
@@ -1635,6 +1647,13 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                 for &i in &starts {
                     chip(ui, app, i, ChipKind::Starts);
                 }
+                if !pc && let Some(s) = sizes::get(&r.full) {
+                    let row = ui.max_rect();
+                    let left = ui.cursor().left() + 4.0;
+                    let right = (row.right() - 6.0).max(left + 74.0);
+                    let of = if r.drive { None } else { sizes::parent_bytes(&r.full) };
+                    sizes::paint_right(ui, row, left, right, s.bytes, of);
+                }
                 if !pc && let Some(cov) = &cov {
                     let p = vec![r.full.clone()];
                     l.context_menu(|ui| context_menu(ui, &app.cfg, cov, &p, acts));
@@ -1648,6 +1667,35 @@ fn tree(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         if !v.open.remove(&k) {
             v.open.insert(k);
         }
+    }
+}
+
+/// The Size cell: the size, with a bar behind it for its share of the open
+/// folder (when that has been scanned and bars are on).
+fn size_cell(ui: &mut egui::Ui, w: f32, h: f32, r: &Row, of: Option<u64>, drive: bool, dim: &dyn Fn(Color32) -> Color32) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::hover());
+    let Some(b) = r.bytes else { return };
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    if !drive
+        && sizes::bars()
+        && let Some(f) = sizes::share(b, of)
+    {
+        let bar = egui::Rect::from_min_size(rect.left_top() + egui::vec2(0.0, 3.0), egui::vec2((rect.width() - 4.0) * f, rect.height() - 6.0));
+        p.rect_filled(bar, 3, ACCENT.gamma_multiply(0.28));
+    }
+    let c = if r.e.dir && !drive { sizes::color(b) } else { MUTED };
+    p.text(
+        rect.right_center() - egui::vec2(8.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        human_bytes(b),
+        egui::FontId::proportional(12.5),
+        dim(c),
+    );
+    if r.e.dir
+        && !drive
+        && let Some(s) = sizes::get(&r.e.full)
+    {
+        resp.on_hover_text(sizes::describe(&s));
     }
 }
 
@@ -1672,6 +1720,8 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
     let name_w = if cw[COL_NAME] > 0.0 { cw[COL_NAME] } else { (w - fixed).max(140.0) };
     let gap = ui.spacing().item_spacing.x;
     let row_h = ui.spacing().interact_size.y;
+    // The open folder's size, which each row's bar is a share of.
+    let folder_bytes = v.folder.as_deref().and_then(sizes::get).map(|s| s.bytes);
     egui::ScrollArea::horizontal()
         .id_salt("cmd_list_h")
         .auto_shrink([false, false])
@@ -1820,8 +1870,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                     egui::Label::new(name).truncate().sense(Sense::click()),
                                 );
                                 row_name_x.get_or_insert(nr.rect.left());
-                                let size = if r.e.dir && !drive { String::new() } else { human_bytes(r.e.size) };
-                                cell(ui, cw[COL_SIZE], row_h, egui::Label::new(RichText::new(size).color(dim(MUTED))).truncate());
+                                size_cell(ui, cw[COL_SIZE], row_h, r, folder_bytes, drive, &dim);
                                 if v.show_dates {
                                     let m = if r.e.modified == 0 { String::new() } else { time::format(r.e.modified) };
                                     cell(ui, cw[COL_MODIFIED], row_h, egui::Label::new(RichText::new(m).color(dim(MUTED))).truncate());
@@ -1969,6 +2018,26 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
                 .size(11.5)
                 .color(MUTED),
         );
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            match sizes::get(&e.full) {
+                Some(s) => {
+                    ui.label(RichText::new(human_bytes(s.bytes)).family(style::semibold()).color(sizes::color(s.bytes)));
+                    ui.label(RichText::new(sizes::detail(&s)).size(11.5).color(MUTED));
+                }
+                None => {
+                    ui.label(RichText::new("Size not scanned").size(11.5).color(MUTED));
+                }
+            }
+            let again = sizes::get(&e.full).is_some();
+            if ui
+                .small_button(style::label(icon::RULER, if again { "Scan again" } else { "Scan size" }))
+                .on_hover_text("Total this folder and every folder in it")
+                .clicked()
+            {
+                acts.push(Act::Path(e.full.clone(), PathAct::Sizes));
+            }
+        });
     }
     ui.add_space(6.0);
     egui::Frame::new()
@@ -2525,6 +2594,7 @@ pub fn rows_json(app: &mut App, ctx: &egui::Context) -> Value {
             "name": r.e.name,
             "path": r.e.full,
             "dir": r.e.dir,
+            "bytes": r.bytes,
             "status": format!("{:?}", r.look.status),
             "word": r.look.word,
             "changed": r.look.changed,
@@ -2656,6 +2726,7 @@ mod tests {
                 since: None,
                 changed: None,
             },
+            bytes: None,
         };
         let rows = vec![row("C:\\T\\a", true), row("C:\\T\\b", true), row("C:\\T\\c.txt", false)];
         let mut v = View { folder: Some("C:\\T".into()), page: 2, ..View::default() };
