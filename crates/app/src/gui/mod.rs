@@ -259,6 +259,9 @@ impl App {
             rec_confirm: None,
         };
         app.reload();
+        if !recovery {
+            app.tidy_jobs();
+        }
         if api {
             match api::start(&app.store.dir(), ctx) {
                 Ok(s) => app.api = Some(s),
@@ -270,6 +273,35 @@ impl App {
             app.log_repo = j.destination.clone();
         }
         app
+    }
+
+    /// Jobs saved when ticking a file meant "its folder, less everything
+    /// else": a folder mostly left out becomes what is kept of it (see
+    /// `Selection::fold`), so what was never picked shows as not backed
+    /// up rather than excluded. Jobs that take one folder are left alone.
+    fn tidy_jobs(&mut self) {
+        let mut cfg = self.cfg.clone();
+        let mut names = Vec::new();
+        for j in cfg.jobs.iter_mut().filter(|j| !j.kind.one_source() && !j.skip.is_empty()) {
+            let before = j.selection();
+            let mut sel = before.clone();
+            sel.fold(&files::children);
+            if sel != before {
+                j.sources = sel.sources;
+                j.skip = sel.skip;
+                names.push(j.name.clone());
+            }
+        }
+        if names.is_empty() || cfg.jobs.iter().any(|j| j.validate().is_err()) {
+            return;
+        }
+        match self.store.save(&cfg) {
+            Ok(()) => {
+                crate::applog::log(&format!("tidied what {} back up: picked items, not exclusions", names.join(", ")));
+                self.cfg = cfg;
+            }
+            Err(e) => self.toast(e, false),
+        }
     }
 
     fn reload(&mut self) {

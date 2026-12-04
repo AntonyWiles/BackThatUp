@@ -1576,13 +1576,20 @@ fn files_picked_one_by_one_are_backed_up_alone() {
     let mut paths: Vec<&str> = snaps[0].1.entries.iter().map(|e| e.path.as_str()).collect();
     paths.sort();
     assert_eq!(paths, ["a.md", "b.py"]);
-    // Retention finds the snapshot as the job's own.
+    // Another job backs up the whole folder into the same repository.
+    let whole = plain_job("whole", Kind::Versioned, &[&root], &repo);
+    let rec = runner::run_job(&store, &whole, &mut |_| {});
+    assert!(rec.ok, "{}", rec.summary);
+    // Retention finds the job's own snapshots, and only those.
     let mut job = job;
     job.retention = Retention { last: 1, ..Default::default() };
     write(&a, "a2");
     let rec = runner::run_job(&store, &job, &mut |_| {});
     assert!(rec.ok, "{}", rec.summary);
-    assert_eq!(btu_core::Repo::open(&repo).unwrap().snapshots().unwrap().len(), 1, "{}", rec.summary);
+    let snaps = btu_core::Repo::open(&repo).unwrap().snapshots().unwrap();
+    let only: Vec<usize> = snaps.iter().map(|(_, s)| s.ignore.only_names().len()).collect();
+    assert_eq!(snaps.len(), 2, "{}", rec.summary);
+    assert!(only.contains(&2) && only.contains(&0), "the picked job's newest and the whole folder's: {only:?}");
 }
 
 #[test]

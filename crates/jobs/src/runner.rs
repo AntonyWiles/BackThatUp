@@ -483,20 +483,32 @@ fn read_path(vmounts: Option<&crate::vdisk::Mounts>, s: &str) -> PathBuf {
 }
 
 /// The job's snapshots in a shared repository. Files picked one by one
-/// are backed up as their folder (see [`Job::run_roots`]), so a source
-/// that is not a folder also owns its folder's snapshots.
+/// are backed up as their folder taking only those names (see
+/// [`Job::run_roots`]), which the snapshot's rules record: such a snapshot
+/// is the job's when it took one of the job's files. Needs no look at the
+/// disk, so it works for files inside a virtual disk too.
 pub(crate) fn own_snapshots(sources: &[String]) -> impl Fn(&btu_core::Snapshot) -> bool + '_ {
     let host = std::env::var("COMPUTERNAME").unwrap_or_default();
-    let folders: Vec<PathBuf> = sources
+    let picked: Vec<(PathBuf, String)> = sources
         .iter()
-        .filter(|s| !crate::vdisk::is_virtual(s) && !Path::new(s).is_dir())
-        .filter_map(|s| Path::new(s).parent().map(Path::to_path_buf))
+        .filter_map(|s| {
+            let p = Path::new(s);
+            Some((p.parent()?.to_path_buf(), p.file_name()?.to_string_lossy().to_lowercase()))
+        })
         .collect();
     move |s| {
         let snap = Path::new(&s.source);
-        s.host.eq_ignore_ascii_case(&host)
-            && (sources.iter().any(|src| fsutil::same(Path::new(src), snap))
-                || folders.iter().any(|f| fsutil::same(f, snap)))
+        if !s.host.eq_ignore_ascii_case(&host) {
+            return false;
+        }
+        if sources.iter().any(|src| fsutil::same(Path::new(src), snap)) {
+            return true;
+        }
+        let only = s.ignore.only_names();
+        !only.is_empty()
+            && picked
+                .iter()
+                .any(|(folder, name)| fsutil::same(folder, snap) && only.contains(&name.as_str()))
     }
 }
 
@@ -1372,6 +1384,43 @@ fn sync_watches(
 #[cfg(test)]
 mod tests {
     use super::Outcome;
+
+    fn snap(source: &str, ignore: btu_core::Ignore) -> btu_core::Snapshot {
+        btu_core::Snapshot {
+            time: 0,
+            time_ns: 0,
+            host: std::env::var("COMPUTERNAME").unwrap_or_default(),
+            source: source.into(),
+            vss: false,
+            partition: None,
+            image: None,
+            files: 0,
+            dirs: 0,
+            bytes: 0,
+            excluded: 0,
+            ignore,
+            errors: Vec::new(),
+            restored: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn files_picked_inside_a_virtual_disk_own_their_snapshots() {
+        // Nothing here exists: ownership comes from the recorded rules.
+        let root = r"Z:\vm\guest.vhdx\p2\root";
+        let sources = vec![format!(r"{root}\a.md"), format!(r"{root}\b.py")];
+        let own = super::own_snapshots(&sources);
+        let mut picked = btu_core::Ignore::new();
+        picked.add("*.tmp").unwrap();
+        picked.only(&["A.md".into(), "b.py".into()]);
+        assert!(own(&snap(root, picked)));
+        let mut other = btu_core::Ignore::new();
+        other.only(&["c.txt".into()]);
+        assert!(!own(&snap(root, other)), "another job's picked files");
+        assert!(!own(&snap(root, btu_core::Ignore::new())), "the whole folder: another job's");
+        assert!(own(&snap(&sources[0], btu_core::Ignore::new())), "a source itself");
+    }
 
     #[test]
     fn summary_names_unreadable_files() {

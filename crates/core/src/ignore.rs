@@ -136,6 +136,18 @@ impl Ignore {
         self.rules = rules;
     }
 
+    /// The names set by [`Ignore::only`] (lowercase), if it was used.
+    pub fn only_names(&self) -> Vec<&str> {
+        match self.rules.first() {
+            Some(r) if r.text == "/*" && !r.negate => self.rules[1..]
+                .iter()
+                .take_while(|r| r.negate && r.anchored && r.segments.len() == 1 && r.text.starts_with("!/"))
+                .map(|r| r.segments[0].as_str())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Add every rule in a text (the contents of an ignore file).
     pub fn add_lines(&mut self, text: &str) -> Result<()> {
         for line in text.lines() {
@@ -314,6 +326,9 @@ mod tests {
         assert!(i.excluded("x.tmp", false, 0), "other rules still apply");
         assert!(i.excluded("other.md", false, 0));
         assert!(i.excluded("otherdir", true, 0));
+        assert_eq!(i.only_names(), ["notes.md", "keep", "x.tmp"]);
+        assert!(ig(&["/*", "*.tmp"]).only_names().is_empty());
+        assert!(ig(&["*.tmp"]).only_names().is_empty());
     }
 
     #[test]
