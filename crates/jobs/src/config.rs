@@ -1,8 +1,8 @@
 //! Job definitions and their run history, stored as JSON.
 //!
-//! The config lives in `%ProgramData%\BackThatUp\config.json` so the GUI,
-//! the command line and the background agent/service all see the same jobs.
-//! `BTU_CONFIG` (or `--config`) points somewhere else. Run history is kept
+//! The config lives in `config.json` next to `btu.exe`, so the program is
+//! portable and the GUI, the command line and the background agent/service
+//! all see the same jobs. `BTU_CONFIG` (or `--config`) points somewhere else. Run history is kept
 //! next to it in `state.json`, and sync bookkeeping in `sync\<job>.json`.
 
 use std::collections::BTreeMap;
@@ -791,14 +791,79 @@ pub struct Store {
 }
 
 impl Store {
+    /// `BTU_CONFIG`, else `config.json` next to the program, so the program
+    /// and its settings travel together.
     pub fn default_path() -> PathBuf {
         if let Some(p) = std::env::var_os("BTU_CONFIG") {
             return PathBuf::from(p);
         }
-        let base = std::env::var_os("ProgramData")
+        Store::exe_dir().join("config.json")
+    }
+
+    /// The folder this program's file is in (the working folder if that
+    /// can't be found).
+    pub fn exe_dir() -> PathBuf {
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(Path::to_path_buf))
+            .unwrap_or_default()
+    }
+
+    /// Where versions before the move to the program's folder kept their
+    /// settings.
+    pub fn old_dir() -> PathBuf {
+        std::env::var_os("ProgramData")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        base.join("BackThatUp").join("config.json")
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("BackThatUp")
+    }
+
+    /// Bring the settings an older version left in `old` over to this
+    /// store's folder, once: only when this folder has no job file yet and
+    /// `old` has one. Files are copied, then the copied ones removed from
+    /// `old`; anything that fails to copy is left where it was. Returns what
+    /// happened, for the log, or None when there was nothing to do.
+    pub fn take_over_from(&self, old: &Path) -> Option<String> {
+        let dir = self.dir();
+        if self.config_path.exists() || !old.join("config.json").is_file() {
+            return None;
+        }
+        if same_dir(old, &dir) {
+            return None;
+        }
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return Some(format!("could not bring settings over from {}: {}: {e}", old.display(), dir.display()));
+        }
+        let mut moved = Vec::new();
+        let mut failed = Vec::new();
+        for name in ["config.json", "state.json", "settings.json", "commander.json", "sync", "logs"] {
+            let from = old.join(name);
+            if !from.exists() {
+                continue;
+            }
+            let to = dir.join(name);
+            match copy_all(&from, &to) {
+                Ok(()) => {
+                    let _ = if from.is_dir() { std::fs::remove_dir_all(&from) } else { std::fs::remove_file(&from) };
+                    moved.push(name);
+                }
+                Err(e) => failed.push(format!("{name}: {e}")),
+            }
+        }
+        // The rest (lock, mounts, api.json) only matters while a program
+        // runs: tidy it away, and the folder if that leaves it empty. Folders
+        // only go when empty, so nothing in use is lost.
+        if failed.is_empty() {
+            let _ = std::fs::remove_file(old.join("scheduler.lock"));
+            let _ = std::fs::remove_file(old.join("api.json"));
+            let _ = std::fs::remove_dir(old.join("mounts"));
+            let _ = std::fs::remove_dir(old);
+        }
+        let mut msg = format!("settings brought over from {} to {}: {}", old.display(), dir.display(), moved.join(", "));
+        if !failed.is_empty() {
+            msg.push_str(&format!("; left behind: {}", failed.join("; ")));
+        }
+        Some(msg)
     }
 
     pub fn new(config_path: Option<PathBuf>) -> Store {
@@ -882,6 +947,29 @@ pub(crate) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Opt
             .map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Whether two folders are the same one (compared fully resolved when they
+/// both exist).
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// Copy a file, or a folder and everything in it.
+fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from.is_dir() {
+        fs::create_dir_all(to)?;
+        for e in fs::read_dir(from)? {
+            let e = e?;
+            copy_all(&e.path(), &to.join(e.file_name()))?;
+        }
+        Ok(())
+    } else {
+        fs::copy(from, to).map(|_| ())
     }
 }
 

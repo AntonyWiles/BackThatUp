@@ -216,9 +216,9 @@ impl Default for Layout {
     }
 }
 
-fn layout_path() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(Path::new(&base).join("BackThatUp").join("commander.json"))
+/// Kept with the other settings, next to the job file.
+fn layout_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("commander.json")
 }
 
 impl View {
@@ -236,10 +236,10 @@ impl View {
 
     /// Load the saved layout on first use; save it when it has changed
     /// (not mid-drag).
-    fn sync_layout(&mut self, ctx: &egui::Context) {
+    fn sync_layout(&mut self, ctx: &egui::Context, dir: &Path) {
         let Some(saved) = &self.saved else {
-            let l: Layout = layout_path()
-                .and_then(|p| std::fs::read(p).ok())
+            let l: Layout = std::fs::read(layout_path(dir))
+                .ok()
                 .and_then(|raw| serde_json::from_slice(&raw).ok())
                 .unwrap_or_else(|| self.layout());
             self.col_w = l.col_w;
@@ -261,14 +261,11 @@ impl View {
         if now == *saved || ctx.input(|i| i.pointer.any_down()) {
             return;
         }
-        if let Some(p) = layout_path() {
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let tmp = p.with_extension("tmp");
-            if std::fs::write(&tmp, serde_json::to_vec_pretty(&now).expect("serializes")).is_ok() {
-                let _ = std::fs::rename(&tmp, &p);
-            }
+        let p = layout_path(dir);
+        let _ = std::fs::create_dir_all(dir);
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, serde_json::to_vec_pretty(&now).expect("serializes")).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
         }
         self.saved = Some(now);
     }
@@ -1265,10 +1262,11 @@ fn context_menu(ui: &mut egui::Ui, cfg: &Config, cov: &Coverage, paths: &[String
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut v = std::mem::take(&mut app.commander);
-    v.sync_layout(ctx);
+    let dir = app.store.dir();
+    v.sync_layout(ctx, &dir);
     let mut acts = Vec::new();
     draw(&mut v, app, ui, &mut acts);
-    v.sync_layout(ctx);
+    v.sync_layout(ctx, &dir);
     app.commander = v;
     for a in acts {
         match apply(app, ctx, a) {

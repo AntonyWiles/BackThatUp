@@ -216,8 +216,9 @@ CLEAN UP:
                                     since the preview are left alone
     clean --list                    The rules and the folders each one looks in
 
-    --config FILE                   Use this job file instead of
-                                    %ProgramData%\\BackThatUp\\config.json (or BTU_CONFIG)
+    --config FILE                   Use this job file instead of config.json next to
+                                    btu.exe (or BTU_CONFIG). Settings, run history and
+                                    the app log are kept next to the job file
 
     gui [--api]                     Open the window (also what plain 'btu' does).
                                     --api: let 'btu ctl' drive it (127.0.0.1 only,
@@ -257,9 +258,17 @@ fn main() -> ExitCode {
         config = Some(PathBuf::from(args.remove(i + 1)));
         args.remove(i);
     }
+    let default_place = config.is_none() && std::env::var_os("BTU_CONFIG").is_none();
     let store = Store::new(config);
     applog::set_dir(&store.dir());
     applog::install_panic_hook();
+    // Settings used to live in %ProgramData%\BackThatUp: bring them next to
+    // the program the first time this one runs.
+    if default_place {
+        if let Some(m) = store.take_over_from(&Store::old_dir()) {
+            applog::log(&m);
+        }
+    }
     let (cmd, rest) = match args.split_first() {
         Some((c, r)) => (c.as_str(), r),
         None => ("gui", &[][..]),

@@ -164,7 +164,8 @@ edit in the middle of a large file stores roughly one new chunk.
    snapshots, prune unused data), repository lock, interrupted-backup
    recovery, test restore, repair, logging.
 5. **Mirror and sync jobs**, scheduling, file watcher *(done)*. Jobs are
-   saved in `%ProgramData%\BackThatUp\config.json`; `btu agent` runs them on
+   saved in `config.json` next to `btu.exe` (with the other settings, run
+   history and the app log, so the program is portable); `btu agent` runs them on
    schedule and when watched folders change. (The NTFS change journal for
    faster change detection is still to do.)
 6. **GUI** *(done)*: home page (job health, run now), Backup commander

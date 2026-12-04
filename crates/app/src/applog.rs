@@ -1,6 +1,5 @@
-//! The app's own log: `logs\app.log` next to the job file (normally
-//! `%ProgramData%\BackThatUp\logs\app.log`; with `--config` or `BTU_CONFIG`,
-//! next to that file instead).
+//! The app's own log: `logs\app.log` next to the job file (normally next to
+//! `btu.exe`; with `--config` or `BTU_CONFIG`, next to that file instead).
 //!
 //! Records starts, exits (with the exit reason), errors and panics, so that a
 //! window that vanishes leaves a trace. Backup activity is logged separately,
@@ -23,11 +22,10 @@ pub fn set_dir(config_dir: &Path) {
 
 fn path() -> PathBuf {
     let dir = DIR.get().cloned().unwrap_or_else(|| {
-        std::env::var_os("ProgramData")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-            .join("BackThatUp")
-            .join("logs")
+        btu_jobs::config::Store::default_path()
+            .parent()
+            .map(|d| d.join("logs"))
+            .unwrap_or_default()
     });
     dir.join("app.log")
 }

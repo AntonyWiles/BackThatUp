@@ -1,7 +1,7 @@
 //! The window, driven end to end through its control API (`btu gui --api`).
 //!
 //! Each test opens its own window on a throwaway job file in a temp folder,
-//! so the real jobs in %ProgramData% are never touched. `BTU_NO_SHELL` stops
+//! so the real jobs next to btu.exe are never touched. `BTU_NO_SHELL` stops
 //! the right-click "Open"/"Show in Explorer" items from popping up Explorer.
 //!
 //! Nothing here deletes anything outside the temp folders: `clean_delete`

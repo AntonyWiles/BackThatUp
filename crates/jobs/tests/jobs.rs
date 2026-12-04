@@ -1653,3 +1653,29 @@ fn paths_longer_than_260_characters() {
         }
     }
 }
+
+#[test]
+fn settings_are_brought_over_once_from_the_old_folder() {
+    let t = TempDir::new("takeover");
+    let old = t.0.join("ProgramData").join("BackThatUp");
+    write(&old.join("config.json"), "{\"jobs\":[]}");
+    write(&old.join("state.json"), "{}");
+    write(&old.join("sync").join("Docs.json"), "{}");
+    write(&old.join("scheduler.lock"), "");
+    let store = Store::new(Some(t.0.join("exe").join("config.json")));
+
+    let msg = store.take_over_from(&old).expect("something to bring over");
+    assert!(msg.contains("config.json"), "{msg}");
+    assert!(store.config_path.is_file());
+    assert!(store.state_path().is_file());
+    assert!(store.sync_state_path("Docs").is_file());
+    assert!(!old.join("config.json").exists(), "the old job file is removed");
+    assert!(!old.join("sync").exists());
+    assert!(!store.dir().join("scheduler.lock").exists(), "only lasting settings move");
+    assert!(!old.exists(), "the emptied old folder is removed");
+
+    // Once only: an existing job file next to the program is never replaced.
+    write(&old.join("config.json"), "{\"jobs\":[]}");
+    assert!(store.take_over_from(&old).is_none());
+    assert!(old.join("config.json").exists());
+}
