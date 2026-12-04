@@ -1101,10 +1101,6 @@ fn settings_always_admin_and_the_service_state() {
     assert_eq!(w.state()["always_admin"], json!(false));
     assert!(w.err("settings_set", json!({ "always_admin": "yes" })).contains("true or false"));
     assert!(w.err("service", json!({ "action": "explode" })).contains("unknown"));
-    if s["banner"] == json!(true) {
-        w.ok("banner_close", json!({}));
-        assert_eq!(w.state()["banner"], json!(false));
-    }
 }
 
 #[test]

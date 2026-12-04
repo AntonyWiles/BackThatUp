@@ -20,7 +20,6 @@ use super::menu::{self, PathAct};
 use super::style::{self, ACCENT, ACCENT_BG, BORDER, HOVER, MUTED, SURFACE, TEXT, icon};
 use super::{App, Tab, chrome};
 
-const ROW_H: f32 = 30.0;
 const ICON: f32 = 16.0;
 const COL_MODIFIED: f32 = 150.0;
 const COL_TYPE: f32 = 170.0;
@@ -953,6 +952,7 @@ fn header(ui: &mut egui::Ui, v: &View, prefs: Prefs, name_w: f32) -> Option<Col>
 
 fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, salt: (usize, usize)) {
     let prefs = app.settings.explorer;
+    let row_h = prefs.row_height();
     if let Some(e) = &v.error {
         ui.add_space(30.0);
         ui.vertical_centered(|ui| {
@@ -983,21 +983,21 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
     let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
     if let Some(i) = scroll_to {
         // Keep the focused row on screen, as Explorer does when keys move it.
-        let top = i as f32 * ROW_H;
+        let top = i as f32 * row_h;
         let view_h = ui.available_height();
         let cur = v.scroll_y;
-        let off = if top < cur { top } else if top + ROW_H > cur + view_h { top + ROW_H - view_h } else { cur };
+        let off = if top < cur { top } else if top + row_h > cur + view_h { top + row_h - view_h } else { cur };
         area = area.vertical_scroll_offset(off.max(0.0));
     }
     let now = super::now_secs();
     // show_rows spaces rows by the height plus item spacing: no spacing.
     ui.spacing_mut().item_spacing.y = 0.0;
-    let out = area.show_rows(ui, ROW_H, n, |ui, range| {
+    let out = area.show_rows(ui, row_h, n, |ui, range| {
         for i in range {
             let e = v.row(i).clone();
             let selected = v.sel.contains(&e.key);
             let focused = v.focus.as_deref() == Some(e.key.as_str());
-            let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
+            let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click_and_drag());
             let p = ui.painter();
             let bg = rect.shrink2(vec2(0.0, 1.0));
             if selected {
@@ -1018,7 +1018,8 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
             let renaming = v.rename.as_ref().is_some_and(|rn| rn.path == e.path);
             if renaming {
                 let rn = v.rename.as_mut().expect("renaming");
-                let edit_rect = Rect::from_min_size(rect.left_top() + vec2(32.0, 3.0), vec2(name_w - 40.0, ROW_H - 6.0));
+                let edit_h = (row_h - 6.0).max(20.0);
+                let edit_rect = Rect::from_min_size(rect.left_top() + vec2(32.0, (row_h - edit_h) / 2.0), vec2(name_w - 40.0, edit_h));
                 let id = egui::Id::unique(("ex_rename", &e.path, salt));
                 let resp = ui.put(edit_rect, egui::TextEdit::singleline(&mut rn.text).id(id).margin(vec2(4.0, 2.0)));
                 if !rn.started {
@@ -1056,7 +1057,7 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
                 } else {
                     (egui::pos2(x + 8.0, rect.center().y), egui::Align2::LEFT_CENTER)
                 };
-                p.with_clip_rect(Rect::from_min_size(egui::pos2(x, rect.top()), vec2(w, ROW_H)))
+                p.with_clip_rect(Rect::from_min_size(egui::pos2(x, rect.top()), vec2(w, row_h)))
                     .text(pos, al, s, egui::FontId::proportional(12.5), MUTED);
             };
             cell(x, short_date(e.modified, now), false, COL_MODIFIED);
@@ -1114,7 +1115,7 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
     }
     // The empty space below the rows: click to clear, right-click for the
     // folder's own menu.
-    let rest = Rect::from_min_max(egui::pos2(out.inner_rect.left(), out.inner_rect.top() + (n as f32 * ROW_H - out.state.clamped_offset().y).max(0.0)), out.inner_rect.max);
+    let rest = Rect::from_min_max(egui::pos2(out.inner_rect.left(), out.inner_rect.top() + (n as f32 * row_h - out.state.clamped_offset().y).max(0.0)), out.inner_rect.max);
     if rest.height() > 4.0 {
         let r = ui.interact(rest, egui::Id::unique(("ex_background", salt)), Sense::click());
         if r.clicked() {

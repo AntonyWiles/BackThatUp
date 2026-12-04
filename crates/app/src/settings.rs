@@ -65,6 +65,8 @@ pub struct ExplorerPrefs {
     pub sort: SortCol,
     pub ascending: bool,
     pub show_hidden: bool,
+    /// Rows as tight as File Explorer's (Compact) instead of Comfortable.
+    pub compact: bool,
 }
 
 impl Default for ExplorerPrefs {
@@ -73,7 +75,20 @@ impl Default for ExplorerPrefs {
             sort: SortCol::Name,
             ascending: true,
             show_hidden: false,
+            compact: false,
         }
+    }
+}
+
+impl ExplorerPrefs {
+    /// Height of a file row in folder views.
+    pub fn row_height(&self) -> f32 {
+        if self.compact { 22.0 } else { 30.0 }
+    }
+
+    /// Height of a sidebar row.
+    pub fn side_row_height(&self) -> f32 {
+        if self.compact { 24.0 } else { 30.0 }
     }
 }
 

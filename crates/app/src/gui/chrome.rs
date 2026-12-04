@@ -836,7 +836,8 @@ struct Row {
 /// `drop_on` makes it take dropped files.
 #[allow(clippy::too_many_arguments)]
 fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Option<bool>, selected: bool, g: Glyph, text: &str, drop_on: Option<&str>) -> Row {
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    let row_h = app.settings.explorer.side_row_height();
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
     let indent = depth as f32 * 14.0;
     let mut dropped = None;
     let mut drop_hover = false;
@@ -851,7 +852,7 @@ fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Option<bool>, 
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, 6, ACCENT_BG);
-        p.rect_filled(Rect::from_min_size(rect.left_top() + vec2(0.0, 8.0), vec2(3.0, 14.0)), 2, ACCENT);
+        p.rect_filled(Rect::from_center_size(rect.left_center() + vec2(1.5, 0.0), vec2(3.0, 14.0)), 2, ACCENT);
     } else if r.hovered() {
         p.rect_filled(rect, 6, SURFACE);
     }
@@ -860,7 +861,7 @@ fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Option<bool>, 
     }
     let mut toggled = false;
     if let Some(o) = open {
-        let chev = Rect::from_center_size(rect.left_center() + vec2(12.0 + indent, 0.0), vec2(18.0, 24.0));
+        let chev = Rect::from_center_size(rect.left_center() + vec2(12.0 + indent, 0.0), vec2(18.0, row_h.min(24.0)));
         let cr = ui.interact(chev, egui::Id::unique(("side_chevron", drop_on, depth)), Sense::click());
         let col = if cr.hovered() { TEXT } else { MUTED.gamma_multiply(0.8) };
         ui.painter().text(chev.center(), egui::Align2::CENTER_CENTER, if o { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT }, egui::FontId::proportional(9.0), col);

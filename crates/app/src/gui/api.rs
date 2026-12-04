@@ -205,7 +205,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
     match cmd {
         "help" => Ok(json!([
             "state", "tab tab=dashboard|jobs|skip|schedule|restore|destinations|map|clean|log|settings", "reload",
-            "settings_set always_admin=", "service action=install|uninstall|start|stop", "banner_close",
+            "settings_set always_admin=", "service action=install|uninstall|start|stop",
             "run_job name=", "run_all", "job_toggle name=",
             "editor_open [name=] [section=]", "editor_set <field>=... (name kind sources skip skip_types destination exclude max_size schedule watch catch_up skip_on_battery shared_skip section keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly keep_deleted undo_days conflict check_copies test_restore verify full_verify_days compression full_every image_all_sectors vss enabled folder picked show_hidden only_backed_up filter)", "files_pane",
             "type_scan", "shared_scan", "shared_set [types=] [exclude=] [paths=] [max_size=]",
@@ -436,10 +436,6 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             super::prefs::set_verify_restore(app, on).map(|()| json!(on))
         }
         "service" => super::prefs::service_action(app, arg_str(body, "action")?).map(|m| json!(m)),
-        "banner_close" => {
-            app.prefs.banner_closed = true;
-            Ok(json!("closed"))
-        }
         "files_pane" => {
             let ed = app.editor.as_mut().ok_or("no job editor is open")?;
             Ok(ed.files_pane())
@@ -1044,7 +1040,6 @@ fn state(app: &App) -> Value {
         "picker_open": app.picker.is_some(),
         "agent": app.agent.is_some(),
         "elevated": app.prefs.elevated,
-        "banner": !app.prefs.elevated && !app.prefs.banner_closed,
         "always_admin": crate::settings::Settings::load(&app.store).always_admin,
         "verify_restore": app.prefs.settings.as_ref().map_or_else(|| crate::settings::Settings::load(&app.store).verify_restore, |s| s.verify_restore),
         "service": crate::service::status().map(|s| s.describe()),

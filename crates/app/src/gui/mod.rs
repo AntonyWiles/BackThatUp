@@ -182,7 +182,7 @@ pub struct App {
     drops: Vec<String>,
     /// The shared skip list tab.
     shared: skiplist::View,
-    /// The Settings tab and the administrator banner.
+    /// The Settings tab.
     prefs: prefs::View,
     /// The Explorer-style view of every job together.
     commander: commander::View,
@@ -810,7 +810,6 @@ impl App {
             chrome::keys(self, &ctx);
             chrome::tab_strip(self, ui);
             chrome::toolbar(self, ui);
-            prefs::banner(self, ui, &ctx);
             chrome::sidebar(self, ui, &ctx);
         }
 
@@ -1082,7 +1081,6 @@ impl App {
         let mut edit = None;
         let mut toggle = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            let admin_banner = !self.prefs.elevated && !self.prefs.banner_closed;
             for (i, job) in self.cfg.jobs.iter().enumerate() {
                 let (color, text) = job_health(job, &self.state, now);
                 style::card(ui, |ui| {
@@ -1154,9 +1152,8 @@ impl App {
                     });
                     if let Some(r) = self.state.last.get(&job.name) {
                         // The summary names the unreadable files itself.
-                        let s = tidy_summary(&r.summary, admin_banner);
-                        if !s.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(s).size(11.5).color(MUTED)).truncate());
+                        if !r.summary.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(&r.summary).size(11.5).color(MUTED)).truncate());
                         }
                     }
                 });
@@ -1409,35 +1406,4 @@ fn nav_item(ui: &mut egui::Ui, selected: bool, ic: &str, text: &str) -> egui::Re
         fg,
     );
     r
-}
-
-/// A run's summary for a job card. While the administrator banner is up it
-/// already says shadow copies need administrator rights, so that part is
-/// left out here.
-fn tidy_summary(summary: &str, admin_banner: bool) -> String {
-    if !admin_banner {
-        return summary.to_string();
-    }
-    summary
-        .split("; ")
-        .filter(|p| {
-            let p = p.to_ascii_lowercase();
-            !(p.contains("no shadow copy") && (p.contains("administrator") || p.contains("access denied")))
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-#[cfg(test)]
-mod tidy_tests {
-    use super::tidy_summary;
-
-    #[test]
-    fn the_banner_says_it_so_the_card_does_not() {
-        let s = r"no shadow copy (could not start a shadow copy: access denied (shadow copies need administrator rights) (0x80070005)), files read live; C:\Docs: snapshot 3, 2 files";
-        assert_eq!(tidy_summary(s, true), r"C:\Docs: snapshot 3, 2 files");
-        assert_eq!(tidy_summary(s, false), s);
-        let fat = r"C:\x: no shadow copy (FAT32 has none), read live";
-        assert_eq!(tidy_summary(fat, true), fat);
-    }
 }

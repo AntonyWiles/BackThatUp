@@ -7,6 +7,23 @@ no installer, no background bloat.
 
 ---
 
+## One tool, one place
+
+BackThatUp is growing into a single Windows supertool, all in Rust and all in
+this folder (the repository folder): backups, a daily-driver File Explorer
+replacement, and the git backup tools. The build goes to one place only:
+`dist\btu.exe`.
+
+Two other projects feed into it. Both have shortcuts in this folder.
+
+| Project | Location | Role |
+|---|---|---|
+| **Files** (C#/WinUI 3 fork of the Files app) | `..\file-explorer` | **Reference only.** It shows the features and look the BackThatUp explorer should have. It is not built, shipped or trimmed down; features are rewritten in Rust here. |
+
+The explorer plan is in `docs\plans\explorer\PLAN.md`.
+
+---
+
 ## What it will do
 
 ### See what you have

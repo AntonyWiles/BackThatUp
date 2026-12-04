@@ -1,10 +1,9 @@
-//! The Settings tab: administrator rights, the background service, the
-//! recovery ISO and where BackThatUp keeps its files. Also the banner shown
-//! when the window runs without administrator rights.
+//! The Settings tab: view, administrator rights, the background service, the
+//! recovery ISO and where BackThatUp keeps its files.
 
 use std::time::{Duration, Instant};
 
-use egui::{self, Color32, Margin, RichText};
+use egui::{self, Color32, RichText};
 
 use super::{App, Done};
 use super::style::{self, AMBER, GREEN, MUTED, icon};
@@ -29,8 +28,6 @@ pub struct View {
     service: Option<(Result<State, String>, Instant)>,
     /// Network shares for the service, and when they were looked up.
     shares: Option<(Vec<ShareRow>, Instant)>,
-    /// The banner was closed for this session.
-    pub banner_closed: bool,
     pub elevated: bool,
     /// Where the recovery ISO goes.
     pub iso: String,
@@ -42,7 +39,6 @@ impl Default for View {
             settings: None,
             service: None,
             shares: None,
-            banner_closed: false,
             elevated: crate::elevate::is_elevated(),
             iso: String::new(),
         }
@@ -232,45 +228,6 @@ pub fn keep_verify_restore(app: &mut App, was: bool, now: bool) {
     }
 }
 
-/// The banner at the top of the window when it has no administrator rights.
-pub fn banner(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
-    if app.prefs.elevated || app.prefs.banner_closed {
-        return;
-    }
-    let mut restart = false;
-    let mut always = false;
-    egui::Panel::top("admin_banner")
-        .frame(
-            egui::Frame::new()
-                .fill(Color32::from_rgb(70, 54, 20))
-                .inner_margin(Margin::symmetric(12, 8)),
-        )
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(icon::SHIELD).color(AMBER).size(16.0));
-                ui.label(RichText::new("Not running as administrator.").strong());
-                if style::primary(ui, true, icon::SHIELD, "Restart as administrator").clicked() {
-                    restart = true;
-                }
-                if ui.button("Always run as administrator").clicked() {
-                    always = true;
-                }
-                if style::icon_button(ui, icon::CLOSE, "Not now").clicked() {
-                    app.prefs.banner_closed = true;
-                }
-            });
-        });
-    if always {
-        match set_always_admin(app, true) {
-            Ok(_) => restart = true,
-            Err(e) => app.toast(e, false),
-        }
-    }
-    if restart {
-        restart_as_admin(app, ctx);
-    }
-}
-
 /// The Settings tab.
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if app.prefs.settings.is_none() {
@@ -285,10 +242,28 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut make_iso = false;
     let shares = if matches!(svc, Ok(State::NotInstalled)) { Vec::new() } else { app.prefs.shares(&app.store) };
     let mut share_act: Option<(ShareRow, bool)> = None;
+    let mut compact = app.settings.explorer.compact;
 
     style::page_header(ui, icon::SETTINGS, "Settings", |_| {});
     egui::ScrollArea::vertical().id_salt("settings_scroll").show(ui, |ui| {
         ui.set_max_width(1100.0);
+
+        style::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            style::title(ui, icon::LIST, "View");
+            ui.horizontal(|ui| {
+                ui.label("Spacing");
+                egui::ComboBox::from_id_salt("view_spacing")
+                    .width(140.0)
+                    .selected_text(if compact { "Compact" } else { "Comfortable" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut compact, false, "Comfortable");
+                        ui.selectable_value(&mut compact, true, "Compact");
+                    });
+                ui.label(RichText::new("Compact spaces files and the sidebar like File Explorer").color(MUTED));
+            });
+        });
+        ui.add_space(10.0);
 
         style::card(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -441,6 +416,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         });
     });
 
+    if compact != app.settings.explorer.compact {
+        app.settings.explorer.compact = compact;
+        app.save_settings();
+    }
     if always_changed {
         match set_always_admin(app, always) {
             Ok(m) => app.toast(m, true),
