@@ -39,6 +39,7 @@ impl Watch {
         let stop = Arc::new(AtomicBool::new(false));
         let changed = Arc::new(AtomicBool::new(false));
         let (s, c) = (stop.clone(), changed.clone());
+        let dir = dir.to_string();
         std::thread::spawn(move || {
             let h = h as *mut std::ffi::c_void;
             while !s.load(Ordering::Relaxed) {
@@ -47,6 +48,11 @@ impl Watch {
                 if r == WAIT_OBJECT_0 {
                     c.store(true, Ordering::Relaxed);
                     wake();
+                    // A deleted folder's handle keeps signalling: report
+                    // it once and stop.
+                    if !std::path::Path::new(&dir).exists() {
+                        break;
+                    }
                     // SAFETY: as above.
                     if unsafe { FindNextChangeNotification(h) } == 0 {
                         break;

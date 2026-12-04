@@ -151,6 +151,10 @@ pub struct View {
     typed: (String, Option<Instant>),
     /// Select (and maybe rename) this name once the folder is read again.
     select_after: Option<(String, bool)>,
+    /// The folder has been read once since it was opened.
+    read_once: bool,
+    /// A folder whose subfolders may have changed, for the sidebar tree.
+    pub changed: Option<String>,
 }
 
 impl Default for View {
@@ -175,6 +179,8 @@ impl Default for View {
             scroll_y: 0.0,
             typed: (String::new(), None),
             select_after: None,
+            read_once: false,
+            changed: None,
         }
     }
 }
@@ -206,6 +212,8 @@ impl View {
         self.rename = None;
         self.filter.clear();
         self.watch = None;
+        self.reread_at = None;
+        self.read_once = false;
         self.select_after = child.map(|c| (c, false));
         self.reload();
     }
@@ -248,10 +256,32 @@ impl View {
                     self.loading = None;
                     match r {
                         Ok(e) => {
+                            if self.read_once {
+                                // Read again after a change: the sidebar
+                                // may need its subfolders again too.
+                                self.changed = Some(self.dir.clone());
+                            }
+                            self.read_once = true;
                             self.entries = e;
                             self.error = None;
                         }
                         Err(e) => {
+                            // Never watch (and so re-read) a folder that
+                            // can't be read: that loops, flashing the error.
+                            self.watch = None;
+                            self.reread_at = None;
+                            if self.read_once && !Path::new(&self.dir).exists() {
+                                // It was deleted or moved while open: go to
+                                // the nearest folder still there, as
+                                // Explorer does.
+                                let gone = self.dir.clone();
+                                if let Some(up) = Path::new(&gone).ancestors().skip(1).find(|a| a.exists()) {
+                                    let up = up.to_string_lossy().into_owned();
+                                    self.changed = Path::new(&gone).parent().map(|p| p.to_string_lossy().into_owned());
+                                    self.navigate(&up);
+                                    return;
+                                }
+                            }
                             self.entries.clear();
                             self.error = Some(e);
                         }
@@ -724,6 +754,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let salt = (app.cur, app.tabs[app.cur].active);
     let mut v = std::mem::take(&mut app.pane_mut().ex);
     v.poll(ctx, prefs);
+    if let Some(d) = v.changed.take() {
+        app.tree.refresh(&d, ctx);
+    }
     // The Enter or Esc that ends a rename mustn't also act on the list.
     let was_renaming = v.rename.is_some();
     let mut acts = Vec::new();
@@ -1280,5 +1313,45 @@ mod tests {
         v.type_ahead("1");
         assert_eq!(v.focus.as_deref(), Some("c10.txt"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Wait for the view's read to come in.
+    fn settle(v: &mut View, ctx: &egui::Context) {
+        let t = Instant::now();
+        while v.loading.is_some() || v.shown.is_none() {
+            assert!(t.elapsed().as_secs() < 10, "read never finished");
+            v.poll(ctx, Prefs::default());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_deleted_folder_goes_up_instead_of_looping() {
+        let base = std::env::temp_dir().join(format!("btu-ex-gone-{}", std::process::id()));
+        let gone = base.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(gone.join("f.txt"), "x").unwrap();
+        let ctx = egui::Context::default();
+        let mut v = View::at(&gone.to_string_lossy());
+        settle(&mut v, &ctx);
+        assert!(v.error.is_none() && v.watch.is_some());
+
+        std::fs::remove_dir_all(&gone).unwrap();
+        let t = Instant::now();
+        while !v.dir.eq_ignore_ascii_case(&base.to_string_lossy()) {
+            assert!(t.elapsed().as_secs() < 10, "never left the deleted folder");
+            v.poll(&ctx, Prefs::default());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        settle(&mut v, &ctx);
+        assert!(v.error.is_none());
+        assert_eq!(v.changed.as_deref().map(str::to_lowercase), Some(base.to_string_lossy().to_lowercase()));
+
+        // A folder that can't be read at all shows its error and isn't
+        // watched, so nothing reads it again and again.
+        let mut w = View::at(&base.join("never").to_string_lossy());
+        settle(&mut w, &ctx);
+        assert!(w.error.is_some() && w.watch.is_none() && w.reread_at.is_none());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

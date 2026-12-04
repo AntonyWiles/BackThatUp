@@ -907,7 +907,9 @@ fn folder_menu(r: &egui::Response, path: &str, pinned: bool) -> Option<explorer:
 fn folder_rows(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, here: &Place, depth: usize, name: &str, path: &str, pinned: bool, hover: &str, usage: Option<f32>, acts: &mut Vec<explorer::Act>) {
     let open = app.tree.is_open(path);
     let sel = *here == Place::Folder(path.to_string());
-    let row = side_row(ui, app, depth, Some(open), sel, Glyph::Shell(path), name, Some(path));
+    // A folder known to have no subfolders gets no arrow.
+    let arrow = (!app.tree.known_empty(path)).then_some(open);
+    let row = side_row(ui, app, depth, arrow, sel, Glyph::Shell(path), name, Some(path));
     if let Some(used) = usage {
         let rr = row.r.rect;
         let full = Rect::from_min_size(rr.left_bottom() + vec2(48.0, -5.0), vec2(rr.width() - 60.0, 2.0));
@@ -934,19 +936,11 @@ fn folder_rows(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, here: &Pla
     if let Some(a) = folder_menu(&r, path, pinned) {
         acts.push(a);
     }
-    if open {
-        match app.tree.children(path).cloned() {
-            Some(kids) => {
-                for (n, p) in kids {
-                    folder_rows(ui, app, ctx, here, depth + 1, &n, &p, false, &p, None, acts);
-                }
-            }
-            None => {
-                ui.horizontal(|ui| {
-                    ui.add_space(48.0 + (depth + 1) as f32 * 14.0);
-                    ui.label(RichText::new("Loading...").size(12.0).color(MUTED));
-                });
-            }
+    // Subfolders still being read show nothing (no placeholder row to jump
+    // in and out); they appear when they are in.
+    if open && let Some(kids) = app.tree.children(path).cloned() {
+        for (n, p) in kids {
+            folder_rows(ui, app, ctx, here, depth + 1, &n, &p, false, &p, None, acts);
         }
     }
 }

@@ -9,7 +9,8 @@ type Kids = Vec<(String, String)>;
 
 pub struct Tree {
     open: HashSet<String>,
-    /// Subfolders as (name, path); `None` while being read.
+    /// Subfolders as (name, path); `None` while first being read. A folder
+    /// read again keeps its old list until the new one is in.
     kids: HashMap<String, Option<Kids>>,
     tx: Sender<(String, Kids)>,
     rx: Receiver<(String, Kids)>,
@@ -56,6 +57,20 @@ impl Tree {
         }
     }
 
+    /// Whether `path` has been read and has no subfolders (so its row needs
+    /// no arrow).
+    pub fn known_empty(&self, path: &str) -> bool {
+        matches!(self.kids.get(&key(path)), Some(Some(v)) if v.is_empty())
+    }
+
+    /// Read `path`'s subfolders again if the tree has read them before
+    /// (something in it was added, removed or renamed).
+    pub fn refresh(&mut self, path: &str, ctx: &egui::Context) {
+        if matches!(self.kids.get(&key(path)), Some(Some(_))) {
+            self.read(path, ctx);
+        }
+    }
+
     pub fn is_open(&self, path: &str) -> bool {
         self.open.contains(&key(path))
     }
@@ -68,9 +83,15 @@ impl Tree {
     }
 
     fn expand(&mut self, path: &str, ctx: &egui::Context) {
+        self.open.insert(key(path));
+        self.read(path, ctx);
+    }
+
+    fn read(&mut self, path: &str, ctx: &egui::Context) {
         let k = key(path);
-        self.open.insert(k.clone());
-        self.kids.insert(k.clone(), None);
+        if !matches!(self.kids.get(&k), Some(Some(_))) {
+            self.kids.insert(k.clone(), None);
+        }
         let (tx, dir, ctx) = (self.tx.clone(), path.to_string(), ctx.clone());
         std::thread::spawn(move || {
             let v = subfolders(&dir);
