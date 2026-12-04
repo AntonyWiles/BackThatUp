@@ -195,7 +195,8 @@ pub fn service_action(app: &mut App, what: &str) -> Result<String, String> {
 
 /// Turn "always start as administrator" on or off.
 pub fn set_always_admin(app: &mut App, on: bool) -> Result<String, String> {
-    let mut s = app.prefs.settings.clone().unwrap_or_else(|| Settings::load(&app.store));
+    // From the file: other tabs save their parts of it too.
+    let mut s = Settings::load(&app.store);
     s.always_admin = on;
     s.save(&app.store)?;
     app.prefs.settings = Some(s);

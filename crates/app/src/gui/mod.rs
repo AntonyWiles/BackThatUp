@@ -394,7 +394,7 @@ impl App {
             }
             Done::Log(Ok(t)) => self.log_text = t,
             Done::Log(Err(e)) => self.toast(e, false),
-            Done::CleanPreview(p) => self.clean.set_preview(*p),
+            Done::CleanPreview(p) => clean::got_preview(self, *p),
             Done::CleanReport(r) => {
                 self.toast(r.summary(), r.failed.is_empty());
                 self.clean.set_report(r);

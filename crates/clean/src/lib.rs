@@ -14,6 +14,13 @@
 //! - Files newer than a rule's minimum age (by creation or modification,
 //!   whichever is later) are not offered: a running installer may still
 //!   need them.
+//! - The "anywhere" rule walks whole drives, but only takes a short list of
+//!   well-known junk names, never goes into system, program or app-data
+//!   folders, and never into a BackThatUp backup.
+//!
+//! A look is two steps: [`scan`] finds every candidate file once (slow, every
+//! drive at the same time), then [`apply`] picks from it by age, size, names
+//! and drives (instant), so changing those needs no new look.
 
 use std::collections::{HashMap, HashSet};
 use std::os::windows::ffi::OsStrExt;
@@ -42,8 +49,9 @@ const TICKS_PER_HOUR: u64 = 36_000_000_000;
 /// One place a rule looks: a folder (or several, through `*` components).
 #[derive(Debug, Clone)]
 pub struct Location {
-    /// Folder path. A component that is exactly `*` stands for every
-    /// subfolder there (user profiles, browser profiles, recycle bin SIDs).
+    /// Folder path. A component with `*` or `?` stands for every subfolder
+    /// there whose name matches (user profiles, browser profiles, recycle
+    /// bin SIDs).
     pub pattern: PathBuf,
     /// File name patterns to take (`*` and `?`, any case). Empty: every file.
     pub names: Vec<String>,
@@ -51,6 +59,9 @@ pub struct Location {
     pub skip: Vec<String>,
     /// Also look in subfolders.
     pub recurse: bool,
+    /// A whole drive: allowed at the drive root, but only with `names`, and
+    /// the walk skips system, program and app-data folders and backups.
+    pub anywhere: bool,
 }
 
 impl Location {
@@ -60,6 +71,7 @@ impl Location {
             names: Vec::new(),
             skip: Vec::new(),
             recurse: true,
+            anywhere: false,
         }
     }
 
@@ -88,6 +100,8 @@ pub struct Rule {
     pub age_applies: bool,
     /// Remove folders left empty (never the location itself).
     pub remove_empty_dirs: bool,
+    /// Ticked for deleting after a look, unless changed by hand.
+    pub ticked: bool,
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -96,9 +110,79 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The roots (`C:\`) of local drives: fixed, removable and RAM disks, never
+/// network or optical ones.
+pub fn local_drives() -> Vec<PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_RAMDISK.
+    const OK: [u32; 3] = [2, 3, 6];
+    let mut out = Vec::new();
+    for letter in b'A'..=b'Z' {
+        let root = format!("{}:\\", letter as char);
+        let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        if OK.contains(&unsafe { GetDriveTypeW(wide.as_ptr()) }) && Path::new(&root).is_dir() {
+            out.push(PathBuf::from(root));
+        }
+    }
+    out
+}
+
+/// Steam's library folders: its own folder, the ones its
+/// `libraryfolders.vdf` lists, and a `SteamLibrary` at any drive's root.
+fn steam_libraries(drives: &[PathBuf]) -> Vec<PathBuf> {
+    let mut installs = Vec::new();
+    if let Some(p) = env_path("ProgramFiles(x86)") {
+        installs.push(p.join("Steam"));
+    }
+    for d in drives {
+        installs.push(d.join("Steam"));
+        installs.push(d.join("Program Files (x86)").join("Steam"));
+        installs.push(d.join("Program Files").join("Steam"));
+        installs.push(d.join("Games").join("Steam"));
+    }
+    let mut libs: Vec<PathBuf> = Vec::new();
+    let add = |p: PathBuf, libs: &mut Vec<PathBuf>| {
+        if p.join("steamapps").is_dir() && !libs.iter().any(|l| key(l) == key(&p)) {
+            libs.push(p);
+        }
+    };
+    for i in installs {
+        add(i.clone(), &mut libs);
+        if let Ok(vdf) = std::fs::read_to_string(i.join("steamapps").join("libraryfolders.vdf")) {
+            for line in vdf.lines() {
+                let parts: Vec<&str> = line.split('"').collect();
+                // \t\t"path"\t\t"D:\\SteamLibrary"
+                if parts.len() >= 4 && parts[1].eq_ignore_ascii_case("path") {
+                    add(PathBuf::from(parts[3].replace("\\\\", "\\")), &mut libs);
+                }
+            }
+        }
+    }
+    for d in drives {
+        add(d.join("SteamLibrary"), &mut libs);
+    }
+    libs
+}
+
+/// The junk names the "anywhere" rule takes, wherever they are.
+/// Not `*.download`: browsers save a page's scripts under that name too.
+pub const STRAY_NAMES: [&str; 10] = [
+    "thumbs.db",
+    "ehthumbs.db",
+    "ehthumbs_vista.db",
+    ".ds_store",
+    "~$*",
+    "*.tmp",
+    "~*.tmp",
+    "*.crdownload",
+    "*.partial",
+    "*.part",
+];
+
 /// The cleanup rules for this machine. These are the only places cleanup
 /// ever deletes from.
 pub fn known_rules() -> Vec<Rule> {
+    let drives = local_drives();
     let drive = env_path("SystemDrive").unwrap_or_else(|| PathBuf::from("C:"));
     let drive_root = {
         let mut d = drive.clone().into_os_string();
@@ -107,68 +191,104 @@ pub fn known_rules() -> Vec<Rule> {
     };
     let windows = env_path("SystemRoot").unwrap_or_else(|| drive_root.join("Windows"));
     let program_data = env_path("ProgramData").unwrap_or_else(|| drive_root.join("ProgramData"));
-    // Every user's AppData\Local, through the folder that holds the profiles.
+    // Every user's profile, through the folder that holds them.
     let profiles = env_path("USERPROFILE")
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| drive_root.join("Users"));
-    let local = profiles.join("*").join("AppData").join("Local");
-    let roaming = profiles.join("*").join("AppData").join("Roaming");
+    let home = profiles.join("*");
+    let local = home.join("AppData").join("Local");
+    let roaming = home.join("AppData").join("Roaming");
+    let local_low = home.join("AppData").join("LocalLow");
 
     let mut user_temp = vec![Location::new(local.join("Temp"))];
     if let Some(t) = env_path("TEMP") {
         user_temp.push(Location::new(t));
     }
 
+    // Chromium keeps the same cache folders in every profile of every
+    // browser built on it.
+    const CHROMIUM_CACHES: [&str; 9] = [
+        "Cache",
+        "Code Cache",
+        "GPUCache",
+        "DawnCache",
+        "DawnWebGPUCache",
+        "DawnGraphiteCache",
+        "Media Cache",
+        "Service Worker\\CacheStorage",
+        "Service Worker\\ScriptCache",
+    ];
     let mut browser = Vec::new();
     for base in [
         local.join("Google").join("Chrome").join("User Data"),
+        local.join("Google").join("Chrome Beta").join("User Data"),
         local.join("Microsoft").join("Edge").join("User Data"),
+        local.join("Microsoft").join("Edge Beta").join("User Data"),
         local.join("BraveSoftware").join("Brave-Browser").join("User Data"),
         local.join("Vivaldi").join("User Data"),
+        local.join("Chromium").join("User Data"),
+        local.join("Yandex").join("YandexBrowser").join("User Data"),
+        local.join("Thorium").join("User Data"),
     ] {
-        for cache in ["Cache", "Code Cache", "GPUCache"] {
+        for cache in CHROMIUM_CACHES {
             browser.push(Location::new(base.join("*").join(cache)));
         }
+        for top in ["ShaderCache", "GrShaderCache", "GraphiteDawnCache", "component_crx_cache"] {
+            browser.push(Location::new(base.join(top)));
+        }
     }
-    browser.push(Location::new(
-        local
-            .join("Mozilla")
-            .join("Firefox")
-            .join("Profiles")
-            .join("*")
-            .join("cache2"),
-    ));
+    let firefox = local.join("Mozilla").join("Firefox").join("Profiles").join("*");
+    for cache in ["cache2", "startupCache", "thumbnails", "jumpListCache"] {
+        browser.push(Location::new(firefox.join(cache)));
+    }
     for opera in ["Opera Stable", "Opera GX Stable"] {
-        browser.push(Location::new(local.join("Opera Software").join(opera).join("Cache")));
-    }
-
-    let mut apps = Vec::new();
-    for app in [
-        roaming.join("discord"),
-        roaming.join("Slack"),
-        roaming.join("Microsoft").join("Teams"),
-        roaming.join("Code"),
-    ] {
         for cache in ["Cache", "Code Cache", "GPUCache"] {
-            apps.push(Location::new(app.join(cache)));
+            browser.push(Location::new(local.join("Opera Software").join(opera).join(cache)));
+            browser.push(Location::new(roaming.join("Opera Software").join(opera).join(cache)));
+        }
+    }
+    browser.push(Location::new(local.join("Microsoft").join("Windows").join("INetCache")));
+
+    // Every Electron app (Discord, Slack, Teams, VS Code and the rest) keeps
+    // Chromium's caches straight in its app-data folder.
+    let mut apps = Vec::new();
+    for base in [roaming.join("*"), local.join("*"), roaming.join("*").join("*")] {
+        for cache in ["Cache\\Cache_Data", "Code Cache", "GPUCache", "DawnCache", "DawnWebGPUCache", "DawnGraphiteCache"] {
+            apps.push(Location::new(base.join(cache)));
         }
     }
     apps.push(Location::new(roaming.join("Code").join("CachedData")));
+    apps.push(Location::new(roaming.join("Code").join("logs")));
     apps.push(Location::new(local.join("Spotify").join("Data")));
+    apps.push(Location::new(local.join("Steam").join("htmlcache")));
+    apps.push(Location::new(local.join("EpicGamesLauncher").join("Saved").join("webcache*")));
+    apps.push(Location::new(local.join("EpicGamesLauncher").join("Saved").join("Logs")));
+    apps.push(Location::new(local.join("Packages").join("*").join("AC").join("INetCache")));
 
-    let shaders = vec![
+    let steam = steam_libraries(&drives);
+    let mut shaders = vec![
         Location::new(local.join("D3DSCache")),
         Location::new(local.join("NVIDIA").join("DXCache")),
         Location::new(local.join("NVIDIA").join("GLCache")),
+        Location::new(local.join("NVIDIA Corporation").join("NV_Cache")),
+        Location::new(program_data.join("NVIDIA Corporation").join("NV_Cache")),
         Location::new(local.join("AMD").join("DxCache")),
         Location::new(local.join("AMD").join("DxcCache")),
         Location::new(local.join("AMD").join("GLCache")),
+        Location::new(local.join("AMD").join("VkCache")),
         Location::new(local.join("Intel").join("ShaderCache")),
+        Location::new(local_low.join("Intel").join("ShaderCache")),
     ];
+    for lib in &steam {
+        shaders.push(Location::new(lib.join("steamapps").join("shadercache")));
+    }
+    for lib in &steam {
+        apps.push(Location::new(lib.join("appcache").join("httpcache")));
+    }
 
     let mut recycle = Vec::new();
-    for letter in b'A'..=b'Z' {
-        let bin = PathBuf::from(format!("{}:\\$Recycle.Bin", letter as char));
+    for d in &drives {
+        let bin = d.join("$Recycle.Bin");
         if bin.is_dir() {
             let mut l = Location::new(bin.join("*"));
             l.skip = vec!["desktop.ini".into()];
@@ -181,6 +301,7 @@ pub fn known_rules() -> Vec<Rule> {
         [
             Location::new(w.join("ReportArchive")),
             Location::new(w.join("ReportQueue")),
+            Location::new(w.join("Temp")),
         ]
     };
 
@@ -192,12 +313,15 @@ pub fn known_rules() -> Vec<Rule> {
         min_age_hours: hours,
         age_applies: true,
         remove_empty_dirs: true,
+        ticked: true,
     };
 
     let mut crash = vec![
         Location::new(local.join("CrashDumps")),
         Location::new(windows.join("Minidump")),
+        Location::new(windows.join("LiveKernelReports")).only(&["*.dmp"]),
         Location::new(&windows).only(&["memory.dmp"]).flat(),
+        Location::new(program_data.join("NVIDIA Corporation").join("CrashDumps")),
     ];
     crash.extend(wer(&program_data));
     crash.extend(wer(&local));
@@ -205,8 +329,14 @@ pub fn known_rules() -> Vec<Rule> {
     let mut logs = rule(
         "windows-logs",
         "Old Windows logs",
-        "Setup and servicing logs in Windows\\Logs older than a week",
-        vec![Location::new(windows.join("Logs")).only(&["*.log", "*.etl", "cbspersist_*.cab"])],
+        "Setup and servicing logs in Windows\\Logs, Panther and the update logs, older than a week",
+        vec![
+            Location::new(windows.join("Logs")).only(&["*.log", "*.etl", "cbspersist_*.cab"]),
+            Location::new(windows.join("Panther")).only(&["*.log", "*.etl"]),
+            Location::new(windows.join("SoftwareDistribution").join("DataStore").join("Logs")).only(&["*.log", "*.jrs"]),
+            Location::new(windows.join("System32").join("LogFiles").join("WMI")).only(&["*.etl"]).flat(),
+            Location::new(windows.join("debug")).only(&["*.log"]),
+        ],
         24 * 7,
     );
     logs.remove_empty_dirs = false;
@@ -232,6 +362,79 @@ pub fn known_rules() -> Vec<Rule> {
         0,
     );
     bin.age_applies = false;
+    // It holds things people may still want back.
+    bin.ticked = false;
+
+    let mut dev = rule(
+        "dev-cache",
+        "Developer download caches",
+        "npm, Yarn, pip, NuGet, Go, Cargo and Unreal Engine caches; downloaded or rebuilt when a build needs them",
+        vec![
+            Location::new(local.join("npm-cache").join("_cacache")),
+            Location::new(roaming.join("npm-cache").join("_cacache")),
+            Location::new(local.join("Yarn").join("Cache")),
+            Location::new(local.join("pip").join("cache")),
+            Location::new(local.join("NuGet").join("v3-cache")),
+            Location::new(local.join("NuGet").join("plugins-cache")),
+            Location::new(local.join("go-build")),
+            Location::new(home.join(".cargo").join("registry").join("cache")),
+            Location::new(local.join("UnrealEngine").join("*").join("DerivedDataCache")),
+        ],
+        24 * 7,
+    );
+    dev.ticked = false;
+
+    let mut drivers = rule(
+        "driver-leftovers",
+        "Driver installer leftovers",
+        "NVIDIA and AMD driver packages left after installing",
+        vec![
+            Location::new(program_data.join("NVIDIA Corporation").join("Downloader")),
+            Location::new(drive_root.join("NVIDIA").join("*")),
+            Location::new(drive_root.join("AMD").join("*")),
+        ],
+        24 * 7,
+    );
+    drivers.ticked = true;
+
+    let mut stray = rule(
+        "stray",
+        "Stray junk on every drive",
+        "Thumbs.db, .DS_Store, Office ~$ owner files, *.tmp and broken downloads anywhere on the drives \
+         (not in Windows, program, app-data folders or backups); look before you tick",
+        drives
+            .iter()
+            .map(|d| {
+                let mut l = Location::new(d.clone()).only(&STRAY_NAMES);
+                l.anywhere = true;
+                l
+            })
+            .collect(),
+        24 * 7,
+    );
+    stray.remove_empty_dirs = false;
+    stray.ticked = false;
+
+    let mut upgrade = rule(
+        "upgrade-leftovers",
+        "Windows upgrade leftovers",
+        "Setup files left by Windows upgrades and the Media Creation Tool",
+        drives
+            .iter()
+            .flat_map(|d| {
+                // Their insides only: a location must not be a top-level folder.
+                [
+                    d.join("$GetCurrent").join("*"),
+                    d.join("$WINDOWS.~WS").join("*"),
+                    d.join("ESD").join("Windows"),
+                    d.join("ESD").join("Download"),
+                ]
+                .map(Location::new)
+            })
+            .collect(),
+        24 * 7,
+    );
+    upgrade.ticked = false;
 
     vec![
         rule(
@@ -244,14 +447,14 @@ pub fn known_rules() -> Vec<Rule> {
         rule(
             "windows-temp",
             "Temporary files (Windows)",
-            "Windows\\Temp",
-            vec![Location::new(windows.join("Temp"))],
+            "Windows\\Temp and Windows\\SystemTemp",
+            vec![Location::new(windows.join("Temp")), Location::new(windows.join("SystemTemp"))],
             24,
         ),
         rule(
             "crash-dumps",
             "Crash dumps and error reports",
-            "Memory dumps and Windows Error Reporting files",
+            "Memory dumps, kernel reports and Windows Error Reporting files",
             crash,
             0,
         ),
@@ -259,7 +462,7 @@ pub fn known_rules() -> Vec<Rule> {
         rule(
             "browser-cache",
             "Browser caches",
-            "Chrome, Edge, Brave and Firefox caches; pages load a little slower once",
+            "Chrome, Edge, Brave, Vivaldi, Opera and Firefox caches in every profile; pages load a little slower once",
             browser,
             0,
         ),
@@ -290,18 +493,22 @@ pub fn known_rules() -> Vec<Rule> {
         rule(
             "shader-cache",
             "Graphics shader caches",
-            "DirectX, NVIDIA, AMD and Intel shader caches; games rebuild them, maybe stuttering at first",
+            "DirectX, NVIDIA, AMD, Intel and Steam shader caches on every Steam library; games rebuild them, maybe stuttering at first",
             shaders,
             24,
         ),
         rule(
             "app-cache",
             "App caches",
-            "Discord, Slack, Teams, VS Code and Spotify caches; filled again as you use them",
+            "Caches of Discord, Slack, Teams, VS Code, Spotify, Steam, Epic and every other app built on Chromium; filled again as you use them",
             apps,
             0,
         ),
         logs,
+        drivers,
+        upgrade,
+        dev,
+        stray,
         bin,
     ]
 }
@@ -325,7 +532,13 @@ pub struct Group {
     pub id: String,
     pub name: String,
     pub about: String,
+    /// The minimum age used to pick (0 where age means nothing).
     pub min_age_hours: u64,
+    /// The rule's own minimum age.
+    pub usual_age_hours: u64,
+    pub age_applies: bool,
+    /// Ticked for deleting after a look, unless changed by hand.
+    pub ticked: bool,
     /// The folders it looked in, resolved (`\\?\` form).
     pub roots: Vec<PathBuf>,
     pub files: Vec<Item>,
@@ -358,6 +571,8 @@ impl Group {
 pub struct Preview {
     pub groups: Vec<Group>,
     pub cancelled: bool,
+    /// Files and folders looked at.
+    pub looked_at: u64,
 }
 
 impl Preview {
@@ -419,7 +634,8 @@ fn expand(pattern: &Path) -> Vec<PathBuf> {
     let mut out = vec![PathBuf::new()];
     for c in pattern.components() {
         match c {
-            Component::Normal(s) if s == "*" => {
+            Component::Normal(s) if s.to_string_lossy().contains(['*', '?']) => {
+                let pat = s.to_string_lossy().to_lowercase();
                 let mut next = Vec::new();
                 for base in &out {
                     let Ok(rd) = std::fs::read_dir(base) else {
@@ -429,6 +645,7 @@ fn expand(pattern: &Path) -> Vec<PathBuf> {
                         if let Ok(md) = e.metadata()
                             && md.is_dir()
                             && !is_reparse(&md)
+                            && glob(&pat, &e.file_name().to_string_lossy())
                         {
                             next.push(e.path());
                         }
@@ -463,6 +680,11 @@ fn check_root(path: &Path, loc: &Location) -> Result<PathBuf, String> {
         .count();
     // Taking everything, or going into subfolders, needs a real junk folder,
     // never a drive root or a top-level folder like C:\Windows.
+    // A whole-drive location takes only its few names, and skips the
+    // system folders on its way (see `walk`).
+    if loc.anywhere && !loc.names.is_empty() {
+        return Ok(real);
+    }
     if (loc.names.is_empty() || loc.recurse) && depth < 2 {
         return Err(format!("{}: too close to the drive root, refused", display(&real)));
     }
@@ -537,26 +759,156 @@ pub fn preview_with(
     status: &mut dyn FnMut(String),
     cancel: &AtomicBool,
 ) -> Preview {
-    let skip: Vec<String> = opts
-        .skip
-        .iter()
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let now = now_ticks();
-    let mut seen: HashSet<String> = HashSet::new();
+    apply(&scan(rules, &opts.drives, status, cancel), opts)
+}
+
+/// Folder names a whole-drive walk never goes into, anywhere.
+const SKIP_DIRS: [&str; 16] = [
+    "$recycle.bin",
+    "system volume information",
+    "appdata",
+    ".git",
+    ".svn",
+    ".hg",
+    "node_modules",
+    "windowsapps",
+    "$winreagent",
+    "$windows.~bt",
+    "$windows.~ws",
+    "$sysreset",
+    "$getcurrent",
+    "config.msi",
+    "msocache",
+    "windows.old",
+];
+
+/// Folder names a whole-drive walk never goes into at the drive root.
+const SKIP_TOP: [&str; 8] = [
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "recovery",
+    "boot",
+    "perflogs",
+    "intel",
+];
+
+/// One folder to walk.
+struct Job<'a> {
+    group: usize,
+    root_index: usize,
+    root: PathBuf,
+    loc: &'a Location,
+    keep_dirs: bool,
+}
+
+/// What one walk found.
+struct Found {
+    group: usize,
+    root_index: usize,
+    files: Vec<Item>,
+    dirs: Vec<Item>,
+    unreadable: u64,
+}
+
+/// Is this folder listing a BackThatUp backup (its `config`, `chunks` and
+/// `snapshots`)?
+fn is_backup(names: &[(String, bool)]) -> bool {
+    let has = |n: &str, dir: bool| names.iter().any(|(x, d)| x == n && *d == dir);
+    has("config", false) && has("chunks", true) && has("snapshots", true)
+}
+
+fn walk(job: &Job, never: &[String], cancel: &AtomicBool, looked: &std::sync::atomic::AtomicU64) -> Found {
+    let loc = job.loc;
+    let mut f = Found { group: job.group, root_index: job.root_index, files: Vec::new(), dirs: Vec::new(), unreadable: 0 };
+    let mut stack = vec![(job.root.clone(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            f.unreadable += 1;
+            continue;
+        };
+        let mut entries = Vec::new();
+        for e in rd {
+            match e.and_then(|e| e.metadata().map(|md| (e, md))) {
+                Ok(x) => entries.push(x),
+                Err(_) => f.unreadable += 1,
+            }
+        }
+        looked.fetch_add(entries.len() as u64 + 1, Ordering::Relaxed);
+        if loc.anywhere {
+            let names: Vec<(String, bool)> = entries
+                .iter()
+                .map(|(e, md)| (e.file_name().to_string_lossy().to_lowercase(), md.is_dir()))
+                .collect();
+            if is_backup(&names) {
+                continue;
+            }
+        }
+        for (e, md) in entries {
+            if is_reparse(&md) {
+                continue;
+            }
+            let path = e.path();
+            let stamp = md.creation_time().max(md.last_write_time());
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if md.is_dir() {
+                if !loc.recurse {
+                    continue;
+                }
+                if loc.anywhere
+                    && (SKIP_DIRS.contains(&name.as_str())
+                        || (depth == 0 && SKIP_TOP.contains(&name.as_str()))
+                        || never.iter().any(|n| key(&path) == *n))
+                {
+                    continue;
+                }
+                if job.keep_dirs {
+                    f.dirs.push(Item { path: path.clone(), size: 0, mtime: md.last_write_time(), stamp, root: job.root_index });
+                }
+                stack.push((path, depth + 1));
+                continue;
+            }
+            if !loc.names.is_empty() && !loc.names.iter().any(|p| glob(p, &name)) {
+                continue;
+            }
+            if loc.skip.iter().any(|p| glob(p, &name)) {
+                continue;
+            }
+            f.files.push(Item { path, size: md.len(), mtime: md.last_write_time(), stamp, root: job.root_index });
+        }
+    }
+    f
+}
+
+/// Find every file the rules could take on these drives (empty: every
+/// drive), whatever its age or size. Each drive is walked at the same time
+/// as the others. Pick from the result with [`apply`].
+pub fn scan(rules: &[Rule], drives: &[char], status: &mut dyn FnMut(String), cancel: &AtomicBool) -> Preview {
+    let wants = |p: &Path| {
+        drives.is_empty() || drive_of(p).is_some_and(|d| drives.iter().any(|w| w.eq_ignore_ascii_case(&d)))
+    };
+    // This program's own folder (its settings and logs) is never junk.
+    let never: Vec<String> = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().and_then(|d| std::fs::canonicalize(d).ok()))
+        .map(|d| vec![key(&d)])
+        .unwrap_or_default();
     let mut out = Preview::default();
-    let mut found = 0u64;
-    for rule in rules {
+    let mut jobs: Vec<Job> = Vec::new();
+    for (gi, rule) in rules.iter().enumerate() {
+        status(format!("Finding the places to look: {}", rule.name));
         let mut g = Group {
             id: rule.id.clone(),
             name: rule.name.clone(),
             about: rule.about.clone(),
-            min_age_hours: if rule.age_applies {
-                opts.min_age.get(&rule.id).copied().unwrap_or(rule.min_age_hours)
-            } else {
-                0
-            },
+            min_age_hours: if rule.age_applies { rule.min_age_hours } else { 0 },
+            usual_age_hours: rule.min_age_hours,
+            age_applies: rule.age_applies,
+            ticked: rule.ticked,
             roots: Vec::new(),
             files: Vec::new(),
             dirs: Vec::new(),
@@ -568,22 +920,19 @@ pub fn preview_with(
             unreadable: 0,
             refused: Vec::new(),
         };
-        let min_age = g.min_age_hours.saturating_mul(TICKS_PER_HOUR);
         // Resolve the folders first, dropping duplicates and folders that sit
         // inside another of this rule's folders.
         let mut roots: Vec<(PathBuf, &Location)> = Vec::new();
         for loc in &rule.locations {
             // Other drives are never touched, not even listed.
-            if !opts.wants(&loc.pattern) {
+            if !wants(&loc.pattern) {
                 continue;
             }
             for p in expand(&loc.pattern) {
                 match check_root(&p, loc) {
-                    Ok(real) if !opts.wants(&real) => {}
+                    Ok(real) if !wants(&real) => {}
                     Ok(real) => {
-                        if !roots.iter().any(|(r, l)| {
-                            key(r) == key(&real) || (l.recurse && inside(&real, r))
-                        }) {
+                        if !roots.iter().any(|(r, l)| key(r) == key(&real) || (l.recurse && inside(&real, r))) {
                             roots.retain(|(r, _)| !(loc.recurse && inside(r, &real)));
                             roots.push((real, loc));
                         }
@@ -592,89 +941,165 @@ pub fn preview_with(
                 }
             }
         }
-        for (ri, (root, loc)) in roots.iter().enumerate() {
+        for (ri, (root, loc)) in roots.into_iter().enumerate() {
             g.roots.push(root.clone());
-            let mut stack = vec![root.clone()];
-            while let Some(dir) = stack.pop() {
-                if cancel.load(Ordering::Relaxed) {
-                    out.cancelled = true;
-                    break;
-                }
-                let Ok(rd) = std::fs::read_dir(&dir) else {
-                    g.unreadable += 1;
-                    continue;
-                };
-                for e in rd {
-                    let Ok(e) = e else {
-                        g.unreadable += 1;
-                        continue;
-                    };
-                    let Ok(md) = e.metadata() else {
-                        g.unreadable += 1;
-                        continue;
-                    };
-                    if is_reparse(&md) {
-                        continue;
-                    }
-                    let path = e.path();
-                    let stamp = md.creation_time().max(md.last_write_time());
-                    let old = now.saturating_sub(stamp) >= min_age;
-                    if md.is_dir() {
-                        if loc.recurse {
-                            if rule.remove_empty_dirs && old {
-                                g.dirs.push(Item {
-                                    path: path.clone(),
-                                    size: 0,
-                                    mtime: md.last_write_time(),
-                                    stamp,
-                                    root: ri,
-                                });
-                            }
-                            stack.push(path);
-                        }
-                        continue;
-                    }
-                    let name = e.file_name().to_string_lossy().to_lowercase();
-                    if !loc.names.is_empty() && !loc.names.iter().any(|p| glob(p, &name)) {
-                        continue;
-                    }
-                    if loc.skip.iter().any(|p| glob(p, &name)) {
-                        continue;
-                    }
-                    if !seen.insert(key(&path)) {
-                        continue;
-                    }
-                    if !old {
-                        g.recent += 1;
-                        g.recent_bytes += md.len();
-                        continue;
-                    }
-                    if md.len() < opts.min_size || skip.iter().any(|p| glob(p, &name)) {
-                        g.filtered += 1;
-                        g.filtered_bytes += md.len();
-                        continue;
-                    }
-                    g.bytes += md.len();
-                    g.files.push(Item {
-                        path,
-                        size: md.len(),
-                        mtime: md.last_write_time(),
-                        stamp,
-                        root: ri,
-                    });
-                    found += 1;
-                    if found.is_multiple_of(500) {
-                        status(format!("{}: {found} files", rule.name));
-                    }
-                }
+            jobs.push(Job { group: gi, root_index: ri, root, loc, keep_dirs: rule.remove_empty_dirs && loc.recurse });
+        }
+        out.groups.push(g);
+    }
+
+    // One worker per drive, each taking its drive's folders in rule order.
+    let mut per_drive: Vec<(char, Vec<&Job>)> = Vec::new();
+    for j in &jobs {
+        let d = drive_of(&j.root).unwrap_or('?');
+        match per_drive.iter_mut().find(|(x, _)| *x == d) {
+            Some((_, v)) => v.push(j),
+            None => per_drive.push((d, vec![j])),
+        }
+    }
+    let looked = std::sync::atomic::AtomicU64::new(0);
+    let mut found: Vec<Found> = std::thread::scope(|s| {
+        let handles: Vec<_> = per_drive
+            .iter()
+            .map(|(_, list)| {
+                let (never, looked) = (&never, &looked);
+                s.spawn(move || list.iter().map(|j| walk(j, never, cancel, looked)).collect::<Vec<Found>>())
+            })
+            .collect();
+        let names: Vec<String> = per_drive.iter().map(|(d, _)| format!("{d}:")).collect();
+        while !handles.iter().all(|h| h.is_finished()) {
+            let busy: Vec<&str> = handles
+                .iter()
+                .zip(&names)
+                .filter(|(h, _)| !h.is_finished())
+                .map(|(_, n)| n.as_str())
+                .collect();
+            status(format!(
+                "Looking on {}: {} files and folders looked at",
+                busy.join(" "),
+                looked.load(Ordering::Relaxed)
+            ));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    out.cancelled = cancel.load(Ordering::Relaxed);
+    out.looked_at = looked.load(Ordering::Relaxed);
+
+    // A file two rules (or two folders) both found counts once: for the
+    // first rule, in rule order.
+    found.sort_by_key(|f| (f.group, f.root_index));
+    let mut seen: HashSet<String> = HashSet::new();
+    for f in found {
+        let g = &mut out.groups[f.group];
+        g.unreadable += f.unreadable;
+        g.dirs.extend(f.dirs);
+        for it in f.files {
+            if seen.insert(key(&it.path)) {
+                g.files.push(it);
+            }
+        }
+    }
+    for g in &mut out.groups {
+        g.bytes = g.files.iter().map(|i| i.size).sum();
+    }
+    out
+}
+
+/// Pick from a [`scan`] by the options: drives, ages, sizes and names. Fast,
+/// so it runs again whenever an option changes, without a new look.
+pub fn apply(raw: &Preview, opts: &Options) -> Preview {
+    let skip: Vec<String> = opts
+        .skip
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let now = now_ticks();
+    let mut out = Preview { groups: Vec::new(), cancelled: raw.cancelled, looked_at: raw.looked_at };
+    for rg in &raw.groups {
+        let min_age_hours = if rg.age_applies {
+            opts.min_age.get(&rg.id).copied().unwrap_or(rg.usual_age_hours)
+        } else {
+            0
+        };
+        let min_age = min_age_hours.saturating_mul(TICKS_PER_HOUR);
+        let old = |stamp: u64| now.saturating_sub(stamp) >= min_age;
+        // Only the folders on the drives wanted, numbered afresh.
+        let mut map = vec![None; rg.roots.len()];
+        let mut roots = Vec::new();
+        for (i, r) in rg.roots.iter().enumerate() {
+            if opts.wants(r) {
+                map[i] = Some(roots.len());
+                roots.push(r.clone());
+            }
+        }
+        let mut g = Group {
+            min_age_hours,
+            roots,
+            files: Vec::new(),
+            dirs: Vec::new(),
+            bytes: 0,
+            recent: 0,
+            recent_bytes: 0,
+            filtered: 0,
+            filtered_bytes: 0,
+            refused: rg.refused.iter().filter(|e| opts.wants(Path::new(e.as_str()))).cloned().collect(),
+            ..rg.clone_head()
+        };
+        for it in &rg.files {
+            let Some(root) = map.get(it.root).copied().flatten() else {
+                continue;
+            };
+            if !old(it.stamp) {
+                g.recent += 1;
+                g.recent_bytes += it.size;
+                continue;
+            }
+            let name = it.path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if it.size < opts.min_size || skip.iter().any(|p| glob(p, &name)) {
+                g.filtered += 1;
+                g.filtered_bytes += it.size;
+                continue;
+            }
+            g.bytes += it.size;
+            g.files.push(Item { root, ..it.clone() });
+        }
+        for d in &rg.dirs {
+            if let Some(root) = map.get(d.root).copied().flatten()
+                && old(d.stamp)
+            {
+                g.dirs.push(Item { root, ..d.clone() });
             }
         }
         out.groups.push(g);
-        if out.cancelled {
-            break;
-        }
     }
     out
+}
+
+impl Group {
+    /// The same kind with nothing in it yet.
+    fn clone_head(&self) -> Group {
+        Group {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            about: self.about.clone(),
+            min_age_hours: self.min_age_hours,
+            usual_age_hours: self.usual_age_hours,
+            age_applies: self.age_applies,
+            ticked: self.ticked,
+            roots: Vec::new(),
+            files: Vec::new(),
+            dirs: Vec::new(),
+            bytes: 0,
+            recent: 0,
+            recent_bytes: 0,
+            filtered: 0,
+            filtered_bytes: 0,
+            unreadable: self.unreadable,
+            refused: Vec::new(),
+        }
+    }
 }
 
 /// What happened to one file or folder.

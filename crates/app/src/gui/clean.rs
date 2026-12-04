@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use btu_clean::{Options, Outcome, Preview, Report, display, drive_of, known_rules, now_filetime};
+use btu_clean::{Options, Outcome, Preview, Report, apply, display, drive_of, known_rules, now_filetime};
 use btu_scan::drives::DriveKind;
 use btu_scan::human_bytes;
 use egui::{self, Align2, Color32, FontId, Margin, RichText, Sense, Stroke};
@@ -82,7 +82,14 @@ pub struct RuleInfo {
 
 #[derive(Default)]
 pub struct View {
+    /// Everything the last look found, before the options pick from it.
+    pub raw: Option<Preview>,
+    /// What the options pick from the look: what is shown and deleted.
     pub preview: Option<Preview>,
+    /// The drives the last look was made on, and the ones the running
+    /// look is being made on.
+    scanned: Vec<char>,
+    scanning: Vec<char>,
     /// Kinds of junk ticked for deletion.
     pub selected: HashSet<String>,
     /// The "are you sure" question is showing.
@@ -93,8 +100,6 @@ pub struct View {
     pub rules: Vec<RuleInfo>,
     /// The saved options (loaded on first use).
     pub prefs: Option<CleanPrefs>,
-    /// The options the shown look was made with.
-    used: String,
     pub page: Page,
     /// Per kind, per file: unticked by hand.
     pub off: Vec<Vec<bool>>,
@@ -136,30 +141,79 @@ impl View {
         }
     }
 
-    pub fn set_preview(&mut self, p: Preview) {
+    /// A new look: pick from it with `opts`, ticks fresh from the saved ones.
+    pub fn set_preview(&mut self, raw: Preview, opts: &Options) {
+        self.scanned = std::mem::take(&mut self.scanning);
+        self.raw = Some(raw);
+        self.preview = None;
+        self.refilter(opts);
+        self.confirm = false;
+        if self.page == Page::Results {
+            self.page = Page::Overview;
+        }
+    }
+
+    /// Pick from the last look again with changed options (ages, sizes,
+    /// names, drives), keeping what was ticked and unticked by hand.
+    pub fn refilter(&mut self, opts: &Options) {
+        let Some(raw) = &self.raw else {
+            return;
+        };
+        let p = apply(raw, opts);
         let prefs = self.prefs.clone().unwrap_or_default();
-        // The recycle bin holds things people may still want back: never
-        // ticked unless ticked by hand before.
-        self.selected = p
+        // What was unticked by hand, by path, and which kinds had files.
+        let mut off_files: HashSet<&std::path::Path> = HashSet::new();
+        let mut off_roots: HashSet<&std::path::Path> = HashSet::new();
+        let mut had: HashSet<&str> = HashSet::new();
+        if let Some(old) = &self.preview {
+            for (gi, g) in old.groups.iter().enumerate() {
+                if !g.files.is_empty() {
+                    had.insert(&g.id);
+                }
+                for (fi, it) in g.files.iter().enumerate() {
+                    if self.off.get(gi).and_then(|v| v.get(fi)).copied().unwrap_or(false) {
+                        off_files.insert(&it.path);
+                    }
+                }
+                for (ri, r) in g.roots.iter().enumerate() {
+                    if self.off_roots.get(gi).and_then(|v| v.get(ri)).copied().unwrap_or(false) {
+                        off_roots.insert(r);
+                    }
+                }
+            }
+        }
+        let mut selected = HashSet::new();
+        for g in &p.groups {
+            // A kind keeps its tick; one that had nothing before starts as
+            // saved (some, like the recycle bin, start unticked).
+            let on = if had.contains(g.id.as_str()) {
+                self.selected.contains(&g.id)
+            } else {
+                prefs.ticks.get(&g.id).copied().unwrap_or(g.ticked)
+            };
+            if on && !g.files.is_empty() {
+                selected.insert(g.id.clone());
+            }
+        }
+        let off = p
             .groups
             .iter()
-            .filter(|g| {
-                !g.files.is_empty() && prefs.ticks.get(&g.id).copied().unwrap_or(g.id != "recycle-bin")
-            })
-            .map(|g| g.id.clone())
+            .map(|g| g.files.iter().map(|it| off_files.contains(it.path.as_path())).collect())
             .collect();
-        self.off = p.groups.iter().map(|g| vec![false; g.files.len()]).collect();
-        self.off_roots = p.groups.iter().map(|g| vec![false; g.roots.len()]).collect();
+        let roots = p
+            .groups
+            .iter()
+            .map(|g| g.roots.iter().map(|r| off_roots.contains(r.as_path())).collect())
+            .collect();
+        self.selected = selected;
+        self.off = off;
+        self.off_roots = roots;
         self.generation += 1;
         self.rows_key = None;
         if self.kind.as_ref().is_some_and(|k| !p.groups.iter().any(|g| &g.id == k)) {
             self.kind = None;
         }
         self.preview = Some(p);
-        self.confirm = false;
-        if self.page == Page::Results {
-            self.page = Page::Overview;
-        }
     }
 
     pub fn set_report(&mut self, r: Report) {
@@ -234,7 +288,7 @@ impl View {
     /// The look with only the ticked files left in, and the kinds to delete.
     fn to_delete(&self) -> Option<(Preview, Vec<String>)> {
         let p = self.preview.as_ref()?;
-        let mut out = Preview { groups: Vec::new(), cancelled: p.cancelled };
+        let mut out = Preview { groups: Vec::new(), cancelled: p.cancelled, looked_at: p.looked_at };
         for (gi, g) in p.groups.iter().enumerate() {
             if !self.selected.contains(&g.id) {
                 continue;
@@ -284,7 +338,17 @@ fn save_prefs(app: &mut App, p: CleanPrefs) {
     if let Some(s) = app.prefs.settings.as_mut() {
         s.clean = p.clone();
     }
-    app.clean.prefs = Some(p);
+    app.clean.prefs = Some(p.clone());
+    // Ages, sizes and names pick from the last look: no new look needed.
+    let opts = options(app, &p);
+    app.clean.refilter(&opts);
+}
+
+/// A look finished: show it, picked by the saved options.
+pub fn got_preview(app: &mut App, raw: Preview) {
+    let prefs = load_prefs(app);
+    let opts = options(app, &prefs);
+    app.clean.set_preview(raw, &opts);
 }
 
 /// The options to look with, from the saved ones.
@@ -303,11 +367,6 @@ fn options(app: &App, prefs: &CleanPrefs) -> Options {
     }
 }
 
-fn options_key(o: &Options) -> String {
-    let ages: BTreeMap<&String, &u64> = o.min_age.iter().collect();
-    format!("{:?}|{ages:?}|{}|{:?}", o.drives, o.min_size, o.skip)
-}
-
 pub fn start_scan(app: &mut App, ctx: &egui::Context, drives: Option<Vec<char>>) -> Result<String, String> {
     if app.busy() {
         return Err("something is already running".into());
@@ -320,7 +379,7 @@ pub fn start_scan(app: &mut App, ctx: &egui::Context, drives: Option<Vec<char>>)
     if opts.drives.is_empty() {
         return Err("pick at least one drive to look on".into());
     }
-    app.clean.used = options_key(&opts);
+    app.clean.scanning = opts.drives.clone();
     app.clean.report = None;
     app.spawn(ctx, "Looking for junk", None, move |set, cancel| {
         Done::CleanPreview(Box::new(btu_clean::preview_with(
@@ -344,6 +403,7 @@ pub fn start_delete(app: &mut App, ctx: &egui::Context) -> Result<String, String
     let (preview, ids) = app.clean.to_delete().ok_or("look for junk first")?;
     // Deleting works from this look once; look again afterwards.
     app.clean.preview = None;
+    app.clean.raw = None;
     app.clean.confirm = false;
     app.spawn(ctx, format!("Deleting {n} files"), None, move |set, cancel| {
         Done::CleanReport(btu_clean::delete(&preview, &ids, &mut |m| set(m), cancel))
@@ -431,6 +491,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{} files found", p.files())).family(style::semibold()));
                     ui.label(RichText::new(human_bytes(p.bytes())).color(MUTED));
+                    if p.looked_at > 0 {
+                        ui.label(
+                            RichText::new(format!("· {} files and folders looked at", p.looked_at)).color(MUTED),
+                        );
+                    }
                     if p.cancelled {
                         style::badge(ui, "Cancelled: incomplete", AMBER, style::SURFACE2);
                     }
@@ -622,13 +687,23 @@ fn options_card(app: &mut App, ui: &mut egui::Ui) {
                 app.clean.skip_text = None;
             }
         });
-        let now = options_key(&options(app, &prefs));
-        if app.clean.preview.is_some() && now != app.clean.used {
+        // Ages, sizes and names apply at once; only a drive the last look
+        // didn't cover needs a new one.
+        let missing: Vec<String> = options(app, &prefs)
+            .drives
+            .iter()
+            .filter(|d| !app.clean.scanned.contains(d))
+            .map(|d| format!("{d}:"))
+            .collect();
+        if app.clean.raw.is_some() && !missing.is_empty() {
             ui.add_space(4.0);
             ui.label(
-                RichText::new(style::label(icon::INFO, "Options changed since the last look: look again to use them"))
-                    .color(AMBER)
-                    .size(12.5),
+                RichText::new(style::label(
+                    icon::INFO,
+                    &format!("The last look didn't cover {}: look again to include it", missing.join(" ")),
+                ))
+                .color(AMBER)
+                .size(12.5),
             );
         }
     });
@@ -1380,6 +1455,9 @@ mod tests {
             name: id.into(),
             about: String::new(),
             min_age_hours: 0,
+            usual_age_hours: 0,
+            age_applies: true,
+            ticked: true,
             roots: (0..roots).map(|i| PathBuf::from(format!(r"C:\junk\{id}{i}"))).collect(),
             files: files
                 .iter()
@@ -1405,12 +1483,15 @@ mod tests {
 
     #[test]
     fn ticking_one_file_never_ticks_its_neighbours() {
+        let mut bin = group("recycle-bin", 1, &[(0, 100), (0, 200)]);
+        bin.ticked = false;
         let p = Preview {
-            groups: vec![group("temp", 2, &[(0, 10), (0, 20), (1, 40)]), group("recycle-bin", 1, &[(0, 100), (0, 200)])],
+            groups: vec![group("temp", 2, &[(0, 10), (0, 20), (1, 40)]), bin],
             cancelled: false,
+            looked_at: 0,
         };
         let mut v = View::default();
-        v.set_preview(p.clone());
+        v.set_preview(p.clone(), &Options::default());
         // Everything but the recycle bin is ticked to begin with.
         assert_eq!(v.chosen(), (3, 70));
 
@@ -1434,5 +1515,72 @@ mod tests {
             .collect();
         assert_eq!(names, [r"C:\junk\temp0\f1", r"C:\junk\temp1\f2", r"C:\junk\recycle-bin0\f1"]);
         assert_eq!(d.groups[0].bytes, 60);
+    }
+}
+
+#[cfg(test)]
+mod refilter_tests {
+    use super::*;
+    use btu_clean::{Group, Item};
+    use std::path::PathBuf;
+
+    #[test]
+    fn changing_the_age_keeps_hand_ticks_and_needs_no_new_look() {
+        let now = now_filetime();
+        let hour = TICKS_PER_HOUR;
+        let files: Vec<Item> = [(1u64, 10u64), (5, 20), (50, 40)]
+            .iter()
+            .enumerate()
+            .map(|(i, &(hours_old, size))| Item {
+                path: PathBuf::from(format!(r"C:\junk\f{i}")),
+                size,
+                mtime: 0,
+                stamp: now - hours_old * hour,
+                root: 0,
+            })
+            .collect();
+        let g = Group {
+            id: "t".into(),
+            name: "t".into(),
+            about: String::new(),
+            min_age_hours: 0,
+            usual_age_hours: 0,
+            age_applies: true,
+            ticked: true,
+            roots: vec![PathBuf::from(r"C:\junk")],
+            bytes: 70,
+            files,
+            dirs: Vec::new(),
+            recent: 0,
+            recent_bytes: 0,
+            filtered: 0,
+            filtered_bytes: 0,
+            unreadable: 0,
+            refused: Vec::new(),
+        };
+        let raw = Preview { groups: vec![g], cancelled: false, looked_at: 3 };
+        let mut v = View::default();
+        v.set_preview(raw, &Options::default());
+        assert_eq!(v.chosen(), (3, 70));
+        // Untick the oldest by hand.
+        v.off[0][2] = true;
+        assert_eq!(v.chosen(), (2, 30));
+
+        // Keep a day: only the 50-hour-old file is old enough, and it stays
+        // unticked.
+        let mut o = Options::default();
+        o.min_age.insert("t".into(), 24);
+        v.refilter(&o);
+        let p = v.preview.as_ref().unwrap();
+        assert_eq!((p.groups[0].files.len(), p.groups[0].recent), (1, 2));
+        assert_eq!(v.chosen(), (0, 0));
+
+        // Back to two hours: the other two come back ticked.
+        o.min_age.insert("t".into(), 2);
+        v.refilter(&o);
+        assert_eq!(v.chosen(), (1, 20));
+        o.min_age.clear();
+        v.refilter(&o);
+        assert_eq!(v.chosen(), (2, 30));
     }
 }

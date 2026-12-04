@@ -19,6 +19,7 @@ fn loc(p: &Path) -> Location {
         names: Vec::new(),
         skip: Vec::new(),
         recurse: true,
+        anywhere: false,
     }
 }
 
@@ -31,6 +32,7 @@ fn rule(id: &str, locations: Vec<Location>, hours: u64) -> Rule {
         min_age_hours: hours,
         age_applies: true,
         remove_empty_dirs: true,
+        ticked: true,
     }
 }
 
@@ -186,6 +188,7 @@ fn names_skip_flat_and_age() {
         names: vec!["thumbcache_*.db".into(), "*.ini".into()],
         skip: vec!["desktop.ini".into()],
         recurse: false,
+        anywhere: false,
     };
     let p = scan(&[rule("t", vec![l.clone()], 0)]);
     let names: Vec<String> = p.groups[0]
@@ -217,8 +220,12 @@ fn overlapping_locations_count_files_once() {
 
 #[test]
 fn known_rules_preview_runs() {
-    // Preview only: shows what this machine has; deletes nothing.
-    let p = scan(&btu_clean::known_rules());
+    // Preview only: shows what this machine has; deletes nothing. Not the
+    // whole-drive walk, which takes long on a big machine.
+    let mut rules = btu_clean::known_rules();
+    assert!(rules.iter().any(|r| r.id == "stray"));
+    rules.retain(|r| r.locations.iter().all(|l| !l.anywhere));
+    let p = scan(&rules);
     assert!(!p.groups.is_empty());
     for g in &p.groups {
         for r in &g.roots {
@@ -289,5 +296,78 @@ fn the_report_lists_every_file_and_what_became_of_it() {
         };
         assert_eq!(e.outcome, want, "{}", e.path.display());
     }
+    fs::remove_dir_all(&b).unwrap();
+}
+
+#[test]
+fn ages_sizes_and_names_change_without_a_new_look() {
+    let b = base("reapply");
+    write(&b.join("a.tmp"), 10);
+    write(&b.join("b.tmp"), 5000);
+    write(&b.join("sub/c.log"), 20);
+    let raw = btu_clean::scan(&[rule("t", vec![loc(&b)], 0)], &[], &mut |_| {}, &AtomicBool::new(false));
+    assert_eq!(raw.groups[0].files.len(), 3);
+
+    // Kept for two hours: all just written, so all kept.
+    let mut o = btu_clean::Options::default();
+    o.min_age.insert("t".into(), 2);
+    let p = btu_clean::apply(&raw, &o);
+    assert_eq!((p.groups[0].files.len(), p.groups[0].recent), (0, 3));
+    assert!(p.groups[0].dirs.is_empty(), "a new folder is kept too");
+
+    // Back to any age, then by size and name, all from the same look.
+    let p = btu_clean::apply(&raw, &btu_clean::Options::default());
+    assert_eq!((p.groups[0].files.len(), p.groups[0].bytes), (3, 5030));
+    assert_eq!(p.groups[0].dirs.len(), 1);
+    let o = btu_clean::Options { min_size: 100, ..Default::default() };
+    assert_eq!(btu_clean::apply(&raw, &o).groups[0].files.len(), 1);
+    let o = btu_clean::Options { skip: vec!["*.LOG".into()], ..Default::default() };
+    assert_eq!(btu_clean::apply(&raw, &o).groups[0].filtered, 1);
+    // The look itself is untouched.
+    assert_eq!(raw.groups[0].files.len(), 3);
+    fs::remove_dir_all(&b).unwrap();
+}
+
+#[test]
+fn whole_drive_walk_takes_only_junk_names_and_skips_system_and_backups() {
+    let b = base("anywhere");
+    for f in [
+        "Thumbs.db",
+        "a.tmp",
+        "keep.txt",
+        "~$report.docx",
+        "report.docx",
+        "deep/er/.DS_Store",
+        "deep/movie.mkv.part",
+        "deep/windows/x.tmp",
+        "windows/y.tmp",
+        "Program Files/z.tmp",
+        "users/me/AppData/Local/q.tmp",
+        "proj/.git/index.tmp",
+        "backup/config",
+        "backup/chunks/00/c.tmp",
+        "backup/snapshots/s.tmp",
+    ] {
+        write(&b.join(f), 3);
+    }
+    let mut l = loc(&b);
+    l.names = btu_clean::STRAY_NAMES.iter().map(|s| s.to_string()).collect();
+    l.anywhere = true;
+    let mut r = rule("stray", vec![l], 0);
+    r.remove_empty_dirs = false;
+    let p = scan(&[r]);
+    let g = &p.groups[0];
+    assert!(g.refused.is_empty(), "{:?}", g.refused);
+    let mut got: Vec<String> = g
+        .files
+        .iter()
+        .map(|i| i.path.strip_prefix(&g.roots[0]).unwrap().to_string_lossy().replace('\\', "/"))
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        ["Thumbs.db", "a.tmp", "deep/er/.DS_Store", "deep/movie.mkv.part", "deep/windows/x.tmp", "~$report.docx"]
+    );
+    assert!(g.dirs.is_empty(), "never folders");
     fs::remove_dir_all(&b).unwrap();
 }
