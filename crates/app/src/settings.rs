@@ -18,11 +18,35 @@ pub struct Settings {
     pub window: Option<WindowPlace>,
     /// Read every restore back afterwards and check it against the backup.
     pub verify_restore: bool,
+    /// The Cleanup tab's options.
+    pub clean: CleanPrefs,
+}
+
+/// What the Cleanup tab looks at, kept between runs.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+#[serde(default)]
+pub struct CleanPrefs {
+    /// Drives turned off (so a new drive starts turned on).
+    pub drives_off: Vec<char>,
+    /// Per kind of junk: leave files younger than this many hours.
+    pub min_age: std::collections::BTreeMap<String, u64>,
+    /// Leave files smaller than this many bytes.
+    pub min_size: u64,
+    /// File name patterns never to delete.
+    pub skip: Vec<String>,
+    /// Kinds of junk ticked (true) or not (false) by hand. Without a
+    /// choice every kind is ticked after a look but the recycle bin.
+    pub ticks: std::collections::BTreeMap<String, bool>,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { always_admin: false, window: None, verify_restore: true }
+        Settings {
+            always_admin: false,
+            window: None,
+            verify_restore: true,
+            clean: CleanPrefs::default(),
+        }
     }
 }
 
@@ -81,6 +105,12 @@ mod tests {
             always_admin: true,
             window: Some(WindowPlace { x: 10, y: 20, width: 1600, height: 900, maximized: true }),
             verify_restore: false,
+            clean: CleanPrefs {
+                drives_off: vec!['D'],
+                min_size: 4096,
+                skip: vec!["*.iso".into()],
+                ..CleanPrefs::default()
+            },
         };
         s.save(&st).unwrap();
         assert_eq!(Settings::load(&st), s);

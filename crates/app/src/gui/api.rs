@@ -216,7 +216,8 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "restore_target path=", "restore_start", "restore_image file= (a .btu backup to a .img file)", "restore_disks", "restore_new_partition disk= size=", "restore_over root=", "restore_partition_panel on=", "restore_part index=", "restore_disk_panel on=", "restore_disk target= | file= [disk=]", "restore_mount", "restore_unmount", "test_restore", "verify full=", "restore_verify on=",
             "map_scan path=", "map_zoom path=[names...]", "map_tab tab=all|largest",
             "menu path= action=open|reveal|copy|map|skip|unskip", "menu job= action=run|edit|toggle|open_dest", "menu_items path=",
-            "clean_scan", "clean_select id= on=", "clean_delete confirm=true",
+            "clean_scan [drives=C,D]", "clean_select id= on=", "clean_page page=overview|browse|results",
+            "clean_delete confirm=true",
             "log_show repo=", "agent on=",
             "dest_select job=", "dest_pick ids=[...]", "dest_act act=read|check|full_check|delete|reclaim",
             "commander_open [path=]", "commander_rows", "commander_select paths=[...]",
@@ -695,7 +696,33 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
         }
         "clean_scan" => {
             app.tab = Tab::Clean;
-            clean::start_scan(app, ctx).map(Value::from)
+            let drives = match body.get("drives").and_then(Value::as_str) {
+                Some(d) => {
+                    let mut v = Vec::new();
+                    for x in d.split([',', ' ']).map(|x| x.trim().trim_end_matches(['\\', ':'])) {
+                        match x.chars().next() {
+                            None => {}
+                            Some(c) if x.len() == 1 && c.is_ascii_alphabetic() => v.push(c),
+                            _ => return Err(format!("drives takes letters such as C,D, not '{x}'")),
+                        }
+                    }
+                    Some(v)
+                }
+                None => None,
+            };
+            clean::start_scan(app, ctx, drives).map(Value::from)
+        }
+        "clean_page" => {
+            app.tab = Tab::Clean;
+            app.clean.page = match arg_str(body, "page")? {
+                "overview" => clean::Page::Overview,
+                "browse" if app.clean.preview.is_some() => clean::Page::Browse,
+                "results" if app.clean.report.is_some() => clean::Page::Results,
+                "browse" => return Err("look for junk first (clean_scan)".into()),
+                "results" => return Err("nothing has been deleted yet".into()),
+                p => return Err(format!("no cleanup page '{p}'; use overview, browse or results")),
+            };
+            Ok(Value::Null)
         }
         "clean_select" => {
             let id = arg_str(body, "id")?.to_string();
@@ -818,17 +845,24 @@ fn state(app: &App) -> Value {
         Tab::Disks => "disks",
     };
     let c = &app.clean;
+    let per_group = c.per_group();
     let clean = json!({
-        "groups": c.preview.as_ref().map(|p| p.groups.iter().map(|g| json!({
+        "page": c.page.as_str(),
+        "groups": c.preview.as_ref().map(|p| p.groups.iter().enumerate().map(|(i, g)| json!({
             "id": g.id, "name": g.name, "files": g.files.len(), "bytes": g.bytes,
             "recent": g.recent, "unreadable": g.unreadable, "refused": g.refused,
+            "filtered": g.filtered, "min_age_hours": g.min_age_hours,
+            "roots": g.roots.iter().map(|r| btu_clean::display(r)).collect::<Vec<_>>(),
             "selected": c.selected.contains(&g.id),
+            "ticked_files": per_group.get(i).map_or(0, |x| x.0),
+            "ticked_bytes": per_group.get(i).map_or(0, |x| x.1),
         })).collect::<Vec<_>>()),
         "chosen": { "files": c.chosen().0, "bytes": c.chosen().1 },
         "confirm_open": c.confirm,
         "report": c.report.as_ref().map(|r| json!({
             "summary": r.summary(), "deleted": r.deleted, "bytes": r.bytes, "dirs": r.dirs,
             "in_use": r.in_use, "changed": r.changed, "refused": r.refused, "failed": r.failed,
+            "entries": r.entries.len(),
         })),
     });
     let jobs: Vec<Value> = app

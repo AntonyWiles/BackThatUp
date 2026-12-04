@@ -204,10 +204,14 @@ JOBS (saved backups that can run by themselves):
 
 CLEAN UP:
     clean [--only ID,ID] [--min-age HOURS] [--top N]
+          [--drives C,D] [--min-size SIZE] [--skip PATTERN]...
                                     Show junk in the known places (temp files, crash
-                                    dumps, thumbnail and browser caches, Windows Update
-                                    downloads, old logs, recycle bin) with sizes.
-                                    Deletes nothing. --top N lists the largest files
+                                    dumps, thumbnail, browser, app and shader caches,
+                                    Windows Update downloads, old logs, recycle bin)
+                                    with sizes. Deletes nothing. --top N lists the
+                                    largest files; --drives looks only on those drives;
+                                    --min-size leaves smaller files; --skip leaves
+                                    files whose name matches (*.iso)
     clean ... --delete [--yes]      Then delete what was shown. Files in use or changed
                                     since the preview are left alone
     clean --list                    The rules and the folders each one looks in
@@ -366,7 +370,7 @@ fn main() -> ExitCode {
         "service" => cmd_service(&store, rest),
         "clean" => Args::parse(
             rest,
-            &["--only", "--min-age", "--top"],
+            &["--only", "--min-age", "--top", "--drives", "--min-size", "--skip"],
             &["--delete", "--yes", "--list"],
         )
         .and_then(|a| cmd_clean(&a)),
@@ -1368,18 +1372,22 @@ fn cmd_scan(a: &Args) -> Result<(), String> {
 }
 
 fn cmd_clean(a: &Args) -> Result<(), String> {
-    a.positional(0, 0, "clean [--only ID,ID] [--min-age HOURS] [--top N] [--delete [--yes]]")?;
+    a.positional(
+        0,
+        0,
+        "clean [--only ID,ID] [--min-age HOURS] [--top N] [--drives C,D] [--min-size SIZE] [--skip PATTERN] [--delete [--yes]]",
+    )?;
     let mut rules = btu_clean::known_rules();
     if a.flag("--list") {
         for r in &rules {
-            println!("{:<14} {}  ({})", r.id, r.name, r.about);
+            println!("{:<21} {}  ({})", r.id, r.name, r.about);
             for l in &r.locations {
                 let names = if l.names.is_empty() {
                     String::new()
                 } else {
                     format!("  [{}]", l.names.join(", "))
                 };
-                println!("{:<14}   {}{names}", "", l.pattern.display());
+                println!("{:<21}   {}{names}", "", l.pattern.display());
             }
         }
         return Ok(());
@@ -1405,12 +1413,28 @@ fn cmd_clean(a: &Args) -> Result<(), String> {
         }
     }
     let top = a.num("--top")?.unwrap_or(0) as usize;
+    let mut opts = btu_clean::Options::default();
+    for d in a.opts_all("--drives").flat_map(|v| v.split([',', ' '])) {
+        let d = d.trim().trim_end_matches(['\\', ':']);
+        if d.is_empty() {
+            continue;
+        }
+        match d.chars().next() {
+            Some(c) if d.len() == 1 && c.is_ascii_alphabetic() => opts.drives.push(c.to_ascii_uppercase()),
+            _ => return Err(format!("--drives takes drive letters such as C,D, not '{d}'")),
+        }
+    }
+    if let Some(v) = a.opt("--min-size") {
+        opts.min_size = btu_core::ignore::parse_size(v)
+            .ok_or_else(|| format!("--min-size: '{v}' is not a size (such as 100K or 5M)"))?;
+    }
+    opts.skip = a.opts_all("--skip").map(str::to_string).collect();
 
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let mut st = Status::new();
-    let p = btu_clean::preview(&rules, &mut |m| st.show(|| m), &cancel);
+    let p = btu_clean::preview_with(&rules, &opts, &mut |m| st.show(|| m), &cancel);
     st.clear();
-    println!("{:<14} {:>9} {:>11}  What", "Rule", "Files", "Size");
+    println!("{:<21} {:>9} {:>11}  What", "Rule", "Files", "Size");
     for g in &p.groups {
         let mut note = String::new();
         if g.recent > 0 {
@@ -1421,25 +1445,32 @@ fn cmd_clean(a: &Args) -> Result<(), String> {
                 human_bytes(g.recent_bytes)
             ));
         }
+        if g.filtered > 0 {
+            note.push_str(&format!(
+                "; {} left by the options ({})",
+                g.filtered,
+                human_bytes(g.filtered_bytes)
+            ));
+        }
         if g.unreadable > 0 {
             note.push_str(&format!("; {} unreadable", g.unreadable));
         }
         println!(
-            "{:<14} {:>9} {:>11}  {}{note}",
+            "{:<21} {:>9} {:>11}  {}{note}",
             g.id,
             g.files.len(),
             human_bytes(g.bytes),
             g.name
         );
         for e in &g.refused {
-            println!("{:<14}   refused: {e}", "");
+            println!("{:<21}   refused: {e}", "");
         }
         for i in g.largest(top) {
-            println!("{:<14}   {:>11}  {}", "", human_bytes(i.size), btu_clean::display(&i.path));
+            println!("{:<21}   {:>11}  {}", "", human_bytes(i.size), btu_clean::display(&i.path));
         }
     }
     println!(
-        "{:<14} {:>9} {:>11}",
+        "{:<21} {:>9} {:>11}",
         "total",
         p.files(),
         human_bytes(p.bytes())
@@ -1475,7 +1506,7 @@ fn cmd_clean(a: &Args) -> Result<(), String> {
     let r = btu_clean::delete(&p, &ids, &mut |m| st.show(|| m), &cancel);
     st.clear();
     for (id, n, bytes) in &r.per_rule {
-        println!("{id:<14} {n:>9} {:>11}  deleted", human_bytes(*bytes));
+        println!("{id:<21} {n:>9} {:>11}  deleted", human_bytes(*bytes));
     }
     println!("{}", r.summary());
     for f in &r.failed {

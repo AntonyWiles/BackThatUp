@@ -15,7 +15,7 @@
 //!   whichever is later) are not offered: a running installer may still
 //!   need them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -112,6 +112,7 @@ pub fn known_rules() -> Vec<Rule> {
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| drive_root.join("Users"));
     let local = profiles.join("*").join("AppData").join("Local");
+    let roaming = profiles.join("*").join("AppData").join("Roaming");
 
     let mut user_temp = vec![Location::new(local.join("Temp"))];
     if let Some(t) = env_path("TEMP") {
@@ -123,6 +124,7 @@ pub fn known_rules() -> Vec<Rule> {
         local.join("Google").join("Chrome").join("User Data"),
         local.join("Microsoft").join("Edge").join("User Data"),
         local.join("BraveSoftware").join("Brave-Browser").join("User Data"),
+        local.join("Vivaldi").join("User Data"),
     ] {
         for cache in ["Cache", "Code Cache", "GPUCache"] {
             browser.push(Location::new(base.join("*").join(cache)));
@@ -136,6 +138,33 @@ pub fn known_rules() -> Vec<Rule> {
             .join("*")
             .join("cache2"),
     ));
+    for opera in ["Opera Stable", "Opera GX Stable"] {
+        browser.push(Location::new(local.join("Opera Software").join(opera).join("Cache")));
+    }
+
+    let mut apps = Vec::new();
+    for app in [
+        roaming.join("discord"),
+        roaming.join("Slack"),
+        roaming.join("Microsoft").join("Teams"),
+        roaming.join("Code"),
+    ] {
+        for cache in ["Cache", "Code Cache", "GPUCache"] {
+            apps.push(Location::new(app.join(cache)));
+        }
+    }
+    apps.push(Location::new(roaming.join("Code").join("CachedData")));
+    apps.push(Location::new(local.join("Spotify").join("Data")));
+
+    let shaders = vec![
+        Location::new(local.join("D3DSCache")),
+        Location::new(local.join("NVIDIA").join("DXCache")),
+        Location::new(local.join("NVIDIA").join("GLCache")),
+        Location::new(local.join("AMD").join("DxCache")),
+        Location::new(local.join("AMD").join("DxcCache")),
+        Location::new(local.join("AMD").join("GLCache")),
+        Location::new(local.join("Intel").join("ShaderCache")),
+    ];
 
     let mut recycle = Vec::new();
     for letter in b'A'..=b'Z' {
@@ -241,6 +270,37 @@ pub fn known_rules() -> Vec<Rule> {
             vec![Location::new(windows.join("SoftwareDistribution").join("Download"))],
             24,
         ),
+        rule(
+            "delivery-optimization",
+            "Delivery Optimization cache",
+            "Update pieces Windows keeps to share with other PCs",
+            vec![Location::new(
+                windows
+                    .join("ServiceProfiles")
+                    .join("NetworkService")
+                    .join("AppData")
+                    .join("Local")
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("DeliveryOptimization")
+                    .join("Cache"),
+            )],
+            24,
+        ),
+        rule(
+            "shader-cache",
+            "Graphics shader caches",
+            "DirectX, NVIDIA, AMD and Intel shader caches; games rebuild them, maybe stuttering at first",
+            shaders,
+            24,
+        ),
+        rule(
+            "app-cache",
+            "App caches",
+            "Discord, Slack, Teams, VS Code and Spotify caches; filled again as you use them",
+            apps,
+            0,
+        ),
         logs,
         bin,
     ]
@@ -253,6 +313,8 @@ pub struct Item {
     pub size: u64,
     /// Last-write time as FILETIME ticks, to notice changes before deleting.
     pub mtime: u64,
+    /// The later of created and last-written (FILETIME ticks): its age.
+    pub stamp: u64,
     /// Index into the group's `roots`.
     pub root: usize,
 }
@@ -273,6 +335,9 @@ pub struct Group {
     /// Files left alone for being too new.
     pub recent: u64,
     pub recent_bytes: u64,
+    /// Files left alone by the options (too small, or a name to skip).
+    pub filtered: u64,
+    pub filtered_bytes: u64,
     /// Folders or entries that couldn't be read.
     pub unreadable: u64,
     /// Locations refused, and why.
@@ -422,9 +487,62 @@ fn now_ticks() -> u64 {
     unix + 116_444_736_000_000_000
 }
 
+/// Finer control over what a preview takes. The default takes everything
+/// the rules allow.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Drive letters to look on (any case). Empty: every drive.
+    pub drives: Vec<char>,
+    /// Per rule id: leave files younger than this many hours, in place of
+    /// the rule's own minimum age. Ignored where age means nothing.
+    pub min_age: HashMap<String, u64>,
+    /// Leave files smaller than this many bytes.
+    pub min_size: u64,
+    /// File name patterns (`*`, `?`) never to take, for every rule.
+    pub skip: Vec<String>,
+}
+
+impl Options {
+    fn wants(&self, p: &Path) -> bool {
+        self.drives.is_empty()
+            || drive_of(p).is_some_and(|d| self.drives.iter().any(|w| w.eq_ignore_ascii_case(&d)))
+    }
+}
+
+/// The drive letter a path is on (uppercase), if it has one.
+pub fn drive_of(p: &Path) -> Option<char> {
+    let s = display(p);
+    let mut c = s.chars();
+    match (c.next(), c.next()) {
+        (Some(l), Some(':')) if l.is_ascii_alphabetic() => Some(l.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+/// Now, as FILETIME ticks.
+pub fn now_filetime() -> u64 {
+    now_ticks()
+}
+
 /// Find what each rule would delete. `status` gets progress text now and
 /// then; `cancel` stops early (the preview is then marked cancelled).
 pub fn preview(rules: &[Rule], status: &mut dyn FnMut(String), cancel: &AtomicBool) -> Preview {
+    preview_with(rules, &Options::default(), status, cancel)
+}
+
+/// [`preview`] with options: which drives, ages, sizes and names.
+pub fn preview_with(
+    rules: &[Rule],
+    opts: &Options,
+    status: &mut dyn FnMut(String),
+    cancel: &AtomicBool,
+) -> Preview {
+    let skip: Vec<String> = opts
+        .skip
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
     let now = now_ticks();
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Preview::default();
@@ -434,13 +552,19 @@ pub fn preview(rules: &[Rule], status: &mut dyn FnMut(String), cancel: &AtomicBo
             id: rule.id.clone(),
             name: rule.name.clone(),
             about: rule.about.clone(),
-            min_age_hours: if rule.age_applies { rule.min_age_hours } else { 0 },
+            min_age_hours: if rule.age_applies {
+                opts.min_age.get(&rule.id).copied().unwrap_or(rule.min_age_hours)
+            } else {
+                0
+            },
             roots: Vec::new(),
             files: Vec::new(),
             dirs: Vec::new(),
             bytes: 0,
             recent: 0,
             recent_bytes: 0,
+            filtered: 0,
+            filtered_bytes: 0,
             unreadable: 0,
             refused: Vec::new(),
         };
@@ -449,8 +573,13 @@ pub fn preview(rules: &[Rule], status: &mut dyn FnMut(String), cancel: &AtomicBo
         // inside another of this rule's folders.
         let mut roots: Vec<(PathBuf, &Location)> = Vec::new();
         for loc in &rule.locations {
+            // Other drives are never touched, not even listed.
+            if !opts.wants(&loc.pattern) {
+                continue;
+            }
             for p in expand(&loc.pattern) {
                 match check_root(&p, loc) {
+                    Ok(real) if !opts.wants(&real) => {}
                     Ok(real) => {
                         if !roots.iter().any(|(r, l)| {
                             key(r) == key(&real) || (l.recurse && inside(&real, r))
@@ -497,6 +626,7 @@ pub fn preview(rules: &[Rule], status: &mut dyn FnMut(String), cancel: &AtomicBo
                                     path: path.clone(),
                                     size: 0,
                                     mtime: md.last_write_time(),
+                                    stamp,
                                     root: ri,
                                 });
                             }
@@ -519,11 +649,17 @@ pub fn preview(rules: &[Rule], status: &mut dyn FnMut(String), cancel: &AtomicBo
                         g.recent_bytes += md.len();
                         continue;
                     }
+                    if md.len() < opts.min_size || skip.iter().any(|p| glob(p, &name)) {
+                        g.filtered += 1;
+                        g.filtered_bytes += md.len();
+                        continue;
+                    }
                     g.bytes += md.len();
                     g.files.push(Item {
                         path,
                         size: md.len(),
                         mtime: md.last_write_time(),
+                        stamp,
                         root: ri,
                     });
                     found += 1;
@@ -542,8 +678,8 @@ pub fn preview(rules: &[Rule], status: &mut dyn FnMut(String), cancel: &AtomicBo
 }
 
 /// What happened to one file or folder.
-#[derive(Debug, PartialEq, Eq)]
-enum Outcome {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Outcome {
     Deleted,
     InUse,
     Changed,
@@ -552,6 +688,40 @@ enum Outcome {
     Outside,
     NotEmpty,
     Failed(u32),
+}
+
+impl Outcome {
+    /// A few words for showing.
+    pub fn label(self) -> String {
+        match self {
+            Outcome::Deleted => "Deleted".into(),
+            Outcome::InUse => "In use".into(),
+            Outcome::Changed => "Changed since the look".into(),
+            Outcome::Denied => "Access denied".into(),
+            Outcome::Gone => "Already gone".into(),
+            Outcome::Outside => "Outside its folder (refused)".into(),
+            Outcome::NotEmpty => "Not empty".into(),
+            Outcome::Failed(e) => format!("Windows error {e}"),
+        }
+    }
+
+    /// The same kind, ignoring the error number.
+    pub fn kind(self) -> Outcome {
+        match self {
+            Outcome::Failed(_) => Outcome::Failed(0),
+            o => o,
+        }
+    }
+}
+
+/// One file a delete run dealt with.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    /// The rule id.
+    pub group: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub outcome: Outcome,
 }
 
 fn from_error(e: u32) -> Outcome {
@@ -689,6 +859,8 @@ pub struct Report {
     pub failed: Vec<String>,
     /// Per rule id: files deleted and bytes freed.
     pub per_rule: Vec<(String, u64, u64)>,
+    /// Every file it dealt with and what became of it.
+    pub entries: Vec<Entry>,
     pub cancelled: bool,
 }
 
@@ -751,15 +923,19 @@ pub fn delete(
                 r.cancelled = true;
                 break;
             }
-            let Some(root) = roots.get(item.root).copied().flatten() else {
-                r.refused += 1;
-                continue;
+            let outcome = match roots.get(item.root).copied().flatten() {
+                Some(root) if inside(&item.path, root) => {
+                    delete_one(&item.path, root, Some((item.size, item.mtime)))
+                }
+                _ => Outcome::Outside,
             };
-            if !inside(&item.path, root) {
-                r.refused += 1;
-                continue;
-            }
-            match delete_one(&item.path, root, Some((item.size, item.mtime))) {
+            r.entries.push(Entry {
+                group: g.id.clone(),
+                path: item.path.clone(),
+                size: item.size,
+                outcome,
+            });
+            match outcome {
                 Outcome::Deleted => {
                     n += 1;
                     bytes += item.size;

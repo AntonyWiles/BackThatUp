@@ -2093,7 +2093,8 @@ fn clean_list_shows_rules() {
     let t = T::new("clean-list");
     let r = t.run(&["clean", "--list"]).ok();
     for id in ["user-temp", "windows-temp", "crash-dumps", "thumbnails", "browser-cache",
-               "update-cache", "windows-logs", "recycle-bin"] {
+               "update-cache", "delivery-optimization", "shader-cache", "app-cache",
+               "windows-logs", "recycle-bin"] {
         assert!(r.out.lines().any(|l| l.starts_with(id)), "{id} missing:\n{}", r.out);
     }
 }
@@ -2116,6 +2117,11 @@ fn clean_preview_deletes_nothing() {
         .says("crash-dumps")
         .says("Nothing was deleted.");
     t.run(&["clean", "--only", "nope"]).fails("no cleanup rule 'nope'");
+    t.run(&["clean", "--only", "user-temp", "--min-size", "1M", "--skip", "*.iso", "--drives", "c,D:"])
+        .ok()
+        .says("Nothing was deleted.");
+    t.run(&["clean", "--drives", "CD"]).fails("--drives takes drive letters");
+    t.run(&["clean", "--min-size", "lots"]).fails("--min-size");
     t.run(&["clean", "--min-age", "soon"]).fails("--min-age needs a whole number");
     t.run(&["clean", "extra"]).fails("usage: btu clean");
     assert_eq!(fs::read(&old).unwrap(), b"still here");

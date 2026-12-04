@@ -152,6 +152,22 @@ pub fn path_menu(resp: &egui::Response, path: &str, dir: bool) {
     });
 }
 
+/// A smaller menu for a file that is only being looked at (junk to clean,
+/// a delete result): show it in Explorer, copy its path.
+pub fn file_menu(resp: &egui::Response, path: &str) {
+    resp.context_menu(|ui| {
+        ui.set_min_width(200.0);
+        ui.weak(short(path));
+        ui.separator();
+        for act in [PathAct::Reveal, PathAct::Copy] {
+            if ui.button(act.label(false)).clicked() {
+                request(ui.ctx(), Request::Path(path.to_string(), act));
+                ui.close();
+            }
+        }
+    });
+}
+
 /// Give `resp` a right-click menu for the job called `name`.
 pub fn job_menu(resp: &egui::Response, name: &str, enabled: bool) {
     resp.context_menu(|ui| {

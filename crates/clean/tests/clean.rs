@@ -226,3 +226,68 @@ fn known_rules_preview_runs() {
         }
     }
 }
+
+fn scan_with(rules: &[Rule], o: &btu_clean::Options) -> Preview {
+    btu_clean::preview_with(rules, o, &mut |_| {}, &AtomicBool::new(false))
+}
+
+#[test]
+fn options_pick_drives_sizes_names_and_ages() {
+    let b = base("options");
+    write(&b.join("big.tmp"), 5000);
+    write(&b.join("small.tmp"), 10);
+    write(&b.join("keep.iso"), 5000);
+    let rules = [rule("t", vec![loc(&b)], 0)];
+    let here = btu_clean::drive_of(&b).expect("the temp folder has a drive letter");
+
+    let o = btu_clean::Options {
+        min_size: 100,
+        skip: vec!["*.ISO".into()],
+        ..Default::default()
+    };
+    let p = scan_with(&rules, &o);
+    let g = &p.groups[0];
+    assert_eq!(g.files.len(), 1, "{:?}", g.files);
+    assert!(g.files[0].path.ends_with("big.tmp"));
+    assert_eq!((g.filtered, g.filtered_bytes), (2, 5010));
+
+    // Only on other drives: this one is not even looked at.
+    let other = if here == 'Q' { 'R' } else { 'Q' };
+    let p = scan_with(&rules, &btu_clean::Options { drives: vec![other], ..Default::default() });
+    assert!(p.groups[0].roots.is_empty() && p.groups[0].files.is_empty());
+    let p = scan_with(
+        &rules,
+        &btu_clean::Options { drives: vec![here.to_ascii_lowercase()], ..Default::default() },
+    );
+    assert_eq!(p.groups[0].files.len(), 3);
+
+    // A minimum age in place of the rule's own.
+    let mut o = btu_clean::Options::default();
+    o.min_age.insert("t".into(), 2);
+    let p = scan_with(&rules, &o);
+    assert_eq!((p.groups[0].files.len(), p.groups[0].recent), (0, 3));
+    assert_eq!(p.groups[0].min_age_hours, 2);
+    fs::remove_dir_all(&b).unwrap();
+}
+
+#[test]
+fn the_report_lists_every_file_and_what_became_of_it() {
+    let b = base("entries");
+    write(&b.join("a.tmp"), 10);
+    write(&b.join("held.tmp"), 20);
+    let p = scan(&[rule("t", vec![loc(&b)], 0)]);
+    let held = fs::File::open(b.join("held.tmp")).unwrap();
+    let r = wipe(&p, "t");
+    drop(held);
+    assert_eq!(r.entries.len(), 2);
+    for e in &r.entries {
+        assert_eq!(e.group, "t");
+        let want = if e.path.ends_with("held.tmp") {
+            btu_clean::Outcome::InUse
+        } else {
+            btu_clean::Outcome::Deleted
+        };
+        assert_eq!(e.outcome, want, "{}", e.path.display());
+    }
+    fs::remove_dir_all(&b).unwrap();
+}

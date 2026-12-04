@@ -397,7 +397,7 @@ impl App {
             Done::CleanPreview(p) => self.clean.set_preview(*p),
             Done::CleanReport(r) => {
                 self.toast(r.summary(), r.failed.is_empty());
-                self.clean.report = Some(r);
+                self.clean.set_report(r);
                 self.drives = drives::list();
             }
             Done::Types(TypesFor::Job, found) => {
