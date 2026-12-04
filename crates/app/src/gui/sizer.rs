@@ -94,6 +94,15 @@ pub fn count_into(
         // Inside a virtual disk: read through the disk's own file system.
         let rs = root.to_string_lossy().into_owned();
         if btu_jobs::vdisk::is_virtual(&rs) {
+            // A ticked file in the disk: found in its folder's listing.
+            if let Some((parent, name)) = rs.trim_end_matches('\\').rsplit_once('\\')
+                && let Ok(list) = btu_jobs::vdisk::list(parent)
+                && let Some(e) = list.iter().find(|e| !e.dir && e.name.eq_ignore_ascii_case(name))
+            {
+                c.files += 1;
+                c.bytes += e.size;
+                continue;
+            }
             let mut stack = vec![(rs, String::new())];
             while let Some((dir, rel_dir)) = stack.pop() {
                 if cancel.load(Ordering::Relaxed) {

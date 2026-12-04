@@ -233,7 +233,7 @@ impl Editor {
             ed.fix_file_sources();
         }
         ed.tree.reveal(&ed.sel);
-        ed.details.folder = ed.sel.sources.first().cloned();
+        ed.details.folder = ed.sel.sources.first().map(|s| files::shown_folder(s));
         ed.tree.selected = ed.details.folder.clone();
         ed
     }
@@ -756,7 +756,7 @@ pub fn open_new_with(app: &mut App, paths: &[String]) -> Result<String, String> 
         };
     }
     ed.tree.reveal(&ed.sel);
-    ed.details.folder = ed.sel.sources.first().cloned();
+    ed.details.folder = ed.sel.sources.first().map(|s| files::shown_folder(s));
     ed.tree.selected = ed.details.folder.clone();
     ed.section = Section::Type;
     Ok(format!(
@@ -951,10 +951,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     }
                 }
             } else {
-                let raw = match ed.sel.sources.len() {
-                    0 => ("Nothing ticked".to_string(), true),
-                    1 => ("1 folder".to_string(), false),
-                    n => (format!("{n} folders"), false),
+                let sources = ed.sel.sources.clone();
+                let nfiles = sources.iter().filter(|s| ed.tree.is_file(s)).count();
+                let raw = if sources.is_empty() {
+                    ("Nothing ticked".to_string(), true)
+                } else {
+                    (count_sources(sources.len() - nfiles, nfiles), false)
                 };
                 if raw.1 {
                     raw
@@ -1087,6 +1089,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 }
                 let mut errors = Vec::new();
                 let paths = ed.skips();
+                let start = fsel.sources.first().map(|s| files::shown_folder(s)).unwrap_or_default();
                 let mut acts = skip::show(
                     ui,
                     &mut ed.skip,
@@ -1098,7 +1101,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         scanning,
                         picker: &mut app.picker,
                         target: PickTarget::JobSkip,
-                        start: fsel.sources.first().map_or("", String::as_str),
+                        start: &start,
                         scan_label: "Found in this job",
                     },
                 );
@@ -2473,6 +2476,16 @@ fn what_to_back_up(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut 
 }
 
 /// "12,345 files, 4.2 GB" and whether it is still counting.
+/// "2 folders", "4 files", "1 folder, 3 files".
+fn count_sources(folders: usize, files: usize) -> String {
+    let n = |k: usize, one: &str, many: &str| if k == 1 { format!("1 {one}") } else { format!("{k} {many}") };
+    match (folders, files) {
+        (d, 0) => n(d, "folder", "folders"),
+        (0, f) => n(f, "file", "files"),
+        (d, f) => format!("{}, {}", n(d, "folder", "folders"), n(f, "file", "files")),
+    }
+}
+
 fn total_label(ui: &mut egui::Ui, s: &sizer::Sizer) {
     let c = s.count();
     let text = format!(

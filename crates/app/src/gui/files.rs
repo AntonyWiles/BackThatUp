@@ -97,6 +97,19 @@ pub fn children(dir: &str) -> Vec<String> {
 
 /// Is `path` a file (not a folder, drive or disk file)? Inside a virtual
 /// disk too.
+fn same_path(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// The folder to show for a source: a file's own folder.
+pub fn shown_folder(path: &str) -> String {
+    if is_file(path) {
+        Path::new(&norm(path)).parent().map_or_else(|| path.to_string(), |d| norm(&d.to_string_lossy()))
+    } else {
+        path.to_string()
+    }
+}
+
 pub fn is_file(path: &str) -> bool {
     let p = norm(path);
     let Some(parent) = Path::new(&p).parent().map(|d| norm(&d.to_string_lossy())) else { return false };
@@ -149,6 +162,10 @@ impl Tree {
                 p = parent;
             }
         }
+        // Ticked files only show with files shown.
+        if sel.sources.iter().any(|s| self.is_file(s)) {
+            self.show_files = true;
+        }
     }
 
     /// Open each source itself (the exclusions tree starts at them).
@@ -200,6 +217,17 @@ impl Tree {
             let l = self.cache.entry(key).or_insert_with(|| read(&dir));
             todo.extend(l.dirs.iter().map(|d| d.1.clone()));
         }
+    }
+
+    /// Is `path` a file? Like [`is_file`], reading each folder once.
+    pub fn is_file(&mut self, path: &str) -> bool {
+        let p = norm(path);
+        let Some(parent) = Path::new(&p).parent().map(|d| norm(&d.to_string_lossy())) else { return false };
+        if same_path(&parent, &p) {
+            return false;
+        }
+        let l = self.cache.entry(parent.to_lowercase()).or_insert_with(|| read(&parent));
+        l.files.iter().any(|f| f.1.eq_ignore_ascii_case(&p))
     }
 
     fn rows<'a>(&'a self, roots: Option<&'a [String]>) -> Vec<Row<'a>> {
