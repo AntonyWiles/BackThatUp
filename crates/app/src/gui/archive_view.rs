@@ -821,14 +821,37 @@ fn gib(n: u64) -> f64 {
 /// either why it can't be used or what picking it does. Returns true when
 /// picked.
 fn target_row(ui: &mut egui::Ui, selected: bool, ic: &str, name: &str, meta: &str, right: Result<&str, &str>) -> bool {
-    let usable = right.is_ok();
+    let (text, usable) = match right {
+        Ok(t) => (t, true),
+        Err(t) => (t, false),
+    };
+    target_row_as(ui, selected, ic, name, meta, text, usable, !usable)
+}
+
+/// [`target_row`] with the note on the right in amber (`warn`) even when
+/// the row can be picked.
+#[allow(clippy::too_many_arguments)]
+fn target_row_as(
+    ui: &mut egui::Ui,
+    selected: bool,
+    ic: &str,
+    name: &str,
+    meta: &str,
+    text: &str,
+    usable: bool,
+    warn: bool,
+) -> bool {
     let r = style::select_card(ui, selected, |ui| {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                match right {
-                    Ok(t) => ui.label(RichText::new(t).size(11.5).color(if selected { style::TEXT } else { MUTED })),
-                    Err(t) => ui.label(RichText::new(t).size(11.5).color(AMBER)),
+                let color = if warn {
+                    AMBER
+                } else if selected {
+                    style::TEXT
+                } else {
+                    MUTED
                 };
+                ui.label(RichText::new(text).size(11.5).color(color));
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.label(RichText::new(ic).color(if usable { ACCENT } else { MUTED }));
                     ui.label(RichText::new(name).family(style::semibold()).size(13.0));
@@ -1133,29 +1156,34 @@ fn whole_panel(
                             None
                         };
                         // The disk itself: a target only when restoring a disk.
-                        let right = match &src_disk {
+                        // (note, can be picked, amber). A disk too small as
+                        // it was can still be picked: its partition sizes
+                        // are set below, and the note says why fitting failed.
+                        let (note, usable, warn): (String, bool, bool) = match &src_disk {
                             Some(src) => {
                                 let sector = if d.sector == 0 { src.sector_size } else { d.sector };
                                 match disk_why {
-                                    Some(why) => Err(why),
+                                    Some(why) => (why.to_string(), false, true),
                                     None if btu_core::disk::unfit(src, d.size, sector).is_none() => {
-                                        Ok("Erase and restore the disk here")
+                                        ("Erase and restore the disk here".into(), true, false)
                                     }
-                                    None if btu_core::disk::fit_layout(ver, src, d.size, sector).is_ok() => {
-                                        Ok("Erase and restore, partitions resized to fit")
-                                    }
-                                    None => Err("Too small"),
+                                    None => match btu_core::disk::fit_layout(ver, src, d.size, sector) {
+                                        Ok(_) => ("Erase and restore, partitions resized to fit".into(), true, false),
+                                        Err(e) => (format!("Too small to fit: {e}"), true, true),
+                                    },
                                 }
                             }
-                            None => Ok(""),
+                            None => (String::new(), true, false),
                         };
-                        let picked = target_row(
+                        let picked = target_row_as(
                             ui,
                             w.sel == Some(Sel::Disk(d.number)),
                             icon::DRIVE,
                             &format!("Disk {}", d.number),
                             &meta,
-                            right,
+                            &note,
+                            usable,
+                            warn,
                         );
                         if picked && src_disk.is_some() {
                             w.choose(Sel::Disk(d.number));
@@ -1285,6 +1313,9 @@ fn layout_editor(
             w.armed = false;
         }
     });
+    if !fits_as_is && let Err(e) = &fitted {
+        ui.colored_label(AMBER, style::label(icon::WARNING, &format!("Fit to disk can't be used: {e}")));
+    }
     ui.add_space(4.0);
 
     // The target disk, partitions drawn to scale.

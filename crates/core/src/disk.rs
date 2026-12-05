@@ -585,7 +585,7 @@ pub fn original_layout(v: &Version, disk_id: &str) -> Vec<Placement> {
 /// A partition whose filesystem a restore can shrink or grow: NTFS (not
 /// a recovery partition, which stays as it is when fitting a disk).
 pub fn can_resize(p: &Part) -> bool {
-    p.kind == PartKind::Volume && p.partition.filesystem.eq_ignore_ascii_case("NTFS")
+    p.kind == PartKind::Volume && p.partition.filesystem.trim().trim_end_matches('\0').eq_ignore_ascii_case("NTFS")
 }
 
 fn is_recovery(p: &Part) -> bool {
@@ -600,7 +600,17 @@ pub fn min_part_size(p: &Part) -> u64 {
     if !can_resize(p) {
         return p.total_bytes;
     }
-    let used = if p.used_clusters_only { p.total_bytes.saturating_sub(p.unallocated_bytes) } else { p.total_bytes };
+    // Two upper bounds on what it uses: all but its free clusters, and
+    // the blocks the backup had to keep (stored, all-zero or excluded).
+    // Either can be missing; the smaller one that is there counts.
+    let mut used = p.total_bytes;
+    if p.used_clusters_only && p.unallocated_bytes > 0 {
+        used = used.min(p.total_bytes.saturating_sub(p.unallocated_bytes));
+    }
+    let kept = p.data_bytes.saturating_add(p.zero_bytes).saturating_add(p.excluded_bytes);
+    if p.blocks > 0 && kept > 0 {
+        used = used.min(kept);
+    }
     crate::ntfsresize::room(used, 512).min(p.total_bytes)
 }
 
@@ -1328,6 +1338,19 @@ mod tests {
         assert!(big[2].size > c);
         // Too small for what C: holds.
         assert!(fit_layout(&v, &disk, 300 * GIB, 512).unwrap_err().contains("at the least"));
+        // No free-cluster count recorded: what the backup kept is the bound.
+        let mut w = v.clone();
+        w.parts[2].used_clusters_only = false;
+        w.parts[2].unallocated_bytes = 0;
+        w.parts[2].partition.filesystem = "NTFS ".into();
+        assert!(fit_layout(&w, &disk, target, 512).unwrap_err().contains("at the least"));
+        w.parts[2].blocks = 1000;
+        w.parts[2].data_bytes = 316 * GIB;
+        w.parts[2].zero_bytes = 2 * GIB;
+        w.parts[2].excluded_bytes = 20 * GIB;
+        let l = fit_layout(&w, &disk, target, 512).unwrap();
+        assert!(layout_unfit(&w, &disk, &l, target, 512).is_none());
+        assert!(min_part_size(&w.parts[2]) < 350 * GIB);
     }
 
     #[test]
