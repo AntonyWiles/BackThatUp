@@ -365,9 +365,15 @@ nothing on the PC changes. `--wim` uses another WinPE or WinRE image,
 `--exe` another `btu.exe`. `--windows <Windows install ISO>` builds from
 a Microsoft Windows ISO instead of this PC: its boot files, laid out as on
 it (Secure Boot policy files included; without them the boot manager stops
-with 0xc000000f when Secure Boot is on), and its WinRE. The ISO itself is written by btu (ISO 9660 and
-Joliet with a UDF bridge, El Torito for BIOS and UEFI), so no ADK is needed.
-Attach it to a VM, burn it, or write it to USB.
+with 0xc000000f when Secure Boot is on), and its WinRE. Build the disc for
+real PCs this way: one built from a Windows 11 25H2 ISO (in `.winsrc\`)
+booted on a real UEFI PC where one built from this PC's boot files did not.
+The ISO itself is written by btu (ISO 9660 and
+Joliet with a UDF bridge, El Torito for BIOS and UEFI, the UEFI entry
+loading 1 sector as on Microsoft's discs), so no ADK is needed.
+Attach it to a VM, burn it, or write it to USB (with Rufus, or the files
+copied onto a FAT32 stick: the ISO copied byte for byte onto a stick does
+not boot on UEFI).
 
 Booted, it opens the recovery window, full screen: Restore (open a `.btu`,
 pick a backup, Restore disk: onto a disk, or to an `.img`; Restore
