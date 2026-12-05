@@ -1168,7 +1168,7 @@ fn cmd_restore(a: &Args) -> Result<(), String> {
                         format!(
                             "writing {} / {} ({} blocks)",
                             human_bytes(s.bytes_written),
-                            human_bytes(s.total_bytes),
+                            human_bytes(if s.to_write > 0 { s.to_write } else { s.total_bytes }),
                             s.blocks
                         )
                     })

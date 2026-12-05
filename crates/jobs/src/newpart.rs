@@ -511,11 +511,12 @@ fn write_all(
             progress(&image_verify_line(s));
             return;
         }
-        let pct = if s.total_bytes > 0 { s.bytes_written as f64 * 100.0 / s.total_bytes as f64 } else { 0.0 };
+        let total = if s.to_write > 0 { s.to_write } else { s.total_bytes };
+        let pct = if total > 0 { (s.bytes_written as f64 * 100.0 / total as f64).min(100.0) } else { 0.0 };
         progress(&format!(
             "{pct:.0}%  {} of {} written",
             btu_scan::human_bytes(s.bytes_written),
-            btu_scan::human_bytes(s.total_bytes)
+            btu_scan::human_bytes(total)
         ));
     })
     .map_err(|e| e.to_string())

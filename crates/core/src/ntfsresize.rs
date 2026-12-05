@@ -1081,7 +1081,7 @@ impl<R: Read + Seek> Shrunk<R> {
     }
 }
 
-impl<R: Read + Seek> BlockSource for Shrunk<R> {
+impl<R: crate::pipeline::Pieces> BlockSource for Shrunk<R> {
     fn total_bytes(&self) -> u64 {
         self.new_total
     }
@@ -1096,9 +1096,15 @@ impl<R: Read + Seek> BlockSource for Shrunk<R> {
         (a, (self.new_total - a).min(self.block) as u32)
     }
     fn read(&mut self, i: usize) -> Result<Vec<u8>> {
+        self.fetch(i)?.assemble(None)
+    }
+    /// The block's clusters in use, from wherever they were, then the
+    /// patches; clusters not in use stay zero.
+    fn fetch(&mut self, i: usize) -> Result<crate::pipeline::Fetched> {
+        use crate::pipeline::{Fetched, Piece, PieceSrc};
         let (a, len) = self.block(i);
         let e = a + u64::from(len);
-        let mut buf = vec![0u8; len as usize];
+        let mut pieces = Vec::new();
         let cs = self.cs;
         let c1 = e.div_ceil(cs).min(self.clusters);
         let mut c = a / cs;
@@ -1116,8 +1122,7 @@ impl<R: Read + Seek> BlockSource for Shrunk<R> {
             let to = e.min((c + k) * cs);
             let pos = src * cs + (from - c * cs);
             self.fs
-                .seek(SeekFrom::Start(pos))
-                .and_then(|_| self.fs.read_exact(&mut buf[(from - a) as usize..(to - a) as usize]))
+                .pieces(pos, (to - from) as usize, (from - a) as usize, &mut pieces)
                 .map_err(|e| Error::Invalid(format!("reading the backup at {pos:#x}: {e}")))?;
             c += k;
         }
@@ -1128,10 +1133,18 @@ impl<R: Read + Seek> BlockSource for Shrunk<R> {
             }
             let from = (*p).max(a);
             let to = (p + data.len() as u64).min(e);
-            buf[(from - a) as usize..(to - a) as usize]
-                .copy_from_slice(&data[(from - p) as usize..(to - p) as usize]);
+            pieces.push(Piece {
+                at: (from - a) as usize,
+                from: PieceSrc::Plain(std::sync::Arc::new(data[(from - p) as usize..(to - p) as usize].to_vec())),
+                skip: 0,
+                n: (to - from) as usize,
+            });
         }
-        Ok(buf)
+        Ok(Fetched { len: len as usize, pieces })
+    }
+    /// Every block holding data is in the list.
+    fn zeros(&self) -> Option<Vec<(u64, u64)>> {
+        Some(Vec::new())
     }
 }
 

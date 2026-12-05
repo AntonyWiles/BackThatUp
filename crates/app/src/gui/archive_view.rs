@@ -1456,7 +1456,7 @@ fn start_whole(app: &mut App, ctx: &egui::Context, job: WholeJob) {
                     if s.verify_total > 0 {
                         return say(&btu_jobs::newpart::image_verify_line(s));
                     }
-                    say(&format!("{} of {} written", human_bytes(s.bytes_written), human_bytes(s.total_bytes)))
+                    say(&format!("{} of {} written", human_bytes(s.bytes_written), human_bytes(s.to_write)))
                 })
                 .map_err(|e| e.to_string())?;
                 Ok(format!("Wrote backup #{id} to {}{checked}", file.display()))

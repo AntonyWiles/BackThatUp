@@ -12,7 +12,7 @@
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::{FileExt, MetadataExt};
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -526,6 +526,13 @@ impl BlockSource for ImageData<'_> {
             ImageSrc::Container(r) => r.read_block(i),
         }
     }
+
+    fn fetch(&mut self, i: usize) -> Result<crate::pipeline::Fetched> {
+        match &mut self.src {
+            ImageSrc::Chunks(_) => self.read(i).map(crate::pipeline::Fetched::ready),
+            ImageSrc::Container(r) => r.stored(i).map(crate::pipeline::Fetched::stored),
+        }
+    }
 }
 
 /// Read the partition block by block: skip unallocated blocks, zero free
@@ -759,6 +766,9 @@ pub struct RestoreImageStats {
     pub blocks: u64,
     pub bytes_written: u64,
     pub total_bytes: u64,
+    /// Bytes to write, of `total_bytes`: less when free space is skipped
+    /// (0 where not worked out: then all of it).
+    pub to_write: u64,
     /// Verify: bytes read back so far, of `verify_total` (zero while
     /// writing, and without verify).
     pub verified: u64,
@@ -777,6 +787,17 @@ pub trait BlockSource {
     fn block(&self, i: usize) -> (u64, u32);
     /// Read block `i`, checking its length and hash.
     fn read(&mut self, i: usize) -> Result<Vec<u8>>;
+    /// Read block `i` without decoding it yet, so a worker thread can
+    /// (see [`crate::pipeline`]).
+    fn fetch(&mut self, i: usize) -> Result<crate::pipeline::Fetched> {
+        self.read(i).map(crate::pipeline::Fetched::ready)
+    }
+    /// Where the partition held data that reads as zeroes, if known: then
+    /// a restore writes only the blocks and these, and skips free space.
+    /// `None`: every byte not in a block must be written as zero.
+    fn zeros(&self) -> Option<Vec<(u64, u64)>> {
+        None
+    }
 }
 
 /// Restore a raw partition image snapshot to a `.img` file.
@@ -845,9 +866,10 @@ pub fn write_blocks_to_file(
         // front to back.
         let mut f = BufWriter::with_capacity(8 << 20, f);
         let mut at = 0u64;
-        for i in 0..src.len() {
-            let (offset, _) = src.block(i);
-            let data = src.read(i)?;
+        let blocks: Vec<(u64, u32)> = (0..src.len()).map(|i| src.block(i)).collect();
+        stats.to_write = blocks.iter().map(|b| u64::from(b.1)).sum();
+        crate::pipeline::run(src, 0..blocks.len(), &mut |i, data| {
+            let offset = blocks[i].0;
             if offset != at {
                 f.seek(SeekFrom::Start(offset)).ctx(&tmp)?;
             }
@@ -859,7 +881,8 @@ pub fn write_blocks_to_file(
             stats.blocks += 1;
             stats.bytes_written += data.len() as u64;
             progress(&stats);
-        }
+            Ok(())
+        })?;
         let f = f.into_inner().map_err(|e| Error::io(&tmp, e.into_error()))?;
         f.sync_all().ctx(&tmp)?;
         drop(f);
@@ -954,122 +977,94 @@ pub fn write_blocks_to_volume(
         )));
     };
 
-    let w = wide(&dev);
-    let h = unsafe {
-        CreateFileW(
-            w.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_NO_BUFFERING,
-            null_mut(),
-        )
-    };
-    if h == INVALID_HANDLE_VALUE {
-        return Err(Error::io(Path::new(&dev), std::io::Error::last_os_error()));
-    }
+    let mut d = crate::rawdev::Device::open(&dev, FILE_FLAG_NO_BUFFERING).map_err(|e| Error::io(Path::new(&dev), e))?;
+    let _ = d.ioctl(FSCTL_ALLOW_EXTENDED_DASD_IO, &[], &mut []);
 
-    let mut returned = 0u32;
-    unsafe {
-        DeviceIoControl(h, FSCTL_ALLOW_EXTENDED_DASD_IO, null(), 0, null_mut(), 0, &mut returned, null_mut());
-    }
-
-    let target_len = query_volume_length(h).unwrap_or(0);
+    let target_len = device_length(&d).unwrap_or(0);
     if target_len < total {
-        unsafe { CloseHandle(h) };
         return Err(Error::Invalid(format!(
             "target partition {shown} is {} bytes, smaller than the backup ({total} bytes)",
             target_len
         )));
     }
-
-    let locked = unsafe {
-        DeviceIoControl(h, FSCTL_LOCK_VOLUME, null(), 0, null_mut(), 0, &mut returned, null_mut()) != 0
-    };
-    if !locked {
-        let e = std::io::Error::last_os_error();
-        unsafe { CloseHandle(h) };
+    if let Err(e) = d.ioctl(FSCTL_LOCK_VOLUME, &[], &mut []) {
         return Err(Error::Invalid(format!(
             "could not lock {shown} (close any open files or Explorer windows on it): {e}"
         )));
     }
-
-    let dismounted = unsafe {
-        DeviceIoControl(h, FSCTL_DISMOUNT_VOLUME, null(), 0, null_mut(), 0, &mut returned, null_mut()) != 0
-    };
-    if !dismounted {
-        let e = std::io::Error::last_os_error();
-        unsafe {
-            DeviceIoControl(h, FSCTL_UNLOCK_VOLUME, null(), 0, null_mut(), 0, &mut returned, null_mut());
-            CloseHandle(h);
-        }
+    if let Err(e) = d.ioctl(FSCTL_DISMOUNT_VOLUME, &[], &mut []) {
+        let _ = d.ioctl(FSCTL_UNLOCK_VOLUME, &[], &mut []);
         return Err(Error::Invalid(format!("could not dismount {shown}: {e}")));
     }
 
-    // Write every block in order, zero-filling gaps so old sectors don't
-    // bleed through. Unbuffered writes need sector-aligned memory.
-    let mut file = unsafe { File::from_raw_handle(h as RawHandle) };
+    // Blocks are read and decoded ahead on other threads, and several
+    // writes are in flight at once. Where the backup knows which ranges
+    // held data that reads as zeroes, only those and the blocks are
+    // written and free space is left as it is; otherwise every gap is
+    // zeroed so old sectors don't bleed through.
     let block_size = u64::from(src.block_size().max(4096));
-    let mut raw = vec![0u8; block_size as usize + 4096];
-    let shift = raw.as_ptr().align_offset(4096);
-    let mut block_idx = 0usize;
-    let mut offset = 0u64;
+    let blocks: Vec<(u64, u32)> = (0..src.len()).map(|i| src.block(i)).collect();
+    let zeros = src.zeros();
+    let in_part = |s: u64, e: u64| e.min(total).saturating_sub(s.min(total));
     let mut stats = RestoreImageStats {
         total_bytes: total,
+        to_write: match &zeros {
+            Some(z) => {
+                blocks.iter().map(|b| in_part(b.0, b.0 + u64::from(b.1))).sum::<u64>()
+                    + z.iter().map(|r| in_part(r.0, r.1)).sum::<u64>()
+            }
+            None => total,
+        },
         ..Default::default()
     };
     let mut log = verify.then(WriteLog::new);
+    let zero = vec![0u8; block_size as usize];
+    let path = Path::new(&dev);
 
     let write_res = (|| -> Result<()> {
-        while offset < total {
-            let len = (total - offset).min(block_size) as usize;
-            let buf = &mut raw[shift..shift + len];
-            if block_idx < src.len() && src.block(block_idx).0 == offset {
-                let data = src.read(block_idx)?;
-                if data.len() != len {
-                    return Err(Error::Corrupt(format!(
-                        "block at offset {offset:#x} is {} bytes, expected {len}",
-                        data.len()
-                    )));
-                }
-                buf.copy_from_slice(&data);
-                block_idx += 1;
-                stats.blocks += 1;
-                if let Some(l) = log.as_mut() {
-                    l.data(offset, buf);
-                }
-            } else {
-                buf.fill(0);
-                if let Some(l) = log.as_mut() {
-                    l.zero(offset, len as u64);
+        let mut at = 0u64;
+        crate::pipeline::run(src, 0..blocks.len(), &mut |i, data| {
+            let (offset, len) = blocks[i];
+            if offset < at || offset + u64::from(len) > total || data.len() != len as usize {
+                return Err(Error::Corrupt(format!(
+                    "block at offset {offset:#x} ({} bytes) does not fit a partition of {total} bytes",
+                    data.len()
+                )));
+            }
+            if zeros.is_none() {
+                put_zeros(&mut d, &zero, path, &mut stats, &mut log, progress, at, offset)?;
+            }
+            d.write_at(offset, &data).ctx(path)?;
+            if let Some(l) = log.as_mut() {
+                l.data(offset, &data);
+            }
+            stats.blocks += 1;
+            stats.bytes_written += data.len() as u64;
+            at = offset + data.len() as u64;
+            progress(&stats);
+            Ok(())
+        })?;
+        match &zeros {
+            None => put_zeros(&mut d, &zero, path, &mut stats, &mut log, progress, at, total)?,
+            Some(z) => {
+                for &(s, e) in z {
+                    put_zeros(&mut d, &zero, path, &mut stats, &mut log, progress, s.min(total), e.min(total))?;
                 }
             }
-            file.write_all(buf).ctx(Path::new(&dev))?;
-            stats.bytes_written += len as u64;
-            offset += len as u64;
-            progress(&stats);
         }
-        file.sync_all().ctx(Path::new(&dev))?;
+        d.flush().ctx(path)?;
         if let Some(log) = &log {
-            // Same handle (unbuffered) and same pieces as written.
             let r = log.check(
                 &shown,
                 block_size,
                 &mut |p, n| {
-                    let buf = &mut raw[shift..shift + n];
-                    let mut done = 0;
-                    while done < n {
-                        let k = file.seek_read(&mut buf[done..], p + done as u64).ctx(Path::new(&dev))?;
-                        if k == 0 {
-                            break;
-                        }
-                        done += k;
-                    }
-                    Ok(buf[..done].to_vec())
+                    let mut buf = vec![0u8; n];
+                    let k = d.read_at(p, &mut buf).ctx(path)?;
+                    buf.truncate(k);
+                    Ok(buf)
                 },
-                &mut |d, t| {
-                    stats.verified = d;
+                &mut |done, t| {
+                    stats.verified = done;
                     stats.verify_total = t;
                     progress(&stats);
                 },
@@ -1079,23 +1074,46 @@ pub fn write_blocks_to_volume(
         Ok(())
     })();
 
-    // Unlock before closing (File drop closes handle).
-    use std::os::windows::io::AsRawHandle;
-    unsafe {
-        DeviceIoControl(
-            file.as_raw_handle() as _,
-            FSCTL_UNLOCK_VOLUME,
-            null(),
-            0,
-            null_mut(),
-            0,
-            &mut returned,
-            null_mut(),
-        );
-    }
-    drop(file);
+    // Every write done before the volume is let go.
+    let _ = d.wait_all();
+    let _ = d.ioctl(FSCTL_UNLOCK_VOLUME, &[], &mut []);
+    drop(d);
     write_res?;
     Ok(stats)
+}
+
+/// Write zeroes over `s..e` of the partition open as `d`.
+#[allow(clippy::too_many_arguments)]
+fn put_zeros(
+    d: &mut crate::rawdev::Device,
+    zero: &[u8],
+    path: &Path,
+    stats: &mut RestoreImageStats,
+    log: &mut Option<WriteLog>,
+    progress: &mut dyn FnMut(&RestoreImageStats),
+    s: u64,
+    e: u64,
+) -> Result<()> {
+    let mut p = s;
+    while p < e {
+        let n = (e - p).min(zero.len() as u64);
+        d.write_at(p, &zero[..n as usize]).ctx(path)?;
+        if let Some(l) = log.as_mut() {
+            l.zero(p, n);
+        }
+        stats.bytes_written += n;
+        p += n;
+        progress(stats);
+    }
+    Ok(())
+}
+
+/// The length of the partition open as `d`.
+fn device_length(d: &crate::rawdev::Device) -> Option<u64> {
+    let mut out = [0u8; std::mem::size_of::<GET_LENGTH_INFORMATION>()];
+    d.ioctl(IOCTL_DISK_GET_LENGTH_INFO, &[], &mut out).ok()?;
+    let len = u64::from_le_bytes(out[..8].try_into().expect("8 bytes"));
+    (len > 0).then_some(len)
 }
 
 /// Grow the filesystem on `target` (`F:\` or `\\?\Volume{...}`) to fill

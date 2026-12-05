@@ -260,9 +260,10 @@ impl DiskTarget for ImageFile {
 }
 
 /// A physical disk opened to be written whole. The volumes on it stay
-/// locked and dismounted until it is dropped.
+/// locked and dismounted until it is dropped. Writes are queued, several
+/// in flight at once (see [`crate::rawdev`]).
 pub struct PhysicalDisk {
-    file: File,
+    dev: crate::rawdev::Device,
     number: u32,
     size: u64,
     sector: u32,
@@ -275,8 +276,7 @@ impl PhysicalDisk {
     /// sectors can be written.
     pub fn open(number: u32, volumes: &[String]) -> Result<PhysicalDisk> {
         let path = drive_path(number);
-        let file = open_device(&path, true)?;
-        let (size, sector) = geometry(&file)
+        let (size, sector) = geometry(&open_device(&path, false)?)
             .ok_or_else(|| Error::Invalid(format!("could not read the size of disk {number}")))?;
         let mut locked = Vec::new();
         for v in volumes {
@@ -294,12 +294,15 @@ impl PhysicalDisk {
             unsafe { DeviceIoControl(h, FSCTL_DISMOUNT_VOLUME, null(), 0, null_mut(), 0, &mut returned, null_mut()) };
             locked.push(f);
         }
-        Ok(PhysicalDisk { file, number, size, sector, locked })
+        let dev = crate::rawdev::Device::open(&path, 0).map_err(|e| Error::io(Path::new(&path), e))?;
+        Ok(PhysicalDisk { dev, number, size, sector, locked })
     }
 }
 
 impl Drop for PhysicalDisk {
     fn drop(&mut self) {
+        // Writes still running finish before the volumes are let go.
+        let _ = self.dev.wait_all();
         for f in self.locked.drain(..) {
             let mut returned = 0u32;
             unsafe {
@@ -339,56 +342,31 @@ impl DiskTarget for PhysicalDisk {
             buf[at..at + data.len()].copy_from_slice(data);
             return self.write_at(a, &buf);
         }
-        let mut done = 0;
-        while done < data.len() {
-            done += self.file.seek_write(&data[done..], pos + done as u64).map_err(|e| {
-                Error::Invalid(format!("disk {} at {:#x}: {e}", self.number, pos + done as u64))
-            })?;
-        }
-        Ok(())
+        self.dev
+            .write_at(pos, data)
+            .map_err(|e| Error::Invalid(format!("disk {}: {e}", self.number)))
     }
     fn read_at(&mut self, pos: u64, len: usize) -> Result<Vec<u8>> {
         let s = u64::from(self.sector);
         let a = pos / s * s;
         let b = (pos + len as u64).div_ceil(s) * s;
         let mut buf = vec![0u8; (b - a) as usize];
-        let mut done = 0;
-        while done < buf.len() {
-            let n = self
-                .file
-                .seek_read(&mut buf[done..], a + done as u64)
-                .map_err(|e| Error::Invalid(format!("disk {} at {:#x}: {e}", self.number, a + done as u64)))?;
-            if n == 0 {
-                break;
-            }
-            done += n;
-        }
+        // Past the end of the disk reads as zeroes.
+        self.dev
+            .read_at(a, &mut buf)
+            .map_err(|e| Error::Invalid(format!("disk {}: {e}", self.number)))?;
         let at = (pos - a) as usize;
         Ok(buf[at..at + len].to_vec())
     }
     fn flush(&mut self) -> Result<()> {
-        self.file
-            .sync_all()
+        self.dev
+            .flush()
             .map_err(|e| Error::Invalid(format!("disk {}: {e}", self.number)))
     }
     fn finish(&mut self) -> Result<()> {
-        self.file
-            .sync_all()
-            .map_err(|e| Error::Invalid(format!("disk {}: {e}", self.number)))?;
+        self.flush()?;
         // Have Windows read the new partition table.
-        let mut returned = 0u32;
-        unsafe {
-            DeviceIoControl(
-                self.file.as_raw_handle() as HANDLE,
-                IOCTL_DISK_UPDATE_PROPERTIES,
-                null(),
-                0,
-                null_mut(),
-                0,
-                &mut returned,
-                null_mut(),
-            );
-        }
+        let _ = self.dev.ioctl(IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
         Ok(())
     }
     fn name(&self) -> String {
@@ -479,20 +457,19 @@ pub fn restore_disk(
         st.part = part.name();
         let mut r = archive.part_reader(id, i)?;
         let blocks = r.blocks().to_vec();
-        for (n, b) in blocks.iter().enumerate() {
+        let which = (0..blocks.len()).filter(|&n| clip(base + blocks[n].offset, u64::from(blocks[n].length)) > 0);
+        crate::pipeline::run(&mut r, which, &mut |n, data| {
+            let b = &blocks[n];
             let at = base + b.offset;
             let len = clip(at, u64::from(b.length));
-            if len == 0 {
-                continue;
-            }
-            let data = crate::partition::BlockSource::read(&mut r, n)?;
             target.write_at(at, &data[..len as usize])?;
             if let Some(l) = log.as_mut() {
                 l.data(at, &data[..len as usize]);
             }
             st.done += u64::from(b.length);
             progress(&st);
-        }
+            Ok(())
+        })?;
         if !fresh {
             for &(s, e) in &part.zeros {
                 let mut p = s;
@@ -847,20 +824,21 @@ pub fn restore_disk_laid_out(
                    st: &mut DiskProgress,
                    target: &mut dyn DiskTarget|
      -> Result<()> {
-        for n in 0..src.len() {
-            let (off, len) = src.block(n);
-            let at = base + off;
-            let keep = u64::from(len).min(limit.saturating_sub(at));
-            if keep > 0 {
-                let data = src.read(n)?;
-                target.write_at(at, &data[..keep as usize])?;
-                if let Some(l) = log.as_mut() {
-                    l.data(at, &data[..keep as usize]);
-                }
+        let blocks: Vec<(u64, u32)> = (0..src.len()).map(|n| src.block(n)).collect();
+        let keep = |n: usize| u64::from(blocks[n].1).min(limit.saturating_sub(base + blocks[n].0));
+        // Blocks past the limit only count as done.
+        st.done += (0..blocks.len()).filter(|&n| keep(n) == 0).map(|n| u64::from(blocks[n].1)).sum::<u64>();
+        crate::pipeline::run(src, (0..blocks.len()).filter(|&n| keep(n) > 0), &mut |n, data| {
+            let at = base + blocks[n].0;
+            let k = keep(n) as usize;
+            target.write_at(at, &data[..k])?;
+            if let Some(l) = log.as_mut() {
+                l.data(at, &data[..k]);
             }
-            st.done += u64::from(len);
+            st.done += u64::from(blocks[n].1);
             progress(st);
-        }
+            Ok(())
+        })?;
         if !fresh {
             for &(s, e) in zeros {
                 let mut p = s;

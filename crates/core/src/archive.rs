@@ -32,7 +32,7 @@
 //! one list of versions. Block positions below `1 << 44` are in the single
 //! file, the rest in a split backup's file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
@@ -944,7 +944,8 @@ impl Archive {
             index: part,
             version: v,
             pos: 0,
-            cached: None,
+            cached: VecDeque::new(),
+            stored: VecDeque::new(),
         })
     }
 
@@ -1741,8 +1742,17 @@ pub struct VersionReader {
     pub index: usize,
     blocks: Vec<Block>,
     pos: u64,
-    cached: Option<(usize, Vec<u8>)>,
+    /// The last few blocks decoded, newest first: a filesystem reader
+    /// (shrink planning, browsing) goes back and forth between a few.
+    cached: VecDeque<(usize, Vec<u8>)>,
+    /// The last few blocks read as stored, newest first, for
+    /// [`Pieces`](crate::pipeline::Pieces): a shrunk volume's moved data
+    /// comes a few clusters at a time from the same blocks.
+    stored: VecDeque<(usize, Arc<crate::pipeline::Stored>)>,
 }
+
+/// Blocks [`VersionReader`] keeps decoded, and as stored.
+const READER_CACHE: usize = 4;
 
 impl VersionReader {
     pub fn blocks(&self) -> &[Block] {
@@ -1750,15 +1760,73 @@ impl VersionReader {
     }
 
     fn load(&mut self, i: usize) -> Result<&[u8]> {
-        if self.cached.as_ref().is_none_or(|(c, _)| *c != i) {
-            let b = self.blocks[i];
-            let obj = self.files.read_at(b.pos, u64::from(b.stored))?;
-            let data = check_block(true, &obj, &b).map_err(|e| {
-                bad(&self.path, format!("block at partition offset {:#x}: {e}", b.offset))
-            })?;
-            self.cached = Some((i, data));
+        match self.cached.iter().position(|c| c.0 == i) {
+            Some(0) => {}
+            Some(k) => {
+                let c = self.cached.remove(k).expect("found");
+                self.cached.push_front(c);
+            }
+            None => {
+                let b = self.blocks[i];
+                let obj = self.files.read_at(b.pos, u64::from(b.stored))?;
+                let data = check_block(true, &obj, &b).map_err(|e| {
+                    bad(&self.path, format!("block at partition offset {:#x}: {e}", b.offset))
+                })?;
+                self.cached.push_front((i, data));
+                self.cached.truncate(READER_CACHE);
+            }
         }
-        Ok(&self.cached.as_ref().expect("just loaded").1)
+        Ok(&self.cached[0].1)
+    }
+
+    /// Block `i` as stored, not yet decoded.
+    fn stored(&mut self, i: usize) -> Result<crate::pipeline::Stored> {
+        let b = self.blocks[i];
+        let obj = self.files.read_at(b.pos, u64::from(b.stored))?;
+        Ok(crate::pipeline::Stored {
+            key: b.pos,
+            obj,
+            length: b.length,
+            hash: b.hash,
+            what: format!("{}: block at partition offset {:#x}", self.path.display(), b.offset),
+        })
+    }
+
+    fn stored_cached(&mut self, i: usize) -> Result<Arc<crate::pipeline::Stored>> {
+        if let Some(k) = self.stored.iter().position(|c| c.0 == i) {
+            let c = self.stored.remove(k).expect("found");
+            let s = c.1.clone();
+            self.stored.push_front(c);
+            return Ok(s);
+        }
+        let s = Arc::new(self.stored(i)?);
+        self.stored.push_front((i, s.clone()));
+        self.stored.truncate(READER_CACHE);
+        Ok(s)
+    }
+}
+
+impl crate::pipeline::Pieces for VersionReader {
+    fn pieces(&mut self, pos: u64, len: usize, at: usize, out: &mut Vec<crate::pipeline::Piece>) -> Result<()> {
+        let end = pos + len as u64;
+        if end > self.part.total_bytes {
+            return Err(bad(&self.path, format!("{pos:#x}+{len:#x} is past the end of the partition")));
+        }
+        let mut i = self.blocks.partition_point(|b| b.offset + u64::from(b.length) <= pos);
+        while i < self.blocks.len() && self.blocks[i].offset < end {
+            let b = self.blocks[i];
+            let from = pos.max(b.offset);
+            let to = end.min(b.offset + u64::from(b.length));
+            let s = self.stored_cached(i)?;
+            out.push(crate::pipeline::Piece {
+                at: at + (from - pos) as usize,
+                from: crate::pipeline::PieceSrc::Stored(s),
+                skip: (from - b.offset) as usize,
+                n: (to - from) as usize,
+            });
+            i += 1;
+        }
+        Ok(())
     }
 }
 
@@ -1844,6 +1912,12 @@ impl BlockSource for VersionReader {
     }
     fn read(&mut self, i: usize) -> Result<Vec<u8>> {
         self.load(i).map(<[u8]>::to_vec)
+    }
+    fn fetch(&mut self, i: usize) -> Result<crate::pipeline::Fetched> {
+        self.stored(i).map(crate::pipeline::Fetched::stored)
+    }
+    fn zeros(&self) -> Option<Vec<(u64, u64)>> {
+        Some(self.part.zeros.clone())
     }
 }
 

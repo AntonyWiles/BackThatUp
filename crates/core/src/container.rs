@@ -393,6 +393,11 @@ impl ContainerReader {
 
     /// Read block `i` of the index, checking its length and hash.
     pub fn read_block(&mut self, i: usize) -> Result<Vec<u8>> {
+        self.stored(i)?.decode()
+    }
+
+    /// Block `i` as stored, not yet decoded.
+    pub fn stored(&mut self, i: usize) -> Result<crate::pipeline::Stored> {
         let e = self.index[i];
         if self.at != e.pos {
             self.file.seek(SeekFrom::Start(e.pos)).ctx(&self.path)?;
@@ -405,20 +410,13 @@ impl ContainerReader {
             self.at = u64::MAX;
             return Err(Error::io(&self.path, err));
         }
-        let what = || format!("{}: block at offset {:#x}", self.path.display(), e.offset);
-        let data = object::decode(&obj).map_err(|err| Error::Corrupt(format!("{}: {err}", what())))?;
-        if data.len() != e.length as usize {
-            return Err(Error::Corrupt(format!(
-                "{}: decoded {} bytes, expected {}",
-                what(),
-                data.len(),
-                e.length
-            )));
-        }
-        if blake3::hash(&data).as_bytes() != &e.hash {
-            return Err(Error::Corrupt(format!("{}: content does not match its hash", what())));
-        }
-        Ok(data)
+        Ok(crate::pipeline::Stored {
+            key: e.pos,
+            obj,
+            length: e.length,
+            hash: e.hash,
+            what: format!("{}: block at offset {:#x}", self.path.display(), e.offset),
+        })
     }
 }
 
