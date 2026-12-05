@@ -480,9 +480,90 @@ fn alloc(free: &mut BTreeSet<(u64, u64)>, want: u64) -> Option<(u64, u64)> {
     Some((start, got))
 }
 
-/// Plan shrinking the NTFS volume in `fs` (`old_total` bytes) to
-/// `new_total` bytes, read in blocks of `block_size`. Fails, before
-/// anything is written anywhere, when it can't be done.
+/// Clusters moved: `(new lcn, old lcn, clusters)`.
+type Moves = Vec<(u64, u64, u64)>;
+
+/// Give `left` clusters of data now at `old` (from `vcn` on) new places
+/// from `free`, onto `out`. `None` when there is no room.
+fn place(
+    out: &mut Vec<Run>,
+    (mut vcn, mut old, mut left): (u64, u64, u64),
+    free: &mut BTreeSet<(u64, u64)>,
+    bm: &mut [u8],
+    moves: &mut Moves,
+) -> Option<()> {
+    while left > 0 {
+        let (start, got) = alloc(free, left)?;
+        out.push(Run { vcn, lcn: Some(start), len: got });
+        set_bits(bm, start, got, true);
+        if start != old {
+            moves.push((start, old, got));
+        }
+        vcn += got;
+        old += got;
+        left -= got;
+    }
+    Some(())
+}
+
+/// `runs` with what lies at or past cluster `n` moved below it, each
+/// piece to the free stretch that fits it best.
+fn move_past(runs: &[Run], n: u64, free: &mut BTreeSet<(u64, u64)>, bm: &mut [u8], moves: &mut Moves) -> Option<Vec<Run>> {
+    let mut out = Vec::new();
+    for r in runs {
+        let Some(l) = r.lcn else {
+            out.push(*r);
+            continue;
+        };
+        if l + r.len <= n {
+            out.push(*r);
+            continue;
+        }
+        let keep = n.saturating_sub(l).min(r.len);
+        if keep > 0 {
+            out.push(Run { vcn: r.vcn, lcn: Some(l), len: keep });
+        }
+        place(&mut out, (r.vcn + keep, l + keep, r.len - keep), free, bm, moves)?;
+    }
+    Some(out)
+}
+
+/// `runs` all moved (their clusters must be free in `bm` and `free`), into
+/// as few stretches as there can be: for a record that can't hold the
+/// longer list [`move_past`] makes.
+fn move_all(runs: &[Run], free: &mut BTreeSet<(u64, u64)>, bm: &mut [u8], moves: &mut Moves) -> Option<Vec<Run>> {
+    let mut want: u64 = runs.iter().filter(|r| r.lcn.is_some()).map(|r| r.len).sum();
+    let mut out = Vec::new();
+    let (mut at, mut have) = (0u64, 0u64);
+    for r in runs {
+        let Some(l) = r.lcn else {
+            out.push(*r);
+            continue;
+        };
+        let mut done = 0;
+        while done < r.len {
+            if have == 0 {
+                (at, have) = alloc(free, want)?;
+            }
+            let take = have.min(r.len - done);
+            out.push(Run { vcn: r.vcn + done, lcn: Some(at), len: take });
+            set_bits(bm, at, take, true);
+            if at != l + done {
+                moves.push((at, l + done, take));
+            }
+            at += take;
+            have -= take;
+            want -= take;
+            done += take;
+        }
+    }
+    // What is left of the last stretch is free again.
+    if have > 0 {
+        free.insert((have, at));
+    }
+    Some(out)
+}
+
 /// The path of directory record `r` from the root (`/` between names),
 /// from `dirs` (record: parent, name); `None` when the chain breaks.
 fn dir_path(dirs: &HashMap<u64, (u64, String)>, mut r: u64) -> Option<String> {
@@ -527,7 +608,10 @@ fn empty_data(b: &mut Vec<u8>) -> Result<Option<Vec<Run>>> {
     Ok(Some(runs))
 }
 
-/// Shrink the NTFS volume `fs` (`old_total` bytes) to `new_total`.
+/// Plan shrinking the NTFS volume in `fs` (`old_total` bytes) to
+/// `new_total` bytes, read in blocks of `block_size`. Fails, before
+/// anything is written anywhere, when it can't be done.
+///
 /// `drop` names files the backup zeroed (excluded; `/` between names,
 /// from the root): their data is not kept, so its clusters count as free
 /// (the files are left empty, and deleted after the restore).
@@ -820,8 +904,7 @@ pub fn shrink<R: Read + Seek>(
 
     // Move what is past the new end into free space below it.
     let mut free = free_extents(&bm, n);
-    let mut moves = Vec::new();
-    let mut moved = 0u64;
+    let mut moves: Moves = Vec::new();
     let short = || {
         no(format!(
             "the data on it doesn't fit; it needs at least {} MiB",
@@ -839,38 +922,35 @@ pub fn shrink<R: Read + Seek>(
             if !runs.iter().any(|r| r.lcn.is_some_and(|l| l + r.len > n)) {
                 continue;
             }
-            let mut out = Vec::new();
-            for r in runs {
-                let Some(l) = r.lcn else {
-                    out.push(r);
-                    continue;
-                };
-                if l + r.len <= n {
-                    out.push(r);
-                    continue;
-                }
-                let keep = n.saturating_sub(l).min(r.len);
-                if keep > 0 {
-                    out.push(Run { vcn: r.vcn, lcn: Some(l), len: keep });
-                }
-                let (mut vcn, mut old, mut left) = (r.vcn + keep, l + keep, r.len - keep);
-                while left > 0 {
-                    let (start, got) = alloc(&mut free, left).ok_or_else(short)?;
-                    out.push(Run { vcn, lcn: Some(start), len: got });
-                    set_bits(&mut bm, start, got, true);
-                    moves.push((start, old, got));
-                    moved += got * cs;
-                    vcn += got;
-                    old += got;
-                    left -= got;
+            let mark = moves.len();
+            let out = move_past(&runs, n, &mut free, &mut bm, &mut moves).ok_or_else(short)?;
+            if set_runs(b, &a, &merge(out)) {
+                continue;
+            }
+            let full = || no(format!("file record {rec} is too full to take its moved data's new places"));
+            if rec < FIRST_USER {
+                return Err(full());
+            }
+            // Too many pieces for its record: put back what was placed,
+            // free all its clusters and move all of it, in as few
+            // stretches as there are.
+            for &(s, _, g) in &moves[mark..] {
+                set_bits(&mut bm, s, g, false);
+            }
+            moves.truncate(mark);
+            for r in &runs {
+                if let Some(l) = r.lcn {
+                    set_bits(&mut bm, l, (l + r.len).min(n).saturating_sub(l), false);
                 }
             }
-            let out = merge(out);
-            if !set_runs(b, &a, &out) {
-                return Err(no(format!("file record {rec} is too full to take its moved data's new places")));
+            free = free_extents(&bm, n);
+            let out = move_all(&runs, &mut free, &mut bm, &mut moves).ok_or_else(short)?;
+            if !set_runs(b, &a, &merge(out)) {
+                return Err(full());
             }
         }
     }
+    let moved = moves.iter().map(|m| m.2).sum::<u64>() * cs;
     moves.sort_unstable();
     for c in n..new_bm_len * 8 {
         set_bits(&mut bm, c, 1, true);
@@ -1172,5 +1252,53 @@ mod tests {
         dirs.insert(50, (51, "a".to_string()));
         dirs.insert(51, (50, "b".to_string()));
         assert_eq!(dir_path(&dirs, 50), None, "a loop ends");
+    }
+
+    #[test]
+    fn moving_all_of_a_file_uses_fewer_pieces() {
+        // 1000 clusters, new end at 600. A file: 10 pieces of 10 below
+        // the end, every other cluster stretch, and 100 clusters past it.
+        let n = 600u64;
+        let mut runs = Vec::new();
+        for k in 0..10u64 {
+            runs.push(Run { vcn: k * 10, lcn: Some(k * 20), len: 10 });
+        }
+        runs.push(Run { vcn: 100, lcn: Some(800), len: 100 });
+        // Free below the end: the 10-cluster gaps between its pieces, and 200..600.
+        let mut bm = vec![0u8; 1000 / 8];
+        for r in &runs {
+            set_bits(&mut bm, r.lcn.unwrap(), r.len, true);
+        }
+        set_bits(&mut bm, 200, 50, true);
+        for k in 0..20u64 {
+            set_bits(&mut bm, 260 + k * 17, 3, true);
+        }
+        let (mut b1, mut m1) = (bm.clone(), Vec::new());
+        let past = move_past(&runs, n, &mut free_extents(&bm, n), &mut b1, &mut m1).unwrap();
+        // All of it: free its own clusters first.
+        let mut b2 = bm.clone();
+        for r in &runs {
+            let l = r.lcn.unwrap();
+            set_bits(&mut b2, l, (l + r.len).min(n).saturating_sub(l), false);
+        }
+        let mut m2 = Vec::new();
+        let all = merge(move_all(&runs, &mut free_extents(&b2, n), &mut b2, &mut m2).unwrap());
+        assert!(all.len() < merge(past).len(), "{all:?}");
+        // Same length, every cluster below the end, each old cluster read once.
+        assert_eq!(all.iter().map(|r| r.len).sum::<u64>(), 200);
+        assert!(all.iter().all(|r| r.lcn.unwrap() + r.len <= n));
+        let mut olds: Vec<u64> = Vec::new();
+        for r in &all {
+            for i in 0..r.len {
+                let new = r.lcn.unwrap() + i;
+                let old = m2.iter().find(|m| new >= m.0 && new < m.0 + m.2).map_or(new, |m| m.1 + (new - m.0));
+                let want = runs.iter().find(|x| r.vcn + i >= x.vcn && r.vcn + i < x.vcn + x.len).unwrap();
+                assert_eq!(old, want.lcn.unwrap() + (r.vcn + i - want.vcn));
+                olds.push(old);
+            }
+        }
+        olds.sort_unstable();
+        olds.dedup();
+        assert_eq!(olds.len(), 200);
     }
 }
