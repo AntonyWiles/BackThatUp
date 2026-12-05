@@ -49,7 +49,9 @@ impl ArchiveView {
         let mut versions = a.versions().to_vec();
         versions.reverse();
         let mut v = ArchiveView {
-            path: path.to_path_buf(),
+            // Where the single file is or would be, whichever file of a
+            // split backup was opened: the same archive either way.
+            path: a.path().to_path_buf(),
             file_bytes: a.file_bytes(),
             selected: None,
             versions,

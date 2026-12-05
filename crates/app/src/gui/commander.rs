@@ -2328,15 +2328,24 @@ fn partition_card(
                 ui.add(egui::Label::new(val(what)).wrap());
                 ui.end_row();
 
-                ui.label(key("Backup file"));
+                ui.label(key(if j.split_files { "Backup files" } else { "Backup file" }));
                 let size = look
                     .as_ref()
-                    .and_then(|l| l.files.first())
-                    .filter(|f| f.exists)
-                    .and_then(|f| f.bytes)
+                    .and_then(|l| l.stored.or_else(|| l.files.first().filter(|f| f.exists).and_then(|f| f.bytes)))
                     .map(|b| format!("  ·  {}", human_bytes(b)))
                     .unwrap_or_default();
-                ui.add(egui::Label::new(val(format!("{}{size}", j.backup_file().display()))).wrap());
+                let file = j.backup_file();
+                let shown = if j.split_files {
+                    let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let pieces = if j.piece_mb > 0 { format!(", in pieces of {} MB", j.piece_mb) } else { String::new() };
+                    format!(
+                        "{}  (one per backup{pieces})",
+                        file.with_file_name(format!("{stem}-*.btu")).display()
+                    )
+                } else {
+                    file.display().to_string()
+                };
+                ui.add(egui::Label::new(val(format!("{shown}{size}"))).wrap());
                 ui.end_row();
 
                 match &look {

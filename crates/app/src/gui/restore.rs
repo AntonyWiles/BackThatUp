@@ -118,7 +118,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         {
             if j.kind == Kind::Partition {
                 let f = j.backup_file();
-                if f.is_file() {
+                if f.is_file() || j.split_files {
                     let _ = app.restore.show_archive(&f);
                 }
             } else if j.kind == Kind::Folders {

@@ -274,6 +274,8 @@ btu disks                               disks: partition style and id (disk:<id>
 btu partition-backup E:\Backups\pc.btu C:\ D:\       two partitions in one backup file
 btu partition-backup E:\Backups\pc.btu disk:0        a whole disk
 btu partition-backup E:\Backups\pc.btu C:\ --verify  then compare it with the source
+btu partition-backup E:\Backups\pc.btu C:\ --split-files --piece-mb 4096
+                                        this backup in its own file, in 4 GB pieces
 btu backups E:\Backups\pc.btu [--version N]          backups in the file, and what each holds
 btu restore-disk E:\Backups\pc.btu 2 --force         put the whole disk back onto disk 2
 btu restore-disk E:\Backups\pc.btu E:\disk0.img      or into a raw disk image file
@@ -292,6 +294,20 @@ the protective MBR or MBR with its boot code, the GPT at both ends, EBRs,
 and partitions with no filesystem Windows reads (MSR, unformatted, other
 systems) sector by sector. Gaps over 64 MiB are read only at their ends.
 Each partition is its own part of the backup, incremental against itself.
+
+Backup files: either every backup in one `.btu` file, or (the default for
+new jobs, *Each backup in its own file*, `--split-files`) one file per
+backup next to it, `<name>-00004-20261206-125301-incr.btu`, written under
+a `.partial` name and renamed when complete, then never changed again.
+Pieces of at most a chosen size (`--piece-mb`, at least 64 MB) make them
+easy to move: `...-incr.btu`, `...-incr.btu.002`, and so on. An
+incremental reads unchanged blocks from the files before it, so retention
+deletes a full backup and the incrementals after it together, once none
+of them is kept (*Full backup every* starts a new chain). A stopped backup
+leaves nothing: its own files are deleted, a single file is cut back to
+its last finished backup (or deleted if it has none), and whatever a
+killed run left is removed when the run is stopped or by the next run.
+A job that changes layout keeps its old backups readable next to the new.
 
 Exclusions on a partition backup: the excluded files' clusters are stored
 as zeroes. What Windows needs to start is never excluded, whatever the

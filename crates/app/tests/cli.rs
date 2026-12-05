@@ -2722,6 +2722,7 @@ fn partition_job_add_options_defaults_and_validation() {
         .says("SysPart")
         .says(r"backup file: Z:\Backups\C-Image\SysPart.btu")
         .says("full backup: first only, then incremental")
+        .says("files: all backups in one file")
         .says("compression: fast")
         .says("shadow copy: require");
 
@@ -2738,6 +2739,9 @@ fn partition_job_add_options_defaults_and_validation() {
         "Z:\\Backups\\C-Files",
         "--full-every",
         "4",
+        "--split-files",
+        "--piece-mb",
+        "4096",
         "--compression",
         "max",
         "--no-default-excludes",
@@ -2749,7 +2753,14 @@ fn partition_job_add_options_defaults_and_validation() {
     let jf = cfg.jobs.iter().find(|j| j.name == "SysFiles").unwrap();
     assert_eq!(jf.sources, ["C:\\"]);
     assert_eq!(jf.full_every, 4);
+    assert!(jf.split_files);
+    assert_eq!(jf.piece_mb, 4096);
     assert_eq!(jf.compression, Some(btu_core::Compression::Max));
+    t.run(&["job", "list"]).ok().says("files: one per backup, in pieces of at most 4096 MB");
+    t.run(&[
+        "job", "add", "Tiny", "--kind", "partition", "--source", "D:", "--dest", "Z:	", "--split-files", "--piece-mb", "10",
+    ])
+    .fails("pieces must be at least 64 MB");
     assert_eq!(jf.exclude, ["Games/"]);
 
     // Rejections: non-root source, same partition destination, --vss off/auto, --watch, bad mode.

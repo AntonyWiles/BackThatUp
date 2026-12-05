@@ -165,11 +165,24 @@ fn inspect_archive(job: &Job, r: &mut Inspect) -> Result<(), String> {
     let path = job.backup_file();
     let f = file_info(&path);
     let exists = f.exists;
-    r.files.push(f);
-    if !exists {
-        return Err("no backup file yet".into());
+    let a = match Archive::open(&path) {
+        Ok(a) => a,
+        Err(_) if !exists => {
+            r.files.push(f);
+            return Err("no backup file yet".into());
+        }
+        Err(e) => {
+            r.files.push(f);
+            return Err(e.to_string());
+        }
+    };
+    // The single file, then each split backup's files.
+    if exists {
+        r.files.push(f);
     }
-    let a = Archive::open(&path).map_err(|e| e.to_string())?;
+    for v in a.versions().iter().filter(|v| a.is_split(v.id)) {
+        r.files.extend(a.files_of(v.id).iter().map(|p| file_info(p)));
+    }
     r.stored = Some(a.file_bytes());
     r.unused = a.unused_bytes().ok();
     r.items = a.versions().iter().map(archive_item).collect();
@@ -511,7 +524,7 @@ pub fn delete(job: &Job, ids: &[String]) -> Result<String, String> {
                 .iter()
                 .map(|i| i.parse().map_err(|_| format!("'{i}' is not a backup number")))
                 .collect::<Result<_, _>>()?;
-            let mut a = Archive::open_for_backup(&job.backup_file()).map_err(|e| e.to_string())?;
+            let mut a = job.open_for_backup().map_err(|e| e.to_string())?;
             let gone = a.forget(&nums).map_err(|e| e.to_string())?;
             let unused = a.unused_bytes().unwrap_or(0);
             Ok(format!(
@@ -575,7 +588,7 @@ pub fn delete(job: &Job, ids: &[String]) -> Result<String, String> {
 pub fn reclaim(job: &Job, progress: &mut dyn FnMut(String)) -> Result<String, String> {
     match job.kind {
         Kind::Partition => {
-            let mut a = Archive::open_for_backup(&job.backup_file()).map_err(|e| e.to_string())?;
+            let mut a = job.open_for_backup().map_err(|e| e.to_string())?;
             let freed = a
                 .compact(&mut |d, t| {
                     if d % 512 == 0 || d == t {

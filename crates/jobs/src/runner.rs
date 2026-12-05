@@ -180,13 +180,17 @@ pub fn run_job_isolated(store: &Store, job: &Job, progress: Progress) -> RunReco
         l.retain(|r| r.id != id);
         stopped
     };
+    let with_cleanup = |summary: String| match discard_unfinished(job) {
+        Some(m) => format!("{summary}; {m}"),
+        None => summary,
+    };
     match rec {
         Some(r) => r,
-        None if stopped => fail("Stopped".into()),
-        None => fail(format!(
+        None if stopped => fail(with_cleanup("Stopped".into())),
+        None => fail(with_cleanup(format!(
             "the job process ended without a result (exit code {})",
             code.map_or("none".into(), |c| c.to_string())
-        )),
+        ))),
     }
 }
 
@@ -469,7 +473,30 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
             prune_undo(job, &[a, b], &mut summary, &mut s.errors);
             Ok(Outcome::new(summary, 0, &s.errors, "copied"))
         }
-        Kind::Partition => run_partition(store, job, &shared, progress),
+        Kind::Partition => run_partition(store, job, &shared, progress).map_err(|e| match discard_unfinished(job) {
+            Some(m) => format!("{e}; {m}"),
+            None => e,
+        }),
+    }
+}
+
+/// After a partition backup that didn't finish (failed, stopped or killed):
+/// put its file back as it was before, deleting it if it holds no finished
+/// backup. What was done, if anything.
+pub fn discard_unfinished(job: &Job) -> Option<String> {
+    if !matches!(job.kind, Kind::Partition) {
+        return None;
+    }
+    let path = job.backup_file();
+    match Archive::discard_unfinished(&path) {
+        Ok((_, true)) => Some(format!("deleted {}: it held no finished backup", path.display())),
+        Ok((n, false)) if n > 0 => {
+            Some(format!("removed {} of unfinished data from {}", btu_core_human(n), path.display()))
+        }
+        Ok(_) => None,
+        // In use by another backup: that one cleans up after itself.
+        Err(btu_core::Error::Invalid(_)) => None,
+        Err(e) => Some(format!("could not clean up {}: {e}", path.display())),
     }
 }
 
@@ -933,9 +960,16 @@ fn run_partition(
     if let Some(p) = crate::diskplan::holding(&plan, &path) {
         return Err(format!("the backup file {} is on {p}, which this job backs up", path.display()));
     }
-    let mut archive = Archive::open_for_backup(&path).map_err(|e| e.to_string())?;
-    let full = full_due(job, archive.versions());
+    let mut archive = job.open_for_backup().map_err(|e| e.to_string())?;
+    let leftover = archive.leftover_bytes();
+    let full = full_due(job, archive.versions()) || !archive.can_add_incremental();
     let kind = if full { "full" } else { "incremental" };
+    if leftover > 0 {
+        progress(&format!(
+            "discarding {} left by an interrupted backup: it can't be used",
+            btu_core_human(leftover)
+        ));
+    }
     progress(&format!("{kind} backup of {name}"));
     let (v, compared) = back_up_plan(
         &mut archive,
@@ -953,15 +987,20 @@ fn run_partition(
         ..Default::default()
     };
 
+    let files = archive.files_of(v.id);
+    let pieces = if files.len() > 1 { format!(" ({} pieces)", files.len()) } else { String::new() };
     let mut parts = vec![format!(
-        "{name}: {kind} backup {}, {} of data, {} written to {}",
+        "{name}: {kind} backup {}, {} of data, {} written to {}{pieces}",
         v.id,
         btu_core_human(v.data_bytes),
         btu_core_human(s.bytes_stored),
-        path.display()
+        files[0].display()
     )];
     if s.excluded_bytes > 0 {
         parts[0].push_str(&format!(", {} excluded", btu_core_human(s.excluded_bytes)));
+    }
+    if leftover > 0 {
+        parts.push(format!("discarded {} left by an interrupted backup", btu_core_human(leftover)));
     }
     if let Some(v) = &plan.virt {
         parts.push(v.copy.clone());

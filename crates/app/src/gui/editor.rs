@@ -83,6 +83,8 @@ pub struct Editor {
     compression: Option<Compression>,
     full_every: u32,
     image_all_sectors: bool,
+    split_files: bool,
+    piece_mb: u32,
     vss: Vss,
     partitions: Vec<Partition>,
     disks: Vec<partitions::Disk>,
@@ -148,6 +150,8 @@ impl Editor {
                 compression: j.compression,
                 full_every: j.full_every,
                 image_all_sectors: j.image_all_sectors,
+                split_files: j.split_files,
+                piece_mb: j.piece_mb,
                 vss: j.vss,
                 partitions: if j.kind == Kind::Partition {
                     partitions::list()
@@ -201,8 +205,11 @@ impl Editor {
                 compare_source: true,
                 full_verify_days: 30,
                 compression: None,
-                full_every: 0,
+                // Old backups go a full one and its incrementals at a time.
+                full_every: 7,
                 image_all_sectors: false,
+                split_files: true,
+                piece_mb: 0,
                 vss: Vss::Auto,
                 partitions: Vec::new(),
                 disks: Vec::new(),
@@ -301,6 +308,8 @@ impl Editor {
             compression: if checked { self.compression } else { None },
             full_every: if is_partition { self.full_every } else { 0 },
             image_all_sectors: is_partition && self.image_all_sectors,
+            split_files: is_partition && self.split_files,
+            piece_mb: if is_partition && self.split_files { self.piece_mb } else { 0 },
             vss: if is_partition {
                 Vss::Require
             } else if self.kind == Kind::Versioned {
@@ -1507,6 +1516,44 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
             ui.horizontal(|ui| {
                 style::switch_row(ui, &mut ed.image_all_sectors, "", "Include free space");
             });
+        });
+        ui.add_space(10.0);
+        style::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            style::title(ui, icon::COPY, "Backup files");
+            ui.horizontal(|ui| {
+                style::switch_row(ui, &mut ed.split_files, "", "Each backup in its own file");
+            });
+            ui.label(
+                RichText::new(if ed.split_files {
+                    "A backup's file is written once and never changed. Old backups are deleted a full backup and the incrementals after it at a time."
+                } else {
+                    "Every backup goes into one file, which grows and is rewritten to give back space."
+                })
+                .color(MUTED),
+            );
+            if ed.split_files {
+                ui.horizontal(|ui| {
+                    let mut on = ed.piece_mb > 0;
+                    if style::switch_row(ui, &mut on, "", "Cut files into pieces of").changed() {
+                        ed.piece_mb = if on { 4096 } else { 0 };
+                    }
+                    if on {
+                        let min = (btu_core::split::MIN_PIECE >> 20) as u32;
+                        ui.add(egui::DragValue::new(&mut ed.piece_mb).range(min..=1_048_576).speed(64));
+                        ui.label(RichText::new("MB").color(MUTED));
+                    }
+                });
+                if ed.full_every == 0 && !ed.retention.is_empty() {
+                    ui.colored_label(
+                        style::AMBER,
+                        style::label(
+                            icon::WARNING,
+                            "With no full backups after the first, old backups can't be deleted: turn on Full backup every.",
+                        ),
+                    );
+                }
+            }
         });
     }
     if ed.kind == Kind::Sync {
@@ -2716,6 +2763,8 @@ impl Editor {
                 }
                 "full_every" => self.full_every = n(v)?,
                 "image_all_sectors" => self.image_all_sectors = b(v)?,
+                "split_files" => self.split_files = b(v)?,
+                "piece_mb" => self.piece_mb = n(v)?,
                 "vss" => {
                     self.vss = Vss::parse(&s(v)?).ok_or("vss is auto, off or require")?
                 }
@@ -2729,7 +2778,7 @@ impl Editor {
     /// The fields as the API reports them.
     pub fn state(&self) -> serde_json::Value {
         let size = self.sizer.count();
-        serde_json::json!({
+        let mut v = serde_json::json!({
             "name": self.name,
             "original": self.original_name(),
             "section": self.section.as_str(),
@@ -2781,7 +2830,10 @@ impl Editor {
             },
             "folder": self.details.folder,
             "picked": self.details.picked,
-        })
+        });
+        v["split_files"] = self.split_files.into();
+        v["piece_mb"] = self.piece_mb.into();
+        v
     }
 
     /// The files pane's rows, as the API reports them.

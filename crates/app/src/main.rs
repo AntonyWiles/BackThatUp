@@ -61,6 +61,10 @@ BACK UP:
                                     A .vhd/.vhdx (or one of its parts, see vdisk) is
                                     read from a shadow copy, so its VM can be running
         --full                      Make a full backup even if the file has one
+        --split-files               Put this backup in its own file next to <file.btu>
+                                    (written once, never changed) instead of in it
+        --piece-mb N                With --split-files: cut the file into pieces of at
+                                    most N MB (at least 64), to move them more easily
         --all-sectors               Include free space
         --verify                    When done, compare the backup with the source
         --compression C             Compression for new data (none | fast | balanced | max)
@@ -150,6 +154,10 @@ JOBS (saved backups that can run by themselves):
         --full-every N              partition: a full backup every N backups (default:
                                     only the first)
         --all-sectors               partition: include free space
+        --split-files               partition: each backup in its own file, written once
+                                    and never changed (default: all in one file)
+        --piece-mb N                partition, with --split-files: cut each backup's file
+                                    into pieces of at most N MB (at least 64)
         --no-default-excludes       partition: don't pre-exclude pagefile.sys/hiberfil.sys/etc.
         --vss MODE                  versioned: auto (default) | off | require (always
                                     require for partition)
@@ -314,8 +322,8 @@ fn main() -> ExitCode {
         .and_then(|a| cmd_backup(&a)),
         "partition-backup" => Args::parse(
             rest,
-            &["--compression", "--exclude", "--exclude-file", "--max-size"],
-            &["--all-sectors", "--no-default-excludes", "--full", "--verify"],
+            &["--compression", "--exclude", "--exclude-file", "--max-size", "--piece-mb"],
+            &["--all-sectors", "--no-default-excludes", "--full", "--verify", "--split-files"],
         )
         .and_then(|a| cmd_partition_backup(&a)),
         "disks" => cmd_disks(),
@@ -770,11 +778,24 @@ fn cmd_partition_backup(a: &Args) -> Result<(), String> {
     if let Some(on) = btu_jobs::diskplan::holding(&plan, &path) {
         return Err(format!("{} is on {on}, which this backs up", path.display()));
     }
-    let mut archive = btu_core::archive::Archive::open_for_backup(&path).map_err(|e| e.to_string())?;
-    let full = a.flag("--full") || archive.versions().is_empty();
+    let mut archive = if a.flag("--split-files") {
+        let mb = u64::from(a.num("--piece-mb")?.unwrap_or(0));
+        if mb > 0 && mb << 20 < btu_core::split::MIN_PIECE {
+            return Err(format!("--piece-mb must be at least {}", btu_core::split::MIN_PIECE >> 20));
+        }
+        btu_core::archive::Archive::open_for_split_backup(&path, mb << 20)
+    } else {
+        btu_core::archive::Archive::open_for_backup(&path)
+    }
+    .map_err(|e| e.to_string())?;
+    let leftover = archive.leftover_bytes();
+    if leftover > 0 {
+        println!("Discarding {} left by an interrupted backup: it can't be used.", human_bytes(leftover));
+    }
+    let full = a.flag("--full") || !archive.can_add_incremental();
     let t0 = Instant::now();
     let mut status = Status::new();
-    let (v, compared) = runner::back_up_plan(
+    let done = runner::back_up_plan(
         &mut archive,
         &plan,
         &|_| Ok(ignore.clone()),
@@ -783,14 +804,27 @@ fn cmd_partition_backup(a: &Args) -> Result<(), String> {
         full,
         a.flag("--verify"),
         &mut |m| status.show(|| m.to_string()),
-    )?;
+    );
     status.clear();
+    let (v, compared) = match done {
+        Ok(d) => d,
+        Err(e) => {
+            // Leave the file as it was before this backup.
+            drop(archive);
+            return Err(match btu_core::archive::Archive::discard_unfinished(&path) {
+                Ok((_, true)) => format!("{e}; deleted {}: it held no finished backup", path.display()),
+                Ok((n, false)) if n > 0 => format!("{e}; removed {} of unfinished data", human_bytes(n)),
+                Ok(_) => e,
+                Err(c) => format!("{e}; could not clean up {}: {c}", path.display()),
+            });
+        }
+    };
     println!(
         "Backup {} of {} ({}) in {}",
         v.id,
         runner::plan_name(&plan),
         if v.full { "full" } else { "incremental" },
-        path.display()
+        archive.files_of(v.id)[0].display()
     );
     print_parts(&v);
     println!(
@@ -1766,6 +1800,7 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     "--full-verify-days",
                     "--compression",
                     "--full-every",
+                    "--piece-mb",
                     "--vss",
                     "--skip",
                     "--skip-type",
@@ -1777,6 +1812,7 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     "--verify",
                     "--no-compare",
                     "--all-sectors",
+                    "--split-files",
                     "--no-default-excludes",
                     "--no-keep-deleted",
                     "--no-catch-up",
@@ -1882,6 +1918,12 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 compression: if kind.checked() { compression } else { None },
                 full_every: if kind == btu_jobs::Kind::Partition { full_every } else { 0 },
                 image_all_sectors: kind == btu_jobs::Kind::Partition && a.flag("--all-sectors"),
+                split_files: kind == btu_jobs::Kind::Partition && a.flag("--split-files"),
+                piece_mb: if kind == btu_jobs::Kind::Partition && a.flag("--split-files") {
+                    a.num("--piece-mb")?.unwrap_or(0)
+                } else {
+                    0
+                },
                 vss,
                 enabled: true,
                 catch_up: !a.flag("--no-catch-up"),
@@ -1974,6 +2016,11 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     }
                     if j.image_all_sectors {
                         println!("    free space: included");
+                    }
+                    match (j.split_files, j.piece_mb) {
+                        (false, _) => println!("    files: all backups in one file"),
+                        (true, 0) => println!("    files: one per backup"),
+                        (true, n) => println!("    files: one per backup, in pieces of at most {n} MB"),
                     }
                 }
                 if let Some(c) = j.compression {

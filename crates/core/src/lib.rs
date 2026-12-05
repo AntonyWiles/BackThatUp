@@ -32,6 +32,7 @@ pub mod readback;
 pub mod repo;
 pub mod restore;
 pub mod snapshot;
+pub mod split;
 pub mod testrestore;
 pub mod time;
 pub mod verify;

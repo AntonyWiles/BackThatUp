@@ -289,6 +289,16 @@ pub struct Job {
     /// free space via the volume bitmap.
     #[serde(default, skip_serializing_if = "is_false")]
     pub image_all_sectors: bool,
+    /// Partition only: each backup in its own file, written once and
+    /// never changed (old ones are deleted a full backup and the
+    /// incrementals after it at a time). Off: all in one file.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub split_files: bool,
+    /// Partition only, with `split_files`: cut each backup's file into
+    /// pieces of at most this many MiB, to move or copy them more easily.
+    /// 0: one piece.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub piece_mb: u32,
     /// Versioned and partition: read the sources from a shadow copy.
     /// Always `Vss::Require` for partition jobs.
     #[serde(default, skip_serializing_if = "Vss::is_auto")]
@@ -352,6 +362,16 @@ impl Job {
     /// [`backup_file_for`]).
     pub fn backup_file(&self) -> PathBuf {
         backup_file_for(&self.name, &self.destination)
+    }
+
+    /// Partition only: open its backups to add one, in the layout it uses.
+    pub fn open_for_backup(&self) -> btu_core::Result<btu_core::archive::Archive> {
+        let path = self.backup_file();
+        if self.split_files {
+            btu_core::archive::Archive::open_for_split_backup(&path, u64::from(self.piece_mb) << 20)
+        } else {
+            btu_core::archive::Archive::open_for_backup(&path)
+        }
     }
 
     /// The rules every source shares: `exclude`, file types and size limit.
@@ -447,6 +467,9 @@ impl Job {
         }
         if self.destination.trim().is_empty() {
             return Err("a job needs a destination".into());
+        }
+        if self.piece_mb > 0 && u64::from(self.piece_mb) << 20 < btu_core::split::MIN_PIECE {
+            return Err(format!("pieces must be at least {} MB", btu_core::split::MIN_PIECE >> 20));
         }
         let virt: Vec<crate::vdisk::VPath> = self.sources.iter().filter_map(|s| crate::vdisk::split(s)).collect();
         if !virt.is_empty() {

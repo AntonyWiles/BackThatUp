@@ -26,6 +26,11 @@
 //! flushes, and only then writes the other header slot. A backup cut off
 //! part way leaves the previous header in charge; its leftovers past the
 //! committed end are cut off by the next backup.
+//!
+//! An archive can also keep each backup in its own file next to the single
+//! one, written once and never changed (see [`crate::split`]); both read as
+//! one list of versions. Block positions below `1 << 44` are in the single
+//! file, the rest in a split backup's file.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -247,6 +252,10 @@ pub struct Version {
     pub parts: Vec<Part>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disks: Vec<DiskInfo>,
+    /// Split layout: the backups whose files this one reads blocks from
+    /// (they must be kept while it is).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<u32>,
     #[serde(default)]
     map_pos: u64,
     #[serde(default)]
@@ -280,6 +289,7 @@ impl Version {
             errors: Vec::new(),
             parts: vec![Part::default()],
             disks: Vec::new(),
+            needs: Vec::new(),
             map_pos: 0,
             map_len: 0,
         }
@@ -306,7 +316,7 @@ impl Version {
     }
 
     /// Backups made before parts: the one volume, from the old fields.
-    fn upgrade(&mut self) {
+    pub(crate) fn upgrade_parts(&mut self) {
         if !self.parts.is_empty() {
             return;
         }
@@ -375,19 +385,51 @@ impl Header {
     }
 }
 
-/// An open archive. Opened for backup ([`Archive::open_for_backup`]) it
-/// keeps others from writing; opened to read ([`Archive::open`]) it
-/// sees the versions as they were when opened.
+/// Where new backups go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Opened to read.
+    Read,
+    /// Into the single file.
+    Single,
+    /// One file per backup, in pieces of at most this many bytes (0: one).
+    Split(u64),
+}
+
+/// An archive: a partition's backups. They are in one file (`<stem>.btu`,
+/// the single layout), one file per backup next to it (the split layout,
+/// see [`crate::split`]), or both, when a job changed layout; either way
+/// they read as one list of versions.
+///
+/// Opened for backup ([`Archive::open_for_backup`],
+/// [`Archive::open_for_split_backup`]) it keeps others from writing;
+/// opened to read ([`Archive::open`]) it sees the versions as they were
+/// when opened.
 pub struct Archive {
+    /// `<dir>\<stem>.btu`, whether or not that file is there.
     path: PathBuf,
-    file: File,
+    stem: String,
+    /// The single file, if there is one.
+    file: Option<File>,
     header: Header,
+    /// The single file's versions.
     catalog: Catalog,
-    writable: bool,
+    mode: Mode,
     /// Opened from the older header slot because the newer one's catalog
     /// was unreadable: keep what lies past `header.end` (it may still be
     /// recovered by hand) and append after it instead of cutting it off.
     fell_back: bool,
+    /// The split layout's backups, by number.
+    split: Vec<crate::split::Backup>,
+    /// Split files that could not be read.
+    split_problems: Vec<String>,
+    /// Every version, oldest first.
+    versions: Vec<Version>,
+    /// A single file that holds no backup (one that never finished), to
+    /// delete before a split backup.
+    stale_single: bool,
+    /// Held while writing in the split layout.
+    lock: Option<File>,
 }
 
 fn bad(path: &Path, why: impl std::fmt::Display) -> Error {
@@ -415,20 +457,97 @@ fn write_at(f: &File, path: &Path, pos: u64, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The archive a path names: `(<dir>\<stem>.btu, stem)`. A split backup's
+/// file names the archive it is part of.
+fn resolve(path: &Path) -> (PathBuf, String) {
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    if let Some(stem) = crate::split::stem_of(path) {
+        return (dir.join(format!("{stem}.{EXTENSION}")), stem);
+    }
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    (path.to_path_buf(), stem)
+}
+
 impl Archive {
-    /// Open an existing archive to read it. Backups may run meanwhile.
-    pub fn open(path: &Path) -> Result<Archive> {
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .open(path)
-            .ctx(path)?;
-        Self::load(path, file, false)
+    fn dir(&self) -> PathBuf {
+        self.path.parent().map(Path::to_path_buf).unwrap_or_default()
     }
 
-    /// Open (or create) an archive to add backups to it. Fails if another
-    /// backup is writing it.
+    /// An archive with no single file.
+    fn without_single(path: PathBuf, stem: String, mode: Mode) -> Archive {
+        Archive {
+            path,
+            stem,
+            file: None,
+            header: Header { seq: 0, catalog_pos: 0, catalog_len: 0, end: DATA_START },
+            catalog: Catalog { created: now_secs(), next_id: 1, versions: Vec::new() },
+            mode,
+            fell_back: false,
+            split: Vec::new(),
+            split_problems: Vec::new(),
+            versions: Vec::new(),
+            stale_single: false,
+            lock: None,
+        }
+    }
+
+    /// Read the split layout's backups and list every version.
+    fn attach_split(mut self) -> Archive {
+        let (backups, problems) = crate::split::list(&self.dir(), &self.stem);
+        self.split = backups;
+        self.split_problems = problems;
+        self.relist();
+        self
+    }
+
+    fn relist(&mut self) {
+        let mut all: Vec<Version> = self.catalog.versions.clone();
+        all.extend(self.split.iter().map(|b| b.version.clone()));
+        all.sort_by_key(|v| v.id);
+        self.versions = all;
+    }
+
+    /// Open an existing archive to read it. Backups may run meanwhile.
+    /// `path` is the single file, or any file of a split backup, or where
+    /// the single file would be.
+    pub fn open(path: &Path) -> Result<Archive> {
+        let (nominal, stem) = resolve(path);
+        let single = match OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&nominal)
+        {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::io(&nominal, e)),
+        };
+        let err = match single.map(|f| Self::load(&nominal, f, Mode::Read)) {
+            Some(Ok(mut a)) => {
+                a.stem = stem;
+                return Ok(a.attach_split());
+            }
+            Some(Err(e)) => Some(e),
+            None => None,
+        };
+        let mut a = Self::without_single(nominal.clone(), stem, Mode::Read).attach_split();
+        if !a.split.is_empty() {
+            if let Some(e) = err {
+                a.split_problems.insert(0, e.to_string());
+            }
+            return Ok(a);
+        }
+        Err(match err {
+            Some(e) => e,
+            None if !a.split_problems.is_empty() => Error::Corrupt(a.split_problems.join("; ")),
+            None => Error::io(&nominal, std::io::Error::new(std::io::ErrorKind::NotFound, "no backup is there")),
+        })
+    }
+
+    /// Open (or create) the single file to add backups to it. Fails if
+    /// another backup is writing it.
     pub fn open_for_backup(path: &Path) -> Result<Archive> {
+        let (path, stem) = resolve(path);
+        let path = path.as_path();
         if let Some(dir) = path.parent()
             && !dir.as_os_str().is_empty()
         {
@@ -462,23 +581,154 @@ impl Archive {
             head.extend_from_slice(&[0u8; SLOT as usize]);
             write_at(&file, path, 0, &head)?;
             file.sync_all().ctx(path)?;
-            return Ok(Archive {
-                path: path.to_path_buf(),
-                file,
-                header,
-                catalog: Catalog {
-                    created: now_secs(),
-                    next_id: 1,
-                    versions: Vec::new(),
-                },
-                writable: true,
-                fell_back: false,
-            });
+            let mut a = Self::without_single(path.to_path_buf(), stem, Mode::Single);
+            a.file = Some(file);
+            a.header = header;
+            return Ok(a.attach_split());
         }
-        Self::load(path, file, true)
+        let mut a = Self::load(path, file, Mode::Single)?;
+        a.stem = stem;
+        Ok(a.attach_split())
     }
 
-    fn load(path: &Path, file: File, writable: bool) -> Result<Archive> {
+    /// Open an archive to add backups to it in the split layout: one new
+    /// file per backup, in pieces of at most `piece_bytes` (0: one piece).
+    /// A single file already there stays readable, and its backups are
+    /// dropped by retention like the others. Fails if another backup is
+    /// writing it.
+    pub fn open_for_split_backup(path: &Path, piece_bytes: u64) -> Result<Archive> {
+        let (nominal, stem) = resolve(path);
+        let mode = Mode::Split(piece_bytes);
+        let dir = nominal.parent().map(Path::to_path_buf).unwrap_or_default();
+        let lock = crate::split::lock(&dir, &stem)?;
+        let single = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&nominal)
+        {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {
+                return Err(Error::Invalid(format!("{} is in use by another backup", nominal.display())));
+            }
+            Err(e) => return Err(Error::io(&nominal, e)),
+        };
+        let mut a = match single {
+            None => Self::without_single(nominal, stem, mode),
+            Some(f) => {
+                let empty = f.metadata().ctx(&nominal)?.len() == 0;
+                match Self::load(&nominal, f, mode) {
+                    Ok(mut a) => {
+                        a.stem = stem.clone();
+                        a.stale_single = a.catalog.versions.is_empty() && !a.fell_back;
+                        a
+                    }
+                    // Made by a single-file backup stopped before its header.
+                    Err(_) if empty => {
+                        let mut a = Self::without_single(nominal, stem, mode);
+                        a.stale_single = true;
+                        a
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        a.lock = Some(lock);
+        Ok(a.attach_split())
+    }
+
+    /// Put an archive back as it was before a backup that didn't finish
+    /// (stopped, failed or killed): delete what a split backup left, and
+    /// the single file if it holds no backups, else cut off what lies
+    /// past its last one. Returns the bytes freed and whether the single
+    /// file was deleted. A single file whose newest header couldn't be
+    /// read (what lies past may still be recovered by hand) is left alone.
+    pub fn discard_unfinished(path: &Path) -> Result<(u64, bool)> {
+        let (path, stem) = resolve(path);
+        let path = path.as_path();
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut freed = 0u64;
+        if crate::split::leftovers(&dir, &stem, false)? > 0 {
+            let _lock = crate::split::lock(&dir, &stem)?;
+            freed += crate::split::leftovers(&dir, &stem, true)?;
+        }
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((freed, false)),
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {
+                return Err(Error::Invalid(format!("{} is in use by another backup", path.display())));
+            }
+            Err(e) => return Err(Error::io(path, e)),
+        };
+        let len = file.metadata().ctx(path)?.len();
+        // Length 0: made by a backup that stopped before writing its header.
+        if len > 0 {
+            let a = Self::load(path, file, Mode::Single)?;
+            if a.fell_back {
+                return Ok((freed, false));
+            }
+            if !a.catalog.versions.is_empty() {
+                let cut = len.saturating_sub(a.header.end);
+                if cut > 0 {
+                    let f = a.file.as_ref().expect("loaded from a file");
+                    f.set_len(a.header.end).ctx(path)?;
+                    f.sync_all().ctx(path)?;
+                }
+                return Ok((freed + cut, false));
+            }
+        } else {
+            drop(file);
+        }
+        fs::remove_file(path).ctx(path)?;
+        Ok((freed + len, true))
+    }
+
+    /// Bytes an interrupted backup left, which the next backup removes.
+    pub fn leftover_bytes(&self) -> u64 {
+        let mut n = 0;
+        if let Some(f) = &self.file
+            && !self.fell_back
+        {
+            let len = f.metadata().map_or(0, |m| m.len());
+            n += if self.stale_single { len } else { len.saturating_sub(self.header.end) };
+        }
+        if let Mode::Split(_) = self.mode {
+            if self.stale_single && self.file.is_none() {
+                n += fs::metadata(&self.path).map_or(0, |m| m.len());
+            }
+            n += crate::split::leftovers(&self.dir(), &self.stem, false).unwrap_or(0);
+        }
+        n
+    }
+
+    /// Before a split backup: remove what interrupted ones left.
+    fn clear_leftovers(&mut self) -> Result<()> {
+        crate::split::leftovers(&self.dir(), &self.stem, true)?;
+        if self.stale_single {
+            self.file = None;
+            match fs::remove_file(&self.path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::io(&self.path, e)),
+            }
+            self.stale_single = false;
+            self.catalog.versions.clear();
+        } else if let Some(f) = &self.file
+            && !self.fell_back
+            && f.metadata().ctx(&self.path)?.len() > self.header.end
+        {
+            f.set_len(self.header.end).ctx(&self.path)?;
+        }
+        Ok(())
+    }
+
+    fn load(path: &Path, file: File, mode: Mode) -> Result<Archive> {
         let len = file.metadata().ctx(path)?.len();
         if len < DATA_START {
             return Err(bad(path, "not a BackThatUp backup file"));
@@ -499,14 +749,14 @@ impl Archive {
         for (i, header) in headers.into_iter().enumerate() {
             match Self::read_catalog(path, &file, len, &header) {
                 Ok(catalog) => {
-                    return Ok(Archive {
-                        path: path.to_path_buf(),
-                        file,
-                        header,
-                        catalog,
-                        writable,
-                        fell_back: i > 0,
-                    });
+                    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let mut a = Self::without_single(path.to_path_buf(), stem, mode);
+                    a.file = Some(file);
+                    a.header = header;
+                    a.catalog = catalog;
+                    a.fell_back = i > 0;
+                    a.relist();
+                    return Ok(a);
                 }
                 Err(e) => {
                     first_err.get_or_insert(e);
@@ -530,34 +780,105 @@ impl Archive {
         let obj = read_at(file, path, header.catalog_pos, header.catalog_len)?;
         let json = object::decode(&obj).map_err(|e| bad(path, format!("catalog: {e}")))?;
         let mut c: Catalog = serde_json::from_slice(&json).map_err(|e| bad(path, format!("catalog: {e}")))?;
-        c.versions.iter_mut().for_each(Version::upgrade);
+        c.versions.iter_mut().for_each(Version::upgrade_parts);
         Ok(c)
     }
 
+    /// Where the single file is or would be: `<dir>\<stem>.btu`.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// Versions, oldest first.
     pub fn versions(&self) -> &[Version] {
-        &self.catalog.versions
+        &self.versions
     }
 
     pub fn version(&self, id: u32) -> Result<&Version> {
-        self.catalog
-            .versions
+        self.versions
             .iter()
             .find(|v| v.id == id)
             .ok_or_else(|| Error::Invalid(format!("{} has no version {id}", self.path.display())))
     }
 
     pub fn latest(&self) -> Option<&Version> {
-        self.catalog.versions.last()
+        self.versions.last()
     }
 
-    /// Size of the committed file.
+    /// Whether `id` is in its own file (the split layout).
+    pub fn is_split(&self, id: u32) -> bool {
+        self.split.iter().any(|b| b.id == id)
+    }
+
+    /// The files of version `id`: the single file, or its own pieces.
+    pub fn files_of(&self, id: u32) -> Vec<PathBuf> {
+        match self.split.iter().find(|b| b.id == id) {
+            Some(b) => b.segs.iter().map(|s| s.path.clone()).collect(),
+            None => vec![self.path.clone()],
+        }
+    }
+
+    /// The backups `v` needs whose files are gone.
+    pub fn missing_needs(&self, v: &Version) -> Vec<u32> {
+        v.needs.iter().copied().filter(|n| !self.split.iter().any(|b| b.id == *n)).collect()
+    }
+
+    /// Whether the next backup in this layout can be incremental: the
+    /// latest version is in it and has everything it needs.
+    pub fn can_add_incremental(&self) -> bool {
+        match (self.mode, self.latest()) {
+            (_, None) | (Mode::Read, _) => false,
+            (Mode::Single, Some(v)) => self.catalog.versions.last().is_some_and(|c| c.id == v.id),
+            (Mode::Split(_), Some(v)) => self.is_split(v.id) && self.missing_needs(v).is_empty(),
+        }
+    }
+
+    /// Size of the committed files.
     pub fn file_bytes(&self) -> u64 {
-        self.header.end
+        let single = if self.file.is_some() && !self.stale_single { self.header.end } else { 0 };
+        single + self.split.iter().map(crate::split::Backup::len).sum::<u64>()
+    }
+
+    /// Every stretch of positions and the file holding it.
+    fn segs(&self) -> Vec<crate::split::Seg> {
+        let mut v = Vec::new();
+        if self.file.is_some() {
+            v.push(crate::split::Seg { path: self.path.clone(), base: 0, len: self.header.end });
+        }
+        for b in &self.split {
+            v.extend(b.segs.iter().cloned());
+        }
+        v
+    }
+
+    /// Whether `len` stored bytes at `pos` are inside a committed file.
+    fn holds(&self, pos: u64, len: u64) -> std::result::Result<(), String> {
+        let id = crate::split::id_of(pos);
+        let (start, end) = if id == 0 {
+            if self.file.is_none() {
+                return Err("points into a backup file that is not there".into());
+            }
+            (DATA_START, self.header.end)
+        } else {
+            match self.split.iter().find(|b| b.id == id) {
+                Some(b) => (crate::split::base(id) + crate::split::HEAD, crate::split::base(id) + b.len()),
+                None => return Err(crate::split::missing_at(pos).to_string()),
+            }
+        };
+        if pos < start || pos + len > end {
+            return Err("points outside the file".into());
+        }
+        Ok(())
+    }
+
+    fn read(&self, pos: u64, len: u64) -> Result<Vec<u8>> {
+        let id = crate::split::id_of(pos);
+        if id == 0 {
+            let f = self.file.as_ref().ok_or_else(|| crate::split::missing_at(pos))?;
+            return read_at(f, &self.path, pos, len);
+        }
+        let b = self.split.iter().find(|b| b.id == id).ok_or_else(|| crate::split::missing_at(pos))?;
+        crate::split::Files::new(b.segs.clone()).read_at(pos, len)
     }
 
     /// The block map of the primary part of version `id`, sorted by offset.
@@ -580,17 +901,14 @@ impl Archive {
         if p.blocks == 0 && p.map_len == 0 {
             return Ok(Vec::new());
         }
-        let obj = read_at(&self.file, &self.path, p.map_pos, p.map_len).map_err(|e| e.to_string())?;
+        let obj = self.read(p.map_pos, p.map_len).map_err(|e| e.to_string())?;
         let raw = object::decode(&obj).map_err(|e| format!("{} map: {e}", p.name()))?;
         if raw.len() % ENTRY != 0 || (raw.len() / ENTRY) as u64 != p.blocks {
             return Err(format!("{} map has the wrong size", p.name()));
         }
         let blocks: Vec<Block> = raw.as_chunks::<ENTRY>().0.iter().map(|c| Block::decode(c)).collect();
-        if blocks
-            .iter()
-            .any(|b| b.pos < DATA_START || b.pos + u64::from(b.stored) > self.header.end)
-        {
-            return Err(format!("{} map points outside the file", p.name()));
+        for b in &blocks {
+            self.holds(b.pos, u64::from(b.stored)).map_err(|e| format!("{} map {e}", p.name()))?;
         }
         Ok(blocks)
     }
@@ -605,15 +923,21 @@ impl Archive {
     pub fn part_reader(&self, id: u32, part: usize) -> Result<VersionReader> {
         let v = self.version(id)?.clone();
         let blocks = self.part_blocks(id, part)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .open(&self.path)
-            .ctx(&self.path)?;
+        let files = match &self.file {
+            Some(_) => {
+                let f = OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                    .open(&self.path)
+                    .ctx(&self.path)?;
+                crate::split::Files::with_open(self.segs(), f)
+            }
+            None => crate::split::Files::new(self.segs()),
+        };
         Ok(VersionReader {
             path: self.path.clone(),
             blocks,
-            file,
+            files,
             part: v.parts[part].clone(),
             index: part,
             version: v,
@@ -623,11 +947,23 @@ impl Archive {
     }
 
     fn need_writable(&self) -> Result<()> {
-        if self.writable {
-            Ok(())
-        } else {
+        if self.mode == Mode::Read {
             Err(Error::Invalid(format!("{} was opened read-only", self.path.display())))
+        } else {
+            Ok(())
         }
+    }
+
+    fn single_file(&self) -> Result<&File> {
+        self.file
+            .as_ref()
+            .ok_or_else(|| Error::Invalid(format!("{} is not there", self.path.display())))
+    }
+
+    /// The number the next version gets.
+    fn next_id(&self) -> u32 {
+        let after = self.versions.iter().map(|v| v.id + 1).max().unwrap_or(1);
+        after.max(self.catalog.next_id).max(1)
     }
 
     /// Back up a partition read from `reader` as a new version. With
@@ -659,10 +995,21 @@ impl Archive {
             Some(ns) => (ns / 1_000_000_000, ns),
             None => (now_secs(), now_ns()),
         };
-        let base = if full { None } else { self.latest().cloned() };
-        let start = self.append_start()?;
+        let id = self.next_id();
+        let base = if full || !self.can_add_incremental() { None } else { self.latest().cloned() };
+        let (start, out) = match self.mode {
+            Mode::Split(max) => {
+                self.clear_leftovers()?;
+                let p = crate::split::Pieces::create(&self.dir(), &self.stem, id, time, base.is_none(), max)?;
+                debug_assert_eq!(p.len(), crate::split::HEAD);
+                let out = BufWriter::with_capacity(IO_BUF, Sink::Pieces(p));
+                (crate::split::base(id) + crate::split::HEAD, Some(out))
+            }
+            _ => (self.append_start()?, None),
+        };
         Ok(NewVersion {
             archive: self,
+            id,
             compression,
             base,
             time,
@@ -672,6 +1019,8 @@ impl Archive {
             parts: Vec::new(),
             any_shared: false,
             first: None,
+            out,
+            needs: std::collections::BTreeSet::new(),
         })
     }
 
@@ -683,8 +1032,9 @@ impl Archive {
         let mut tail = Vec::with_capacity(extra.len() + cat.len());
         tail.extend_from_slice(extra);
         tail.extend_from_slice(&cat);
-        write_at(&self.file, &self.path, end, &tail)?;
-        self.file.sync_all().ctx(&self.path)?;
+        let file = self.single_file()?;
+        write_at(file, &self.path, end, &tail)?;
+        file.sync_all().ctx(&self.path)?;
         let header = Header {
             seq: self.header.seq + 1,
             catalog_pos: end + extra.len() as u64,
@@ -692,11 +1042,12 @@ impl Archive {
             end: end + tail.len() as u64,
         };
         let slot = (header.seq % 2) * SLOT;
-        write_at(&self.file, &self.path, slot, &header.encode())?;
-        self.file.sync_all().ctx(&self.path)?;
+        write_at(file, &self.path, slot, &header.encode())?;
+        file.sync_all().ctx(&self.path)?;
         self.header = header;
         self.catalog = catalog;
         self.fell_back = false;
+        self.relist();
         Ok(())
     }
 
@@ -704,11 +1055,12 @@ impl Archive {
     /// whatever an interrupted backup left past it; after a fallback to the
     /// older header, the end of the file, so nothing is cut off.
     fn append_start(&mut self) -> Result<u64> {
+        let file = self.single_file()?;
         if self.fell_back {
-            return self.file.metadata().ctx(&self.path).map(|m| m.len());
+            return file.metadata().ctx(&self.path).map(|m| m.len());
         }
         let end = self.header.end;
-        self.file.set_len(end).ctx(&self.path)?;
+        file.set_len(end).ctx(&self.path)?;
         Ok(end)
     }
 
@@ -717,25 +1069,48 @@ impl Archive {
         self.commit(end, &[], catalog)
     }
 
-    /// Drop versions. Their space is reused only after [`Archive::compact`].
+    /// Drop versions. In the single file their space is reused only after
+    /// [`Archive::compact`]; a split backup's files are deleted. A split
+    /// backup that a version not dropped needs can't be dropped.
     pub fn forget(&mut self, ids: &[u32]) -> Result<usize> {
         self.need_writable()?;
+        for b in self.split.iter().filter(|b| ids.contains(&b.id)) {
+            if let Some(v) = self.versions.iter().find(|v| !ids.contains(&v.id) && v.needs.contains(&b.id)) {
+                return Err(Error::Invalid(format!(
+                    "backup {} is needed by backup {}: delete that one too",
+                    b.id, v.id
+                )));
+            }
+        }
+        let before = self.versions.len();
         let mut catalog = self.catalog.clone();
         catalog.versions.retain(|v| !ids.contains(&v.id));
-        let n = self.catalog.versions.len() - catalog.versions.len();
-        if n > 0 {
+        if catalog.versions.len() != self.catalog.versions.len() {
             self.commit_catalog(catalog)?;
         }
-        Ok(n)
+        // Newest first: none of these is needed by a version kept.
+        let mut gone: Vec<crate::split::Backup> = Vec::new();
+        for b in self.split.iter().filter(|b| ids.contains(&b.id)).rev() {
+            crate::split::delete(b)?;
+            gone.push(b.clone());
+        }
+        self.split.retain(|b| !gone.iter().any(|g| g.id == b.id));
+        self.relist();
+        // A single file left with nothing in it, next to split backups.
+        if matches!(self.mode, Mode::Split(_)) && self.file.is_some() && self.catalog.versions.is_empty() && !self.fell_back {
+            self.file = None;
+            fs::remove_file(&self.path).ctx(&self.path)?;
+        }
+        Ok(before - self.versions.len())
     }
 
-    /// Drop the versions `policy` doesn't keep. Returns how many went.
+    /// Drop the versions `policy` doesn't keep, and none a kept one needs.
+    /// Returns how many went.
     pub fn apply_retention(&mut self, policy: &crate::forget::Policy) -> Result<usize> {
         if policy.is_empty() {
             return Ok(0);
         }
         let as_snaps: Vec<(String, crate::snapshot::Snapshot)> = self
-            .catalog
             .versions
             .iter()
             .map(|v| {
@@ -761,16 +1136,34 @@ impl Archive {
                 )
             })
             .collect();
-        let drop: Vec<u32> = crate::forget::plan(&as_snaps, policy)
+        let mut drop: Vec<u32> = crate::forget::plan(&as_snaps, policy)
             .into_iter()
             .filter(|d| !d.keep())
             .filter_map(|d| d.id.parse().ok())
             .collect();
+        // Keep what the kept ones need, and what those need.
+        let mut need: Vec<u32> = self
+            .versions
+            .iter()
+            .filter(|v| !drop.contains(&v.id))
+            .flat_map(|v| v.needs.iter().copied())
+            .collect();
+        while let Some(n) = need.pop() {
+            if let Some(i) = drop.iter().position(|d| *d == n) {
+                drop.remove(i);
+                if let Some(v) = self.versions.iter().find(|v| v.id == n) {
+                    need.extend(v.needs.iter().copied());
+                }
+            }
+        }
         self.forget(&drop)
     }
 
-    /// Bytes in the file that no version uses any more.
+    /// Bytes in the single file that no version uses any more.
     pub fn unused_bytes(&self) -> Result<u64> {
+        if self.file.is_none() {
+            return Ok(0);
+        }
         let mut used: HashSet<u64> = HashSet::new();
         let mut live = 0u64;
         for v in &self.catalog.versions {
@@ -787,10 +1180,25 @@ impl Archive {
         Ok((self.header.end - DATA_START).saturating_sub(live))
     }
 
-    /// Rewrite the file without the space dropped versions left. Writes a
-    /// new file next to it, then swaps them. Returns the bytes freed.
+    /// Open again the way it was opened.
+    fn reopen(&mut self) -> Result<Archive> {
+        self.file = None;
+        self.lock = None;
+        match self.mode {
+            Mode::Split(max) => Archive::open_for_split_backup(&self.path, max),
+            Mode::Single => Archive::open_for_backup(&self.path),
+            Mode::Read => Archive::open(&self.path),
+        }
+    }
+
+    /// Rewrite the single file without the space dropped versions left.
+    /// Writes a new file next to it, then swaps them. Returns the bytes
+    /// freed.
     pub fn compact(&mut self, progress: &mut dyn FnMut(u64, u64)) -> Result<u64> {
         self.need_writable()?;
+        if self.file.is_none() {
+            return Ok(0);
+        }
         let old_size = self.header.end;
         let tmp = self.path.with_extension("btu-compacting");
         let _ = fs::remove_file(&tmp);
@@ -822,7 +1230,7 @@ impl Archive {
                         let at = match moved.get(&b.pos) {
                             Some(&p) => p,
                             None => {
-                                let obj = read_at(&self.file, &self.path, b.pos, u64::from(b.stored))?;
+                                let obj = self.read(b.pos, u64::from(b.stored))?;
                                 w.write_all(&obj).ctx(&tmp)?;
                                 moved.insert(b.pos, pos);
                                 pos += obj.len() as u64;
@@ -872,29 +1280,42 @@ impl Archive {
             return Err(e);
         }
         // Swap: the open handle must go first.
-        let placeholder = File::open(&tmp).ctx(&tmp)?;
-        let old = std::mem::replace(&mut self.file, placeholder);
-        drop(old);
+        let lock = self.lock.take();
+        self.file = None;
         if let Err(e) = fs::rename(&tmp, &self.path) {
             let e = Error::io(&self.path, e);
             let _ = fs::remove_file(&tmp);
-            *self = Archive::open_for_backup(&self.path)?;
+            drop(lock);
+            *self = self.reopen()?;
             return Err(e);
         }
-        *self = Archive::open_for_backup(&self.path)?;
+        drop(lock);
+        *self = self.reopen()?;
         Ok(old_size.saturating_sub(self.header.end))
     }
 
     /// Check the archive. Quick: every version's map reads and points
-    /// inside the file. Full: also read and re-hash every block.
+    /// inside the files, and every split backup a version needs is there.
+    /// Full: also read and re-hash every block.
     pub fn verify(&self, full: bool, progress: &mut dyn FnMut(u64, u64)) -> Result<VerifyReport> {
         let mut r = VerifyReport {
-            versions: self.catalog.versions.len(),
+            versions: self.versions.len(),
             full,
             ..Default::default()
         };
+        r.problems.extend(self.split_problems.iter().cloned());
         let mut unique: HashMap<u64, Block> = HashMap::new();
-        for v in &self.catalog.versions {
+        for v in &self.versions {
+            let gone = self.missing_needs(v);
+            if !gone.is_empty() {
+                let list: Vec<String> = gone.iter().map(u32::to_string).collect();
+                r.problems.push(format!(
+                    "version {}: the files of backup {} it needs are missing",
+                    v.id,
+                    list.join(", ")
+                ));
+                continue;
+            }
             for i in 0..v.parts.len() {
                 match self.part_blocks(v.id, i) {
                     Ok(m) => {
@@ -910,7 +1331,7 @@ impl Archive {
         if full {
             let mut list: Vec<Block> = unique.into_values().collect();
             list.sort_by_key(|b| b.pos);
-            let bad = check_stored(&self.path, &list, progress)?;
+            let bad = check_stored(&self.segs(), &list, progress)?;
             r.damaged = bad.len() as u64;
             for (b, e) in bad.iter().take(20) {
                 r.problems.push(format!("block at partition offset {:#x}: {e}", b.offset));
@@ -1022,7 +1443,7 @@ impl Archive {
         }
         // A version shares blocks only with the one that was latest when
         // it began: the one before it.
-        let before = self.catalog.versions.iter().take_while(|p| p.id != id).last();
+        let before = self.versions.iter().take_while(|p| p.id != id).last();
         if let Some(p) = before.filter(|_| only_new && !v.full) {
             for i in 0..p.parts.len() {
                 for b in self.part_blocks(p.id, i)? {
@@ -1032,7 +1453,7 @@ impl Archive {
         }
         let mut list: Vec<Block> = unique.into_values().collect();
         list.sort_by_key(|b| b.pos);
-        let bad = check_stored(&self.path, &list, progress)?;
+        let bad = check_stored(&self.segs(), &list, progress)?;
         Ok(CompareReport {
             blocks: list.len() as u64,
             bytes: list.iter().map(|b| u64::from(b.stored)).sum(),
@@ -1061,11 +1482,12 @@ fn workers() -> usize {
 /// Returns the blocks that failed, by partition offset. `progress` gets
 /// blocks checked and the total.
 fn check_stored(
-    path: &Path,
+    segs: &[crate::split::Seg],
     list: &[Block],
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Vec<(Block, String)>> {
-    let mut src = Uncached::open(path)?;
+    let mut files = crate::split::Files::new(segs.to_vec());
+    let mut src: Option<(usize, Uncached)> = None;
     let total = list.len() as u64;
     let n = workers();
     let (tx, rx) = sync_channel::<(Block, Option<Vec<u8>>)>(n * 8);
@@ -1086,17 +1508,42 @@ fn check_stored(
         }
         let mut i = 0;
         'read: while i < list.len() {
-            let start = list[i].pos & !(SECTOR - 1);
+            let b = list[i];
+            let end_of = |b: &Block| b.pos + u64::from(b.stored);
+            let Some(si) = files.find(b.pos) else {
+                if tx.send((b, None)).is_err() {
+                    break 'read;
+                }
+                i += 1;
+                continue;
+            };
+            let seg = &segs[si];
+            let seg_end = seg.base + seg.len;
+            // Across two pieces: read it the plain way.
+            if end_of(&b) > seg_end {
+                if tx.send((b, files.read_at(b.pos, u64::from(b.stored)).ok())).is_err() {
+                    break 'read;
+                }
+                i += 1;
+                continue;
+            }
+            let start = (b.pos - seg.base) & !(SECTOR - 1);
             // Take in the following blocks while they fit in one read.
             let mut j = i + 1;
-            while j < list.len() && list[j].pos + u64::from(list[j].stored) - start <= WINDOW as u64 {
+            while j < list.len() && end_of(&list[j]) <= seg_end && end_of(&list[j]) - seg.base - start <= WINDOW as u64 {
                 j += 1;
             }
-            let end = list[j - 1].pos + u64::from(list[j - 1].stored);
-            let got = src.read(start, end - start);
+            let end = end_of(&list[j - 1]) - seg.base;
+            if src.as_ref().is_none_or(|(k, _)| *k != si) {
+                src = Uncached::open(&seg.path).ok().map(|u| (si, u));
+            }
+            let got = match src.as_mut() {
+                Some((_, u)) => u.read(start, end - start).map(<[u8]>::to_vec).ok(),
+                None => None,
+            };
             for b in &list[i..j] {
-                let obj = got.as_ref().ok().and_then(|buf| {
-                    let at = (b.pos - start) as usize;
+                let obj = got.as_ref().and_then(|buf| {
+                    let at = (b.pos - seg.base - start) as usize;
                     buf.get(at..at + b.stored as usize).map(<[u8]>::to_vec)
                 });
                 if tx.send((*b, obj)).is_err() {
@@ -1285,7 +1732,7 @@ impl VerifyReport {
 /// zeroes.
 pub struct VersionReader {
     path: PathBuf,
-    file: File,
+    files: crate::split::Files,
     pub version: Version,
     /// The part being read, and its index in `version.parts`.
     pub part: Part,
@@ -1303,7 +1750,7 @@ impl VersionReader {
     fn load(&mut self, i: usize) -> Result<&[u8]> {
         if self.cached.as_ref().is_none_or(|(c, _)| *c != i) {
             let b = self.blocks[i];
-            let obj = read_at(&self.file, &self.path, b.pos, u64::from(b.stored))?;
+            let obj = self.files.read_at(b.pos, u64::from(b.stored))?;
             let data = check_block(true, &obj, &b).map_err(|e| {
                 bad(&self.path, format!("block at partition offset {:#x}: {e}", b.offset))
             })?;
@@ -1402,6 +1849,7 @@ impl BlockSource for VersionReader {
 /// Dropped unfinished, it leaves the archive as it was.
 pub struct NewVersion<'a> {
     archive: &'a mut Archive,
+    id: u32,
     compression: Compression,
     base: Option<Version>,
     time: u64,
@@ -1412,6 +1860,31 @@ pub struct NewVersion<'a> {
     any_shared: bool,
     /// The first part's options (block size, ignore rules); errors of all.
     first: Option<ImageOptions>,
+    /// Split layout: the new backup's file, being written.
+    out: Option<BufWriter<Sink>>,
+    /// Split layout: backups whose files the blocks so far are in.
+    needs: std::collections::BTreeSet<u32>,
+}
+
+/// Where a backup's blocks go: the single file, or a split backup's pieces.
+enum Sink {
+    File(File),
+    Pieces(crate::split::Pieces),
+}
+
+impl Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Sink::File(f) => f.write(buf),
+            Sink::Pieces(p) => p.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Sink::File(f) => f.flush(),
+            Sink::Pieces(p) => p.flush(),
+        }
+    }
 }
 
 impl NewVersion<'_> {
@@ -1460,19 +1933,38 @@ impl NewVersion<'_> {
         let start = self.pos;
         let mut opts = opts.clone();
         opts.block_size = block_size;
-        let mut w = Writer::start(&a.file, &a.path, start, self.compression, prev)?;
+        let out = match self.out.take() {
+            Some(o) => o,
+            None => {
+                let mut own = a.single_file()?.try_clone().ctx(&a.path)?;
+                own.seek(SeekFrom::Start(start)).ctx(&a.path)?;
+                BufWriter::with_capacity(IO_BUF, Sink::File(own))
+            }
+        };
+        let split = matches!(out.get_ref(), Sink::Pieces(_));
+        let mut w = Writer::start(out, &a.path, start, self.compression, prev)?;
         scan_blocks(reader, bitmap, &excluded, &opts, &mut stats, progress, &mut |offset, data| {
             w.push(offset, data.to_vec())?;
             Ok(w.written())
         })?;
-        let (blocks, new_blocks, mut end) = w.finish()?;
+        let (blocks, new_blocks, mut end, mut out) = w.finish()?;
+        for b in &blocks {
+            let id = crate::split::id_of(b.pos);
+            if id != self.id && id != 0 {
+                self.needs.insert(id);
+            }
+        }
         if !blocks.is_empty() {
             let mut map = Vec::with_capacity(blocks.len() * ENTRY);
             for b in &blocks {
                 b.encode(&mut map);
             }
             let map = object::encode(&map, Compression::Fast);
-            write_at(&a.file, &a.path, end, &map)?;
+            if split {
+                out.write_all(&map).ctx(&a.path)?;
+            } else {
+                write_at(a.single_file()?, &a.path, end, &map)?;
+            }
             part.map_pos = end;
             part.map_len = map.len() as u64;
             end += map.len() as u64;
@@ -1486,6 +1978,9 @@ impl NewVersion<'_> {
         part.data_bytes = blocks.iter().map(|b| u64::from(b.length)).sum();
         part.new_blocks = new_blocks;
         part.zeros = std::mem::take(&mut stats.zeros);
+        if split {
+            self.out = Some(out);
+        }
         self.pos = end;
         stats.bytes_stored = end - start;
         self.parts.push(part);
@@ -1511,7 +2006,7 @@ impl NewVersion<'_> {
         let (map_pos, map_len) = if parts.len() == 1 { (parts[0].map_pos, parts[0].map_len) } else { (0, 0) };
         let a = self.archive;
         let mut version = Version {
-            id: a.catalog.next_id,
+            id: self.id,
             full: !self.any_shared,
             time: self.time,
             time_ns: self.time_ns,
@@ -1535,12 +2030,27 @@ impl NewVersion<'_> {
             errors: first.errors.clone(),
             parts,
             disks,
+            needs: self.needs.iter().copied().collect(),
             map_pos,
             map_len,
         };
         version.added_bytes = self.pos - self.start;
+        if let Some(mut out) = self.out {
+            // Split layout: the version goes at the end of its own file.
+            let obj = crate::split::version_object(&version);
+            let json_pos = self.pos - crate::split::base(self.id);
+            out.write_all(&obj).ctx(&a.path)?;
+            let Sink::Pieces(pieces) = out.into_inner().map_err(|e| Error::io(&a.path, e.into_error()))? else {
+                unreachable!("a split backup writes pieces")
+            };
+            debug_assert_eq!(pieces.len(), json_pos + obj.len() as u64);
+            let (_, segs) = pieces.commit(self.id, json_pos, obj.len() as u64)?;
+            a.split.push(crate::split::Backup { id: self.id, segs, version: version.clone() });
+            a.relist();
+            return Ok(version);
+        }
         let mut catalog = a.catalog.clone();
-        catalog.next_id += 1;
+        catalog.next_id = self.id + 1;
         catalog.versions.push(version.clone());
         a.commit(self.pos, &[], catalog)?;
         Ok(version)
@@ -1566,7 +2076,7 @@ impl Packed {
     }
 }
 
-type Written = Result<(Vec<Block>, u64, u64)>;
+type Written = Result<(Vec<Block>, u64, u64, BufWriter<Sink>)>;
 
 /// Hashes blocks on every core, compresses the ones that changed, and
 /// appends them in order.
@@ -1580,15 +2090,12 @@ struct Writer {
 
 impl Writer {
     fn start(
-        file: &File,
+        out: BufWriter<Sink>,
         path: &Path,
         start: u64,
         compression: Compression,
         prev: HashMap<u64, Block>,
     ) -> Result<Writer> {
-        let mut own = file.try_clone().ctx(path)?;
-        own.seek(SeekFrom::Start(start)).ctx(path)?;
-        let out = BufWriter::with_capacity(IO_BUF, own);
         let n = workers();
         let (tx, rx) = sync_channel::<Work>(n * 2);
         let (done_tx, done_rx) = sync_channel::<Packed>(n * 4);
@@ -1692,7 +2199,7 @@ fn pack(rx: &Mutex<Receiver<Work>>, done: &SyncSender<Packed>, prev: &HashMap<u6
 }
 
 fn write_in_order(
-    mut out: BufWriter<File>,
+    mut out: BufWriter<Sink>,
     path: &Path,
     start: u64,
     rx: Receiver<Packed>,
@@ -1729,7 +2236,7 @@ fn write_in_order(
         return Err(Error::Invalid("blocks went missing while writing the backup".into()));
     }
     out.flush().ctx(path)?;
-    Ok((blocks, new_blocks, pos))
+    Ok((blocks, new_blocks, pos, out))
 }
 
 #[cfg(test)]
@@ -1936,6 +2443,273 @@ mod tests {
         assert_eq!(v.id, 2);
         assert_eq!(read_all(&a, 2), d2);
         assert_eq!(fs::metadata(&p).unwrap().len(), a.file_bytes());
+    }
+
+    #[test]
+    fn discard_unfinished_cuts_back_to_the_last_backup() {
+        let t = TempDir::new("discard");
+        let p = t.0.join("C.btu");
+        let mut a = Archive::open_for_backup(&p).unwrap();
+        let d1 = disk(8);
+        backup(&mut a, &d1, false);
+        let committed = a.file_bytes();
+        let mut d2 = d1.clone();
+        d2.iter_mut().step_by(97).for_each(|b| *b ^= 0x55);
+        let o = opts(d2.len() as u64);
+        let mut r = Failing(Cursor::new(d2), 5 * u64::from(BS));
+        assert!(a.backup(&mut r, None, &[], &o, Compression::Fast, false, &mut |_| {}).is_err());
+        let len = fs::metadata(&p).unwrap().len();
+        assert!(len > committed);
+        assert_eq!(a.leftover_bytes(), len - committed);
+        drop(a);
+
+        assert_eq!(Archive::discard_unfinished(&p).unwrap(), (len - committed, false));
+        assert_eq!(fs::metadata(&p).unwrap().len(), committed);
+        let a = Archive::open(&p).unwrap();
+        assert_eq!(a.versions().len(), 1);
+        assert_eq!(read_all(&a, 1), d1);
+        assert_eq!(a.leftover_bytes(), 0);
+        drop(a);
+        // Nothing left to cut: nothing changes.
+        assert_eq!(Archive::discard_unfinished(&p).unwrap(), (0, false));
+        assert_eq!(fs::metadata(&p).unwrap().len(), committed);
+    }
+
+    #[test]
+    fn discard_unfinished_deletes_a_file_with_no_backups() {
+        let t = TempDir::new("discard-first");
+        let p = t.0.join("C.btu");
+        let mut a = Archive::open_for_backup(&p).unwrap();
+        let d = disk(8);
+        let o = opts(d.len() as u64);
+        let mut r = Failing(Cursor::new(d), 5 * u64::from(BS));
+        assert!(a.backup(&mut r, None, &[], &o, Compression::Fast, false, &mut |_| {}).is_err());
+        let len = fs::metadata(&p).unwrap().len();
+        assert!(len > DATA_START);
+        // Still open by a backup: refused, untouched.
+        assert!(matches!(Archive::discard_unfinished(&p), Err(Error::Invalid(_))));
+        drop(a);
+        assert_eq!(Archive::discard_unfinished(&p).unwrap(), (len, true));
+        assert!(!p.exists());
+        // Gone already: nothing to do.
+        assert_eq!(Archive::discard_unfinished(&p).unwrap(), (0, false));
+        // Created, stopped before its header was written.
+        fs::write(&p, b"").unwrap();
+        assert_eq!(Archive::discard_unfinished(&p).unwrap(), (0, true));
+        assert!(!p.exists());
+        // Not a backup file: an error, and kept.
+        fs::write(&p, b"something else").unwrap();
+        assert!(Archive::discard_unfinished(&p).is_err());
+        assert!(p.exists());
+    }
+
+    fn changed(d: &[u8], step: usize) -> Vec<u8> {
+        let mut d = d.to_vec();
+        d.iter_mut().step_by(step).for_each(|b| *b ^= 0x5A);
+        d
+    }
+
+    /// File names in `dir`, but the lock a writer holds.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.ends_with(".lock"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn split_backups_each_get_their_own_files() {
+        let t = TempDir::new("split");
+        let p = t.0.join("C.btu");
+        let d1 = disk(16);
+        let d2 = changed(&d1, 200_003);
+        let d3 = changed(&d2, 310_007);
+        let mut a = Archive::open_for_split_backup(&p, 5_000).unwrap();
+        let (v1, _) = backup(&mut a, &d1, false);
+        let (v2, _) = backup(&mut a, &d2, false);
+        let (v3, _) = backup(&mut a, &d3, false);
+        assert_eq!((v1.id, v2.id, v3.id), (1, 2, 3));
+        assert!(v1.full && !v2.full && !v3.full);
+        assert!(v1.needs.is_empty());
+        assert_eq!(v2.needs, vec![1]);
+        assert!(v3.needs.contains(&1));
+        assert!(a.files_of(1).len() > 1, "split into pieces: {:?}", names(&t.0));
+        drop(a);
+
+        let files = names(&t.0);
+        assert!(!p.exists(), "no single file");
+        assert!(!t.0.join("C.btu.lock").exists(), "the lock goes with the writer");
+        assert!(files.iter().all(|n| !n.ends_with(".partial") && !n.ends_with(".lock")), "{files:?}");
+        assert!(files.iter().any(|n| n.starts_with("C-00001-") && n.ends_with("-full.btu")));
+        assert!(files.iter().any(|n| n.starts_with("C-00002-") && n.ends_with("-incr.btu")));
+
+        // Opened by where the single file would be, or by any backup's file.
+        let first = t.0.join(files.iter().find(|n| n.starts_with("C-00003-")).unwrap());
+        for open_by in [&p, &first] {
+            let a = Archive::open(open_by).unwrap();
+            assert_eq!(a.path(), p.as_path());
+            assert_eq!(a.versions().len(), 3);
+            assert_eq!(read_all(&a, 1), d1);
+            assert_eq!(read_all(&a, 2), d2);
+            assert_eq!(read_all(&a, 3), d3);
+            let r = a.verify(true, &mut |_, _| {}).unwrap();
+            assert!(r.ok(), "{:?}", r.problems);
+            assert!(a.reread_version(3, true, &mut |_, _| {}).unwrap().ok());
+        }
+    }
+
+    #[test]
+    fn a_stopped_split_backup_leaves_nothing() {
+        let t = TempDir::new("split-stop");
+        let p = t.0.join("C.btu");
+        let d1 = disk(16);
+        let mut a = Archive::open_for_split_backup(&p, 0).unwrap();
+        backup(&mut a, &d1, false);
+        let before = names(&t.0);
+        let d2 = changed(&d1, 170_001);
+        let o = opts(d2.len() as u64);
+        let mut r = Failing(Cursor::new(d2.clone()), 9 * u64::from(BS));
+        assert!(a.backup(&mut r, None, &[], &o, Compression::Fast, true, &mut |_| {}).is_err());
+        assert_eq!(a.versions().len(), 1);
+        assert_eq!(a.leftover_bytes(), 0);
+        drop(a);
+        assert_eq!(names(&t.0), before);
+
+        // Killed: what it left is found, reported and removed.
+        let stray = t.0.join("C-00002-20261205-120000-incr.btu.partial");
+        fs::write(&stray, vec![1u8; 5000]).unwrap();
+        let orphan = t.0.join("C-00009-20261205-120000-incr.btu.002");
+        fs::write(&orphan, vec![1u8; 700]).unwrap();
+        let mut a = Archive::open_for_split_backup(&p, 0).unwrap();
+        assert_eq!(a.leftover_bytes(), 5700);
+        // Another backup is writing: refused.
+        assert!(matches!(Archive::discard_unfinished(&p), Err(Error::Invalid(_))));
+        backup(&mut a, &d2, false);
+        assert!(!stray.exists() && !orphan.exists());
+        drop(a);
+        fs::write(&stray, vec![1u8; 5000]).unwrap();
+        assert_eq!(Archive::discard_unfinished(&p).unwrap(), (5000, false));
+        assert!(!stray.exists());
+        let a = Archive::open(&p).unwrap();
+        assert_eq!(read_all(&a, 2), d2);
+    }
+
+    #[test]
+    fn split_retention_drops_whole_chains() {
+        let t = TempDir::new("split-keep");
+        let p = t.0.join("C.btu");
+        let mut a = Archive::open_for_split_backup(&p, 0).unwrap();
+        let mut d = disk(16);
+        // Full, incr, incr, full, incr.
+        for (i, full) in [true, false, false, true, false].into_iter().enumerate() {
+            d = changed(&d, 150_001 + i * 9973);
+            backup(&mut a, &d, full);
+        }
+        assert_eq!(a.versions().iter().map(|v| v.full).collect::<Vec<_>>(), [true, false, false, true, false]);
+        // A version another needs can't go alone.
+        assert!(matches!(a.forget(&[4]), Err(Error::Invalid(_))));
+        assert_eq!(a.versions().len(), 5);
+
+        let keep_last = |n| crate::forget::Policy { last: n, ..Default::default() };
+        // Keeping the newest keeps the full it needs; the older chain goes.
+        assert_eq!(a.apply_retention(&keep_last(1)).unwrap(), 3);
+        assert_eq!(a.versions().iter().map(|v| v.id).collect::<Vec<_>>(), [4, 5]);
+        assert!(names(&t.0).iter().all(|n| !n.starts_with("C-00001") && !n.starts_with("C-00002") && !n.starts_with("C-00003")));
+        drop(a);
+        let a = Archive::open(&p).unwrap();
+        assert_eq!(read_all(&a, 5), d);
+        assert!(a.verify(true, &mut |_, _| {}).unwrap().ok());
+    }
+
+    #[test]
+    fn a_missing_file_breaks_only_what_needs_it() {
+        let t = TempDir::new("split-missing");
+        let p = t.0.join("C.btu");
+        let mut a = Archive::open_for_split_backup(&p, 0).unwrap();
+        let d1 = disk(16);
+        let d2 = changed(&d1, 250_001);
+        backup(&mut a, &d1, false);
+        backup(&mut a, &d2, false);
+        backup(&mut a, &d2, true);
+        drop(a);
+        let one = a_file(&t.0, "C-00001-");
+        fs::remove_file(&one).unwrap();
+        let mut a = Archive::open_for_split_backup(&p, 0).unwrap();
+        assert_eq!(a.versions().iter().map(|v| v.id).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(a.missing_needs(a.version(2).unwrap()), vec![1]);
+        assert_eq!(read_all(&a, 3), d2);
+        let r = a.verify(false, &mut |_, _| {}).unwrap();
+        assert!(!r.ok() && r.problems[0].contains("backup 1"), "{:?}", r.problems);
+        assert!(a.reader(2).is_err());
+        // The latest is fine: the next can be incremental on it.
+        assert!(a.can_add_incremental());
+        let (v4, _) = backup(&mut a, &d1, false);
+        assert_eq!(v4.needs, vec![3]);
+    }
+
+    fn a_file(dir: &Path, prefix: &str) -> PathBuf {
+        dir.join(names(dir).into_iter().find(|n| n.starts_with(prefix)).unwrap())
+    }
+
+    #[test]
+    fn a_job_moving_to_split_keeps_its_single_file_backups() {
+        let t = TempDir::new("split-mixed");
+        let p = t.0.join("C.btu");
+        let d1 = disk(16);
+        let d2 = changed(&d1, 180_001);
+        let mut a = Archive::open_for_backup(&p).unwrap();
+        backup(&mut a, &d1, false);
+        backup(&mut a, &d1, false);
+        drop(a);
+
+        let mut a = Archive::open_for_split_backup(&p, 0).unwrap();
+        assert!(!a.can_add_incremental(), "the first split backup is full");
+        let (v3, _) = backup(&mut a, &d2, false);
+        assert_eq!(v3.id, 3);
+        assert!(v3.full && v3.needs.is_empty());
+        assert_eq!(a.versions().len(), 3);
+        assert!(!a.is_split(1) && a.is_split(3));
+        assert_eq!(read_all(&a, 1), d1);
+        assert_eq!(read_all(&a, 3), d2);
+        let (v4, _) = backup(&mut a, &d2, false);
+        assert_eq!(v4.needs, vec![3]);
+        // Retention takes the single file's backups too, and then the file.
+        assert_eq!(a.apply_retention(&crate::forget::Policy { last: 2, ..Default::default() }).unwrap(), 2);
+        assert!(!p.exists());
+        drop(a);
+        let a = Archive::open(&p).unwrap();
+        assert_eq!(a.versions().iter().map(|v| v.id).collect::<Vec<_>>(), [3, 4]);
+        assert!(a.verify(true, &mut |_, _| {}).unwrap().ok());
+
+        // And back to the single file: numbers keep going.
+        let mut a = Archive::open_for_backup(&p).unwrap();
+        let (v5, _) = backup(&mut a, &d1, false);
+        assert_eq!(v5.id, 5);
+        assert!(v5.full, "nothing in the single file to share with");
+        assert_eq!(read_all(&a, 4), d2);
+        assert_eq!(read_all(&a, 5), d1);
+    }
+
+    #[test]
+    fn a_stopped_single_file_backup_in_a_split_job_is_removed() {
+        let t = TempDir::new("split-stale");
+        let p = t.0.join("C.btu");
+        let mut a = Archive::open_for_backup(&p).unwrap();
+        let d = disk(16);
+        let o = opts(d.len() as u64);
+        let mut r = Failing(Cursor::new(d.clone()), 5 * u64::from(BS));
+        assert!(a.backup(&mut r, None, &[], &o, Compression::Fast, false, &mut |_| {}).is_err());
+        drop(a);
+        let len = fs::metadata(&p).unwrap().len();
+        let mut a = Archive::open_for_split_backup(&p, 0).unwrap();
+        assert_eq!(a.leftover_bytes(), len);
+        backup(&mut a, &d, false);
+        assert!(!p.exists());
+        assert_eq!(a.versions().len(), 1);
     }
 
     #[test]

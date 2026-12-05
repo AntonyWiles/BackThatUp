@@ -1184,8 +1184,11 @@ fn partition_job_editor_options_exclusions_and_image_restore() {
     assert_eq!(ed["kind"], json!("partition"));
     assert_eq!(ed["kind_words"], json!("Partition"));
     assert_eq!(ed["vss"], json!("require"));
-    assert_eq!(ed["full_every"], json!(0));
+    // New jobs: one file per backup, a full one every 7 so old ones can go.
+    assert_eq!(ed["full_every"], json!(7));
     assert_eq!(ed["image_all_sectors"], json!(false));
+    assert_eq!(ed["split_files"], json!(true));
+    assert_eq!(ed["piece_mb"], json!(0));
     let excludes: Vec<String> = ed["exclude"]
         .as_array()
         .unwrap()
@@ -1205,6 +1208,7 @@ fn partition_job_editor_options_exclusions_and_image_restore() {
             "compression": "fast",
             "full_every": 5,
             "image_all_sectors": true,
+            "piece_mb": 2048,
             "verify": true,
             "full_verify_days": 14,
             "test_restore": 15,
@@ -1229,6 +1233,8 @@ fn partition_job_editor_options_exclusions_and_image_restore() {
     assert_eq!(saved["verify"], json!(true));
     assert_eq!(saved["full_verify_days"], json!(14));
     assert_eq!(saved["full_every"], json!(5));
+    assert_eq!(saved["split_files"], json!(true));
+    assert_eq!(saved["piece_mb"], json!(2048));
     // Partition backups are checked whole; no sample test restore.
     assert_eq!(saved.get("test_restore"), None);
     assert_eq!(saved["skip"], json!(["C:\\Games"]));
