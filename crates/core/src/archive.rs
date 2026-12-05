@@ -150,8 +150,10 @@ pub struct Part {
     /// Excluded files whose data was stored as zeroes (`/` between names):
     /// deleted from the volume after a restore. Empty in backups made
     /// before this was kept; nothing is deleted then.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub zeroed_files: Vec<String>,
+    /// Shared: a big volume can list a hundred thousand of them, and
+    /// versions and parts are cloned (one per reader, the GUI's copies).
+    #[serde(default, skip_serializing_if = "<[String]>::is_empty")]
+    pub zeroed_files: std::sync::Arc<Vec<String>>,
     #[serde(default)]
     map_pos: u64,
     #[serde(default)]
@@ -336,7 +338,7 @@ impl Version {
             new_blocks: self.new_blocks,
             zeros: Vec::new(),
             ignore: self.ignore.clone(),
-            zeroed_files: Vec::new(),
+            zeroed_files: Default::default(),
             map_pos: self.map_pos,
             map_len: self.map_len,
         });
@@ -1910,7 +1912,7 @@ impl NewVersion<'_> {
             vss: opts.vss,
             total_bytes: opts.total_bytes,
             ignore: if kind == PartKind::Volume { opts.ignore.clone() } else { Ignore::new() },
-            zeroed_files: if kind == PartKind::Volume { opts.excluded_paths.clone() } else { Vec::new() },
+            zeroed_files: if kind == PartKind::Volume { std::sync::Arc::new(opts.excluded_paths.clone()) } else { Default::default() },
             ..Default::default()
         };
         let base = self.base.as_ref().filter(|v| v.block_size == block_size).and_then(|v| {
@@ -2392,12 +2394,12 @@ mod tests {
         assert!(v.parts[1].ignore.excluded("pagefile.sys", false, 1));
         assert!(v.parts[2].ignore.is_empty());
         assert_eq!(v.ignore, c.ignore);
-        assert_eq!(v.parts[0].zeroed_files, Vec::<String>::new(), "gaps have no files");
-        assert_eq!(v.parts[1].zeroed_files, ["pagefile.sys"]);
+        assert!(v.parts[0].zeroed_files.is_empty(), "gaps have no files");
+        assert_eq!(*v.parts[1].zeroed_files, ["pagefile.sys"]);
         assert!(v.parts[2].zeroed_files.is_empty());
         drop(a);
         let a = Archive::open(&t.0.join("D.btu")).unwrap();
-        assert_eq!(a.version(v.id).unwrap().parts[1].zeroed_files, ["pagefile.sys"]);
+        assert_eq!(*a.version(v.id).unwrap().parts[1].zeroed_files, ["pagefile.sys"]);
     }
 
     struct Failing(Cursor<Vec<u8>>, u64);

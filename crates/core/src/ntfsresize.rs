@@ -762,7 +762,10 @@ pub fn shrink<R: Read + Seek>(
             return Err(no(format!("system file record {r} is missing")));
         }
     }
-    let original = kept.clone();
+    // What each record was, to patch only those that change. Hashes, not
+    // copies: a big volume can have a hundred thousand records to keep,
+    // and the recovery environment has little memory.
+    let original: HashMap<u64, blake3::Hash> = kept.iter().map(|(&r, b)| (r, blake3::hash(b))).collect();
 
     // Clean?
     {
@@ -788,6 +791,7 @@ pub fn shrink<R: Read + Seek>(
         }
         old_used = v[..old_clusters.div_ceil(8) as usize].iter().map(|b| u64::from(b.count_ones())).sum();
         v.resize(new_bm_len as usize, 0);
+        v.shrink_to_fit();
         v
     };
     // Bits past the end of the volume read as 0 for now; set at the end.
@@ -901,6 +905,7 @@ pub fn shrink<R: Read + Seek>(
         }
     }
     let old_used = old_used.saturating_sub(emptied);
+    std::mem::drop((dirs, cands));
 
     // Move what is past the new end into free space below it.
     let mut free = free_extents(&bm, n);
@@ -975,14 +980,16 @@ pub fn shrink<R: Read + Seek>(
     let mirr_b = fin(MFT_MIRR).expect("kept");
     let mirr_runs = stream_runs(mirr_b)?;
     let mirr_count = data_attr(mirr_b, "").map_or(0, |a| le64(mirr_b, a.off + 48)) / rs;
+    let bm_runs = stream_runs(fin(BITMAP).expect("kept"))?;
+    // The records become the patches: moved, not copied, where a record
+    // is in one piece (as it nearly always is).
     let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
-    for (&r, b) in &kept {
-        if original.get(&r) == Some(b) {
+    for (r, mut raw) in std::mem::take(&mut kept) {
+        if original.get(&r) == Some(&blake3::hash(&raw)) {
             continue;
         }
-        let mut raw = b.clone();
         refix(&mut raw);
-        let mut put = |runs: &[Run]| -> Result<()> {
+        let mut put = |runs: &[Run], raw: &[u8]| -> Result<()> {
             let mut at = 0usize;
             for (p, len) in pieces(runs, cs, r * rs, rs)? {
                 patches.push((p, raw[at..at + len as usize].to_vec()));
@@ -990,12 +997,15 @@ pub fn shrink<R: Read + Seek>(
             }
             Ok(())
         };
-        put(&new_mft)?;
         if r < mirr_count {
-            put(&mirr_runs)?;
+            put(&mirr_runs, &raw)?;
+        }
+        match pieces(&new_mft, cs, r * rs, rs)?.as_slice() {
+            &[(p, len)] if len == raw.len() as u64 => patches.push((p, raw)),
+            _ => put(&new_mft, &raw)?,
         }
     }
-    let bm_runs = stream_runs(fin(BITMAP).expect("kept"))?;
+    std::mem::drop(original);
     let mut bm_bytes = bm.clone();
     bm_bytes.resize((bm_clusters * cs) as usize, 0);
     let mut at = 0usize;

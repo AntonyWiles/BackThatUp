@@ -21,6 +21,9 @@ const VERSION: u8 = 1;
 const HEADER: usize = 6;
 const FLAG_ZSTD: u8 = 1 << 0;
 const KNOWN_FLAGS: u8 = FLAG_ZSTD;
+/// Sizes up to this are allocated up front as the frame says; past it (a
+/// damaged size, or something huge) the data is streamed instead.
+const MAX_OBJECT: u64 = 1 << 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -113,7 +116,19 @@ pub fn decode(obj: &[u8]) -> Result<Vec<u8>> {
     }
     let payload = &obj[HEADER..];
     if flags & FLAG_ZSTD != 0 {
-        zstd::decode_all(payload).map_err(|e| Error::Corrupt(format!("decompression failed: {e}")))
+        // Frames written by `encode` carry their size: unpack straight into
+        // a buffer of that size, with no stream buffers or regrowing.
+        let out = match zstd::zstd_safe::get_frame_content_size(payload) {
+            Ok(Some(n)) if n <= MAX_OBJECT => zstd::bulk::decompress(payload, n as usize),
+            _ => zstd::decode_all(payload),
+        };
+        out.map_err(|e| {
+            if e.to_string().contains("memory") {
+                Error::Invalid(format!("not enough memory to unpack the backup's data ({e})"))
+            } else {
+                Error::Corrupt(format!("decompression failed: {e}"))
+            }
+        })
     } else {
         Ok(payload.to_vec())
     }

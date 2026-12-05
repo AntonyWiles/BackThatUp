@@ -247,7 +247,7 @@ pub fn restore_to_new_partition(
             progress("growing the filesystem to fill the partition");
             partition::extend_filesystem(&vol).map_err(|e| e.to_string())?;
         }
-        let left = remove_zeroed(&vol, &[v.zeroed_files.clone(), stale].concat(), progress);
+        let left = remove_zeroed(&vol, &[v.zeroed_files.to_vec(), stale].concat(), progress);
         progress("assigning a drive letter");
         let letter = assign_letter(disk, made.number).unwrap_or_default();
         Ok(with_note(if letter.is_empty() { vol } else { letter }, left))
@@ -300,7 +300,7 @@ pub fn restore_over_partition(
         progress("growing the filesystem to fill the partition");
         partition::extend_filesystem(&root).map_err(|e| e.to_string())?;
     }
-    let left = remove_zeroed(&root, &[p.zeroed_files.clone(), stale].concat(), progress);
+    let left = remove_zeroed(&root, &[p.zeroed_files.to_vec(), stale].concat(), progress);
     Ok(with_note(root, left))
 }
 
@@ -452,7 +452,7 @@ fn after_disk(
     for pl in layout {
         let p = &v.parts[pl.part];
         let grow = pl.size > round_up(p.total_bytes) && btu_core::disk::can_resize(p);
-        let mut files = p.zeroed_files.clone();
+        let mut files = p.zeroed_files.to_vec();
         if let Some((_, s)) = stale.iter().find(|s| s.0 == pl.offset) {
             files.extend(s.iter().cloned());
         }

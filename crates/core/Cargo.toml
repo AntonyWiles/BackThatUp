@@ -9,7 +9,7 @@ publish.workspace = true
 blake3 = { version = "1.8.7", features = ["pure"] }
 fastcdc = "5.0.0"
 ntfs = "0.4"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",

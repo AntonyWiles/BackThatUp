@@ -1360,7 +1360,7 @@ mod tests {
         x.parts[2].unallocated_bytes = c - 600 * GIB;
         x.parts[2].excluded_bytes = 280 * GIB;
         assert!(fit_layout(&x, &disk, target, 512).unwrap_err().contains("at the least"));
-        x.parts[2].zeroed_files = vec!["Users/me/big.vhdx".into()];
+        x.parts[2].zeroed_files = vec!["Users/me/big.vhdx".into()].into();
         let l = fit_layout(&x, &disk, target, 512).unwrap();
         assert!(layout_unfit(&x, &disk, &l, target, 512).is_none());
         assert!(min_part_size(&x.parts[2]) < 330 * GIB);
