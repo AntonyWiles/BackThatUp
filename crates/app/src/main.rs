@@ -78,11 +78,13 @@ BACK UP:
                                     administrator rights
     backups <file.btu> [--version N]
                                     List the backups in a file, and what each holds
-    restore-disk <file.btu> <disk number | file.img> [--version N] [--disk ID] [--verify] --force
+    restore-disk <file.btu> <disk number | file.img> [--version N] [--disk ID] [--fit] [--verify] --force
                                     Put a whole disk back: partition table, boot code
                                     and every partition where they were (a disk at
-                                    least as large, or a new raw .img file); --verify
-                                    reads it all back and checks it afterwards
+                                    least as large, or a new raw .img file); --fit
+                                    shrinks or grows the NTFS partitions to fill the
+                                    disk (a smaller one too); --verify reads it all
+                                    back and checks it afterwards
     unmount <E:|file.btu|all>       Detach mounted backups
     mounts                          List mounted backups
     snapshots <repo>                List snapshots and when each source was last backed up
@@ -330,7 +332,7 @@ fn main() -> ExitCode {
         .and_then(|a| cmd_partition_backup(&a)),
         "disks" => cmd_disks(),
         "backups" => Args::parse(rest, &["--version"], &[]).and_then(|a| cmd_backups(&a)),
-        "restore-disk" => Args::parse(rest, &["--version", "--disk"], &["--force", "--verify"]).and_then(|a| cmd_restore_disk(&a)),
+        "restore-disk" => Args::parse(rest, &["--version", "--disk"], &["--force", "--verify", "--fit"]).and_then(|a| cmd_restore_disk(&a)),
         "mount" => Args::parse(rest, &["--version", "--part", "--trace"], &[]).and_then(|a| cmd_mount(&store, &a)),
         "mount-serve" => Args::parse(rest, &["--record", "--version", "--part", "--trace"], &[]).and_then(|a| {
             hide_own_console();
@@ -927,7 +929,7 @@ fn cmd_backups(a: &Args) -> Result<(), String> {
 }
 
 fn cmd_restore_disk(a: &Args) -> Result<(), String> {
-    let usage = "restore-disk <file.btu> <disk number | file.img> [--version N] [--disk ID] [--verify] --force";
+    let usage = "restore-disk <file.btu> <disk number | file.img> [--version N] [--disk ID] [--fit] [--verify] --force";
     let verify = a.flag("--verify");
     let p = a.positional(2, 0, usage)?;
     let file = PathBuf::from(&p[0]);
@@ -956,7 +958,8 @@ fn cmd_restore_disk(a: &Args) -> Result<(), String> {
             if !a.flag("--force") {
                 return Err(format!("this erases everything on disk {n}; add --force to go ahead"));
             }
-            btu_jobs::newpart::restore_whole_disk(&file, v.id, &disk.id, n, verify, &mut say)?
+            let layout = if a.flag("--fit") { btu_jobs::newpart::Layout::Fit } else { btu_jobs::newpart::Layout::Original };
+            btu_jobs::newpart::restore_whole_disk(&file, v.id, &disk.id, n, &layout, verify, &mut say)?
         }
         Err(_) => btu_jobs::newpart::restore_disk_to_image(&file, v.id, &disk.id, Path::new(&p[1]), verify, &mut say)?,
     };

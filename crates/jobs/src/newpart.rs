@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::Command;
 
 use btu_core::archive::{Archive, Part, Version};
+use btu_core::disk::Placement;
 use btu_core::partition::{self, RestoreImageStats};
 use serde::Deserialize;
 
@@ -138,28 +139,6 @@ fn create(disk: u32, size: u64, gpt_type: &str) -> Result<Made, String> {
     serde_json::from_str(&json).map_err(|e| format!("reading the new partition: {e} ({json})"))
 }
 
-/// Smallest and largest size Windows can resize the partition to.
-fn supported(disk: u32, part: u32) -> Result<(u64, u64), String> {
-    if !pe::cmdlets() {
-        return pe::supported(disk, part);
-    }
-    let out = powershell(&format!(
-        "$s = Get-PartitionSupportedSize -DiskNumber {disk} -PartitionNumber {part}; \"$($s.SizeMin) $($s.SizeMax)\""
-    ))?;
-    let mut it = out.split_whitespace().map(str::parse::<u64>);
-    match (it.next(), it.next()) {
-        (Some(Ok(a)), Some(Ok(b))) => Ok((a, b)),
-        _ => Err(format!("reading the supported sizes: {out}")),
-    }
-}
-
-fn resize(disk: u32, part: u32, size: u64) -> Result<(), String> {
-    if !pe::cmdlets() {
-        return pe::resize(disk, part, size);
-    }
-    powershell(&format!("Resize-Partition -DiskNumber {disk} -PartitionNumber {part} -Size {size}")).map(|_| ())
-}
-
 fn assign_letter(disk: u32, part: u32) -> Result<String, String> {
     if !pe::cmdlets() {
         return pe::assign_letter(disk, part);
@@ -185,23 +164,19 @@ fn round_up(n: u64) -> u64 {
 }
 
 /// The size range a new partition for `v` (a part of a backup) can have
-/// on a disk with `free` bytes free: from about the data in it (Windows
-/// decides the exact minimum after restoring) to all the free space.
-/// `None` when even a same-size restore doesn't fit (shrinking needs room
-/// for the full size first).
+/// on a disk with `free` bytes free: from about the data in it (NTFS is
+/// shrunk as it is restored; the restore checks the exact minimum) to all
+/// the free space. `None` when even the smallest doesn't fit.
 pub fn size_range(v: &Part, free: u64) -> Option<(u64, u64)> {
-    let full = round_up(v.total_bytes);
-    if free < full {
-        return None;
-    }
-    let min = round_up(v.data_bytes + v.data_bytes / 10).max(64 * MIB).min(full);
-    Some((min, free / MIB * MIB))
+    let min = round_up(btu_core::disk::min_part_size(v)).max(64 * MIB).min(round_up(v.total_bytes));
+    let max = free / MIB * MIB;
+    (max >= min).then_some((min, max))
 }
 
 /// Restore part `part` of version `id` of the backup file `path` as a new
 /// partition of `size` bytes on disk `disk`. Larger than the original: the filesystem
-/// is grown to fill it. Smaller: restored at full size, then shrunk by
-/// Windows. Returns the new partition's drive letter (or volume path).
+/// is grown to fill it. Smaller: the NTFS volume is shrunk as it is
+/// written. Returns the new partition's drive letter (or volume path).
 /// With `verify`, the data is read back and checked right after writing.
 #[allow(clippy::too_many_arguments)]
 pub fn restore_to_new_partition(
@@ -230,7 +205,17 @@ pub fn restore_to_new_partition(
     }
     let size = round_up(size);
     let full = round_up(v.total_bytes);
-    let make = size.max(full);
+    // Smaller than the original: shrunk on the way (checked before the
+    // partition is made).
+    let shrink = size < v.total_bytes;
+    let make = if shrink { size } else { size.max(full) };
+    let src = if shrink {
+        progress("planning how to shrink the volume");
+        let r = a.part_reader(id, part).map_err(|e| e.to_string())?;
+        Some(btu_core::ntfsresize::shrink(r, v.total_bytes, size, a.version(id).map_err(|e| e.to_string())?.block_size).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     if d.free < make {
         return Err(format!(
             "disk {disk} has {} free in one piece; this needs {}",
@@ -247,34 +232,27 @@ pub fn restore_to_new_partition(
     let made = create(disk, make, gpt_type)?;
     let r = (|| -> Result<String, String> {
         let vol = made.volume()?;
-        let mut src = a.part_reader(id, part).map_err(|e| e.to_string())?;
-        write_all(&mut src, &vol, verify, progress)?;
-        if make > full {
+        let mut stale = Vec::new();
+        match src {
+            Some(mut s) => {
+                stale = std::mem::take(&mut s.stale);
+                write_all(&mut s, &vol, verify, progress)?;
+            }
+            None => {
+                let mut r = a.part_reader(id, part).map_err(|e| e.to_string())?;
+                write_all(&mut r, &vol, verify, progress)?;
+            }
+        }
+        if made.size > full {
             progress("growing the filesystem to fill the partition");
             partition::extend_filesystem(&vol).map_err(|e| e.to_string())?;
         }
-        let left = remove_zeroed(&vol, &v.zeroed_files, progress);
-        if size < make {
-            progress(&format!("shrinking to {}", btu_scan::human_bytes(size)));
-            let shrunk = supported(disk, made.number).and_then(|(min, _)| {
-                if size < min {
-                    Err(format!("Windows can shrink it to {} at the least", btu_scan::human_bytes(min)))
-                } else {
-                    resize(disk, made.number, size)
-                }
-            });
-            if let Err(e) = shrunk {
-                // The restore itself worked: keep it, at full size.
-                let at = assign_letter(disk, made.number).unwrap_or_default();
-                let at = if at.is_empty() { vol } else { at };
-                return Err(format!("restored to {at} at {}, but not shrunk: {e}", btu_scan::human_bytes(made.size)));
-            }
-        }
+        let left = remove_zeroed(&vol, &[v.zeroed_files.clone(), stale].concat(), progress);
         progress("assigning a drive letter");
         let letter = assign_letter(disk, made.number).unwrap_or_default();
         Ok(with_note(if letter.is_empty() { vol } else { letter }, left))
     })();
-    if r.is_err() && !matches!(&r, Err(e) if e.starts_with("restored to ")) {
+    if r.is_err() {
         // Nothing useful on it: give the space back.
         remove(disk, made.number);
     }
@@ -282,9 +260,9 @@ pub fn restore_to_new_partition(
 }
 
 /// Restore part `part` of version `id` over the partition at `target`
-/// (`F:\`), erasing it.
-/// The partition must be at least as large as the original; any extra
-/// room is added to the filesystem. With `verify`, the data is read back
+/// (`F:\`), erasing it, fitted to it: an NTFS volume larger than the
+/// partition is shrunk as it is written, and extra room is added to the
+/// filesystem. With `verify`, the data is read back
 /// and checked right after writing.
 pub fn restore_over_partition(
     path: &Path,
@@ -304,14 +282,25 @@ pub fn restore_over_partition(
         return Err(format!("the backup file is on {root}; it can't be restored over itself"));
     }
     let a = Archive::open(path).map_err(|e| e.to_string())?;
-    let mut src = a.part_reader(id, part).map_err(|e| e.to_string())?;
-    write_all(&mut src, &root, verify, progress)?;
-    let target = btu_scan::partitions::inspect(&root);
-    if target.is_some_and(|p| p.size > round_up(src.part.total_bytes)) {
+    let src = a.part_reader(id, part).map_err(|e| e.to_string())?;
+    let p = src.part.clone();
+    let room = btu_scan::partitions::inspect(&root).map_or(0, |t| t.size);
+    let mut stale = Vec::new();
+    if room > 0 && room < p.total_bytes {
+        progress("planning how to shrink the volume");
+        let mut s = btu_core::ntfsresize::shrink(src, p.total_bytes, room / 4096 * 4096, a.version(id).map_err(|e| e.to_string())?.block_size)
+            .map_err(|e| e.to_string())?;
+        stale = std::mem::take(&mut s.stale);
+        write_all(&mut s, &root, verify, progress)?;
+    } else {
+        let mut src = src;
+        write_all(&mut src, &root, verify, progress)?;
+    }
+    if room > round_up(p.total_bytes) {
         progress("growing the filesystem to fill the partition");
         partition::extend_filesystem(&root).map_err(|e| e.to_string())?;
     }
-    let left = remove_zeroed(&root, &src.part.zeroed_files, progress);
+    let left = remove_zeroed(&root, &[p.zeroed_files.clone(), stale].concat(), progress);
     Ok(with_note(root, left))
 }
 
@@ -334,9 +323,21 @@ fn disk_progress(progress: &mut dyn FnMut(&str)) -> impl FnMut(&btu_core::disk::
     }
 }
 
+/// Where a whole-disk restore puts the partitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Layout {
+    /// Where they were, at their sizes.
+    Original,
+    /// Shrunk or grown to fill the disk ([`btu_core::disk::fit_layout`]).
+    Fit,
+    /// Just so.
+    Exact(Vec<Placement>),
+}
+
 /// Restore disk `disk_id` of version `id` onto disk `target`, erasing
 /// everything on it: the partition table, every partition and the boot
-/// code, at the same places, so it starts as the backed-up disk did.
+/// code, so it starts as the backed-up disk did, its partitions placed
+/// by `layout`.
 /// Refuses the disk running Windows and the disk holding the backup file.
 /// With `verify`, every partition is read back and checked after writing.
 pub fn restore_whole_disk(
@@ -344,6 +345,7 @@ pub fn restore_whole_disk(
     id: u32,
     disk_id: &str,
     target: u32,
+    layout: &Layout,
     verify: bool,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
@@ -368,12 +370,26 @@ pub fn restore_whole_disk(
         .collect();
     progress(&format!("opening disk {target}"));
     let mut t = btu_core::disk::PhysicalDisk::open(target, &volumes).map_err(|e| e.to_string())?;
+    let v = a.version(id).map_err(|e| e.to_string())?.clone();
+    let layout = match layout {
+        Layout::Exact(l) => l.clone(),
+        Layout::Original => btu_core::disk::original_layout(&v, disk_id),
+        Layout::Fit => {
+            let info = v
+                .disks
+                .iter()
+                .find(|x| x.id.eq_ignore_ascii_case(disk_id))
+                .ok_or_else(|| format!("backup {id} holds no disk {disk_id}"))?;
+            let sector = if d.sector == 0 { info.sector_size } else { d.sector };
+            btu_core::disk::fit_layout(&v, info, d.size, sector).map_err(|e| format!("disk {target} is too small: {e}"))?
+        }
+    };
     let mut say = disk_progress(progress);
-    btu_core::disk::restore_disk(&a, id, disk_id, &mut t, verify, &mut say).map_err(|e| e.to_string())?;
+    let done = btu_core::disk::restore_disk_laid_out(&a, id, disk_id, &layout, &mut t, verify, &mut say)
+        .map_err(|e| e.to_string())?;
     drop(t);
     drop(say);
-    let v = a.version(id).map_err(|e| e.to_string())?;
-    let left = remove_zeroed_on_disk(v, disk_id, target, progress);
+    let left = after_disk(&v, &layout, &done.stale, target, progress);
     Ok(with_note(format!("disk {target}"), left))
 }
 
@@ -420,13 +436,27 @@ fn remove_zeroed(root: &str, files: &[String], progress: &mut dyn FnMut(&str)) -
     Some(format!("{dir}: {} excluded not removed ({first})", r.errors.len()))
 }
 
-/// [`remove_zeroed`] on every volume of disk `disk_id` of `v`, just
-/// written to disk `target`: each found at its offset once Windows has
-/// mounted it.
-fn remove_zeroed_on_disk(v: &Version, disk_id: &str, target: u32, progress: &mut dyn FnMut(&str)) -> Option<String> {
+/// Once Windows has mounted the volumes of disk `target`, just written
+/// with `layout`: grow the filesystems of partitions made larger, and
+/// delete the excluded files whose data the backup stored as zeroes and
+/// the shadow copies spoilt by shrinking (`stale`: where each volume
+/// starts, and its files).
+fn after_disk(
+    v: &Version,
+    layout: &[Placement],
+    stale: &[(u64, Vec<String>)],
+    target: u32,
+    progress: &mut dyn FnMut(&str),
+) -> Option<String> {
     let mut notes = Vec::new();
-    for p in &v.parts {
-        if !p.disk.eq_ignore_ascii_case(disk_id) || p.zeroed_files.is_empty() {
+    for pl in layout {
+        let p = &v.parts[pl.part];
+        let grow = pl.size > round_up(p.total_bytes) && btu_core::disk::can_resize(p);
+        let mut files = p.zeroed_files.clone();
+        if let Some((_, s)) = stale.iter().find(|s| s.0 == pl.offset) {
+            files.extend(s.iter().cloned());
+        }
+        if files.is_empty() && !grow {
             continue;
         }
         progress(&format!("waiting for {} to mount", p.name()));
@@ -436,12 +466,19 @@ fn remove_zeroed_on_disk(v: &Version, disk_id: &str, target: u32, progress: &mut
             }
             btu_scan::partitions::list()
                 .into_iter()
-                .find(|q| q.disk_number == Some(target) && q.offset == p.partition.offset && !q.filesystem.is_empty())
+                .find(|q| q.disk_number == Some(target) && q.offset == pl.offset && !q.filesystem.is_empty())
         });
-        match found {
-            Some(q) => notes.extend(remove_zeroed(&q.root, &p.zeroed_files, progress)),
-            None => notes.push(format!("{}: not mounted, excluded files not removed", p.name())),
+        let Some(q) = found else {
+            notes.push(format!("{}: not mounted, so not finished (grow it or delete excluded files by hand)", p.name()));
+            continue;
+        };
+        if grow {
+            progress(&format!("growing {} to fill its partition", p.name()));
+            if let Err(e) = partition::extend_filesystem(&q.root) {
+                notes.push(format!("{}: not grown to fill its partition ({e})", p.name()));
+            }
         }
+        notes.extend(remove_zeroed(&q.root, &files, progress));
     }
     (!notes.is_empty()).then(|| notes.join("; "))
 }
@@ -489,19 +526,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn size_range_needs_room_for_the_full_size() {
+    fn size_range_goes_down_to_the_data_on_ntfs() {
         let mut v = Part::default();
         v.total_bytes = 100 * MIB * 1024; // 100 GiB
-        v.data_bytes = 30 * MIB * 1024;
-        assert_eq!(size_range(&v, 99 * MIB * 1024), None);
+        v.used_clusters_only = true;
+        v.unallocated_bytes = 70 * MIB * 1024;
+        v.partition.filesystem = "NTFS".into();
+        // 30 GiB used, plus 2% room.
         let (min, max) = size_range(&v, 500 * MIB * 1024 + 123).unwrap();
         assert_eq!(max, 500 * MIB * 1024);
-        assert_eq!(min, 33 * MIB * 1024);
-        // Tiny data: no smaller than 64 MiB, never larger than the original.
-        v.data_bytes = 1;
-        assert_eq!(size_range(&v, u64::MAX).unwrap().0, 64 * MIB);
-        v.total_bytes = 10 * MIB;
-        assert_eq!(size_range(&v, u64::MAX).unwrap().0, 10 * MIB);
+        assert_eq!(min, 31335 * MIB);
+        assert_eq!(size_range(&v, 31334 * MIB), None);
+        // Not NTFS: no smaller than it is.
+        v.partition.filesystem = "FAT32".into();
+        assert_eq!(size_range(&v, u64::MAX).unwrap().0, 100 * MIB * 1024);
+        assert_eq!(size_range(&v, 99 * MIB * 1024), None);
     }
 
     #[test]

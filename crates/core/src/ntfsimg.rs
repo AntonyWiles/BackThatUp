@@ -73,7 +73,7 @@ fn read_data<R: Read + Seek>(ntfs: &Ntfs, fs: &mut R, rec: u64, max: u64) -> Res
 /// The `$LogFile` restart areas say the volume was left clean (as
 /// `ntfs-3g` judges it: no client in use, or the clean flag set, in the
 /// newer of the two restart pages).
-fn log_clean(log: &[u8]) -> bool {
+pub(crate) fn log_clean(log: &[u8]) -> bool {
     let le16 = |b: &[u8], a: usize| u16::from_le_bytes([b[a], b[a + 1]]);
     let le32 = |b: &[u8], a: usize| u32::from_le_bytes(b[a..a + 4].try_into().expect("4"));
     let le64 = |b: &[u8], a: usize| u64::from_le_bytes(b[a..a + 8].try_into().expect("8"));

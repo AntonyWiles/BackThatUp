@@ -24,6 +24,7 @@ pub mod disk;
 pub mod error;
 pub mod forget;
 pub mod ntfsimg;
+pub mod ntfsresize;
 pub mod ignore;
 pub mod object;
 pub mod partition;

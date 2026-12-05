@@ -593,6 +593,11 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
                 (Some(t), None) => archive_view::WholeJob::Disk {
                     disk,
                     target: t.as_u64().ok_or("'target' must be a disk number")? as u32,
+                    layout: if body.get("fit").and_then(Value::as_bool).unwrap_or(false) {
+                        btu_jobs::newpart::Layout::Fit
+                    } else {
+                        btu_jobs::newpart::Layout::Original
+                    },
                 },
                 _ => return Err("'target' (a disk number) or 'file' (an .img) is required".into()),
             };
@@ -1026,6 +1031,7 @@ fn state(app: &App) -> Value {
             "part": a.part,
             "whole": a.whole.as_ref().map(|w| json!({
                 "disk_mode": w.mode == archive_view::WholeMode::Disk, "target": w.sel.as_ref().map(|t| format!("{t:?}")), "armed": w.armed,
+                "layout": w.layout,
             })),
             "cwd": a.cwd,
             "listing": a.entries.as_ref().ok().map(|es| es.iter().map(|e| json!({

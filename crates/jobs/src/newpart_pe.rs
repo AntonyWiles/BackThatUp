@@ -152,54 +152,6 @@ fn is_guid(s: &str) -> bool {
     s.len() == 36 && s.chars().enumerate().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() })
 }
 
-/// Smallest and largest size the partition can be resized to.
-pub fn supported(disk: u32, part: u32) -> Result<(u64, u64), String> {
-    let l = btu_scan::partitions::layout(disk).ok_or_else(|| format!("disk {disk} can't be read"))?;
-    let size = l.parts.iter().find(|p| p.0 == part).map(|p| p.2).ok_or_else(|| format!("no partition {part}"))?;
-    let out = diskpart(&format!("select disk {disk}\nselect partition {part}\nshrink querymax\n"))?;
-    let reclaim = reclaimable(&out).ok_or_else(|| "diskpart did not say how far it can shrink".to_string())?;
-    Ok((size.saturating_sub(reclaim), size))
-}
-
-/// From `shrink querymax`: "The maximum number of reclaimable bytes is:
-/// 8 MB", possibly with "(8388608 bytes)" after it. The last line with a
-/// number and a unit wins.
-fn reclaimable(out: &str) -> Option<u64> {
-    out.lines()
-        .filter_map(|l| {
-            let after = l.rsplit(':').next()?;
-            let words: Vec<&str> = after.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|w| !w.is_empty()).collect();
-            words.windows(2).find_map(|w| {
-                let n: f64 = w[0].replace(',', "").parse().ok()?;
-                let mult = match w[1].to_ascii_uppercase().as_str() {
-                    "BYTES" | "B" => 1.0,
-                    "KB" => 1024.0,
-                    "MB" => MIB as f64,
-                    "GB" => (1u64 << 30) as f64,
-                    "TB" => (1u64 << 40) as f64,
-                    _ => return None,
-                };
-                Some((n * mult) as u64)
-            })
-        })
-        .next_back()
-}
-
-/// Shrink partition `part` to `size` bytes.
-pub fn resize(disk: u32, part: u32, size: u64) -> Result<(), String> {
-    let l = btu_scan::partitions::layout(disk).ok_or_else(|| format!("disk {disk} can't be read"))?;
-    let cur = l.parts.iter().find(|p| p.0 == part).map(|p| p.2).ok_or_else(|| format!("no partition {part}"))?;
-    if size >= cur {
-        return Ok(());
-    }
-    diskpart(&format!(
-        "select disk {disk}\nselect partition {part}\nshrink desired={} minimum={}\n",
-        (cur - size) / MIB,
-        (cur - size) / MIB
-    ))
-    .map(|_| ())
-}
-
 /// The partition's drive letter, giving it one when it has none.
 pub fn assign_letter(disk: u32, part: u32) -> Result<String, String> {
     if let Some(l) = paths_of(disk, part).into_iter().find(|p| p.len() == 3 && p.ends_with(":\\")) {
@@ -216,14 +168,6 @@ pub fn remove(disk: u32, part: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reads_how_far_diskpart_can_shrink() {
-        let out = "Partition 2 is now the selected partition.\r\n\r\nThe maximum number of reclaimable bytes is:    8 MB\r\n";
-        assert_eq!(reclaimable(out), Some(8 * MIB));
-        assert_eq!(reclaimable("The maximum number of reclaimable bytes is:   12 GB (12345 MB)"), Some(12 << 30));
-        assert_eq!(reclaimable("Disk 1 is now the selected disk."), None);
-    }
 
     #[test]
     fn guids() {

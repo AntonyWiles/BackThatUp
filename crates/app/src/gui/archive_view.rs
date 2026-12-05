@@ -10,7 +10,8 @@ use btu_core::archive::{Archive, Part, Version};
 use btu_core::browse::{Browser, Entry};
 use btu_core::time;
 use btu_scan::human_bytes;
-use btu_jobs::newpart::DiskSpace;
+use btu_core::disk::Placement;
+use btu_jobs::newpart::{DiskSpace, Layout};
 use egui::{self, Align2, Color32, FontId, RichText, Sense};
 
 use super::style::{self, ACCENT, ACCENT_BG, AMBER, GREEN, MUTED, icon};
@@ -755,6 +756,10 @@ pub struct Whole {
     pub src_disk: String,
     /// Set once an erase button was pressed (a second press starts).
     pub armed: bool,
+    /// Disk mode: where each partition goes on the target disk, and the
+    /// backed-up disk and target disk it is for.
+    pub layout: Vec<Placement>,
+    layout_for: Option<(String, u32)>,
     ctx: egui::Context,
 }
 
@@ -769,6 +774,8 @@ impl Whole {
             img: String::new(),
             src_disk: String::new(),
             armed: false,
+            layout: Vec::new(),
+            layout_for: None,
             ctx: ctx.clone(),
         };
         w.reread();
@@ -948,7 +955,21 @@ fn whole_panel(
             match w.sel.clone() {
                 None => {}
                 Some(Sel::Over(root)) => {
-                    let name = parts.iter().find(|p| p.root.eq_ignore_ascii_case(&root)).map_or(root.clone(), |p| p.name());
+                    let target = parts.iter().find(|p| p.root.eq_ignore_ascii_case(&root));
+                    let name = target.map_or(root.clone(), |p| p.name());
+                    if let Some(t) = target {
+                        let how = if t.size < src_part.total_bytes {
+                            format!("{} will be shrunk to {} to fit", src_part.name(), human_bytes(t.size))
+                        } else if t.size > src_part.total_bytes + MIB && btu_core::disk::can_resize(src_part) {
+                            format!("{} will be grown to {} to fill it", src_part.name(), human_bytes(t.size))
+                        } else {
+                            String::new()
+                        };
+                        if !how.is_empty() {
+                            ui.label(RichText::new(how).color(MUTED));
+                            ui.add_space(4.0);
+                        }
+                    }
                     let text = if w.armed {
                         format!("Confirm: erase {name} and restore {src_name}")
                     } else {
@@ -983,6 +1004,9 @@ fn whole_panel(
                             ui.label(
                                 RichText::new(format!("GiB  ({} – {})", human_bytes(min), human_bytes(max))).color(MUTED),
                             );
+                            if ui.button("Smallest").clicked() {
+                                w.size_gib = gib(min);
+                            }
                             if ui.button("Original size").clicked() {
                                 w.size_gib = gib(src_part.total_bytes).clamp(gib(min), gib(max));
                             }
@@ -1011,6 +1035,11 @@ fn whole_panel(
                     }
                 }
                 Some(Sel::Disk(n)) => {
+                    let mut why = None;
+                    if let (Some(src), Some(d)) = (&src_disk, disk_of(n)) {
+                        why = layout_editor(ui, w, ver, src, &d);
+                        ui.add_space(6.0);
+                    }
                     let what = disk_of(n)
                         .map_or(format!("disk {n}"), |d| format!("disk {n} ({}, {})", d.name, human_bytes(d.size)));
                     let text = if w.armed {
@@ -1019,9 +1048,13 @@ fn whole_panel(
                         format!("Erase {what} and restore {src_name} to it")
                     };
                     ui.horizontal_wrapped(|ui| {
-                        if style::primary(ui, elevated && !busy, icon::WARNING, &text).clicked() {
+                        if style::primary(ui, elevated && !busy && why.is_none(), icon::WARNING, &text).clicked() {
                             if w.armed {
-                                start = Some(WholeJob::Disk { disk: w.src_disk.clone(), target: n });
+                                start = Some(WholeJob::Disk {
+                                    disk: w.src_disk.clone(),
+                                    target: n,
+                                    layout: Layout::Exact(w.layout.clone()),
+                                });
                                 w.armed = false;
                             } else {
                                 w.armed = true;
@@ -1105,8 +1138,13 @@ fn whole_panel(
                                 let sector = if d.sector == 0 { src.sector_size } else { d.sector };
                                 match disk_why {
                                     Some(why) => Err(why),
-                                    None if btu_core::disk::unfit(src, d.size, sector).is_some() => Err("Too small"),
-                                    None => Ok("Erase and restore the disk here"),
+                                    None if btu_core::disk::unfit(src, d.size, sector).is_none() => {
+                                        Ok("Erase and restore the disk here")
+                                    }
+                                    None if btu_core::disk::fit_layout(ver, src, d.size, sector).is_ok() => {
+                                        Ok("Erase and restore, partitions resized to fit")
+                                    }
+                                    None => Err("Too small"),
                                 }
                             }
                             None => Ok(""),
@@ -1137,8 +1175,15 @@ fn whole_panel(
                                     Err("Windows boot")
                                 } else if file_root.as_ref().is_some_and(|r| p.root.eq_ignore_ascii_case(r)) {
                                     Err("Backup file is here")
-                                } else if p.size < src_part.total_bytes {
+                                } else if p.size < src_part.total_bytes
+                                    && (!btu_core::disk::can_resize(src_part)
+                                        || p.size < btu_core::disk::min_part_size(src_part))
+                                {
                                     Err("Too small")
+                                } else if p.size < src_part.total_bytes {
+                                    Ok("Erase and restore here, shrunk to fit")
+                                } else if p.size > src_part.total_bytes + MIB && btu_core::disk::can_resize(src_part) {
+                                    Ok("Erase and restore here, grown to fit")
                                 } else {
                                     Ok("Erase and restore here")
                                 };
@@ -1197,12 +1242,129 @@ fn whole_panel(
     (start, new_part)
 }
 
+/// Where each partition of a disk restore goes: a bar the width of the
+/// target disk, then a row per partition with its new size, and buttons
+/// to fit the disk or keep the original layout. Returns why the layout
+/// can't be used, if it can't.
+fn layout_editor(
+    ui: &mut egui::Ui,
+    w: &mut Whole,
+    ver: &Version,
+    src: &btu_core::archive::DiskInfo,
+    d: &DiskSpace,
+) -> Option<String> {
+    use btu_core::disk::{can_resize, fit_layout, layout_unfit, min_part_size, original_layout, pack, unfit};
+    let sector = if d.sector == 0 { src.sector_size } else { d.sector };
+    let key = Some((src.id.clone(), d.number));
+    let original = original_layout(ver, &src.id);
+    let fits_as_is = unfit(src, d.size, sector).is_none();
+    let fitted = fit_layout(ver, src, d.size, sector);
+    if w.layout_for != key {
+        w.layout_for = key;
+        w.layout = if fits_as_is { original.clone() } else { fitted.clone().unwrap_or_else(|_| original.clone()) };
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Partitions").family(style::semibold()));
+        if ui
+            .add_enabled(fits_as_is, egui::Button::new("Original layout"))
+            .on_disabled_hover_text("The partitions as they were don't fit this disk")
+            .clicked()
+        {
+            w.layout = original.clone();
+            w.armed = false;
+        }
+        let fit_hover = match &fitted {
+            Ok(_) => "Shrink or grow the NTFS partitions so the disk is filled".to_string(),
+            Err(e) => format!("Can't: {e}"),
+        };
+        if ui.add_enabled(fitted.is_ok(), egui::Button::new("Fit to disk")).on_hover_text(fit_hover).clicked()
+            && let Ok(l) = &fitted
+        {
+            w.layout = l.clone();
+            w.armed = false;
+        }
+    });
+    ui.add_space(4.0);
+
+    // The target disk, partitions drawn to scale.
+    let width = ui.available_width().min(720.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 26.0), Sense::hover());
+    let paint = ui.painter_at(rect);
+    paint.rect_filled(rect, 3.0, style::SURFACE);
+    let scale = rect.width() / d.size.max(1) as f32;
+    for pl in &w.layout {
+        let p = &ver.parts[pl.part];
+        let x0 = rect.left() + pl.offset as f32 * scale;
+        let x1 = (rect.left() + (pl.offset + pl.size) as f32 * scale).max(x0 + 3.0).min(rect.right());
+        let r = egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom()));
+        let fill = if can_resize(p) { ACCENT_BG } else { style::SURFACE2 };
+        paint.rect_filled(r.shrink2(egui::vec2(0.5, 0.0)), 2.0, fill);
+        if r.width() > 60.0 {
+            paint.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                format!("{} {}", p.name(), human_bytes(pl.size)),
+                FontId::proportional(11.0),
+                style::TEXT,
+            );
+        }
+    }
+    ui.add_space(4.0);
+
+    // A row each: name, filesystem, new size (resizable ones), the range.
+    let mut sizes: Vec<u64> = w.layout.iter().map(|p| p.size).collect();
+    let mut changed = false;
+    egui::Grid::new("disk_layout").num_columns(4).spacing([14.0, 4.0]).show(ui, |ui| {
+        for (k, pl) in w.layout.iter().enumerate() {
+            let p = &ver.parts[pl.part];
+            ui.label(RichText::new(p.name()).family(style::semibold()));
+            let fs = if p.partition.filesystem.is_empty() { "no filesystem" } else { &p.partition.filesystem };
+            ui.label(RichText::new(format!("{fs} · was {}", human_bytes(p.total_bytes))).color(MUTED));
+            if can_resize(p) {
+                let min = min_part_size(p).div_ceil(MIB) * MIB;
+                let mut g = gib(pl.size);
+                let r = ui.add(egui::DragValue::new(&mut g).range(gib(min)..=gib(d.size)).speed(0.5).fixed_decimals(2).suffix(" GiB"));
+                if r.changed() {
+                    sizes[k] = if g == gib(p.total_bytes) { p.total_bytes } else { ((g * GIB) as u64 / MIB * MIB).max(min) };
+                    changed = true;
+                }
+                ui.label(RichText::new(format!("at least {}", human_bytes(min))).size(11.5).color(MUTED));
+            } else {
+                ui.label(human_bytes(pl.size));
+                ui.label(RichText::new("kept at its size").size(11.5).color(MUTED));
+            }
+            ui.end_row();
+        }
+    });
+    if changed {
+        w.layout = pack(ver, &src.id, &sizes);
+        w.armed = false;
+    }
+    let end = w.layout.iter().map(|p| p.offset + p.size).max().unwrap_or(0);
+    let why = layout_unfit(ver, src, &w.layout, d.size, sector);
+    ui.add_space(2.0);
+    match &why {
+        Some(e) => {
+            ui.colored_label(AMBER, style::label(icon::WARNING, e));
+        }
+        None => {
+            ui.label(
+                RichText::new(format!("{} left unallocated at the end", human_bytes(d.size.saturating_sub(end))))
+                    .size(11.5)
+                    .color(MUTED),
+            );
+        }
+    }
+    why
+}
+
 /// A whole-partition or whole-disk restore to start.
 pub enum WholeJob {
     New { disk: u32, size: u64 },
     Replace { root: String },
     Image { file: PathBuf },
-    Disk { disk: String, target: u32 },
+    Disk { disk: String, target: u32, layout: Layout },
     DiskImage { disk: String, file: PathBuf },
 }
 
@@ -1248,8 +1410,8 @@ fn start_whole(app: &mut App, ctx: &egui::Context, job: WholeJob) {
             }
             WholeJob::Replace { root } => btu_jobs::newpart::restore_over_partition(&path, id, part, &root, verify, &mut say)
                 .map(|at| format!("Restored backup #{id} over {at}{checked}")),
-            WholeJob::Disk { disk, target } => {
-                btu_jobs::newpart::restore_whole_disk(&path, id, &disk, target, verify, &mut say)
+            WholeJob::Disk { disk, target, layout } => {
+                btu_jobs::newpart::restore_whole_disk(&path, id, &disk, target, &layout, verify, &mut say)
                     .map(|at| format!("Restored backup #{id} to {at}{checked}"))
             }
             WholeJob::DiskImage { disk, file } => {
