@@ -368,18 +368,27 @@ impl WindowsMedia {
         let attached = powershell(&format!(
             "$i = Get-DiskImage -ImagePath '{quoted}'; if ($i.Attached) {{ ($i | Get-Volume).DriveLetter }}"
         ))?;
-        let (l, mounted) = match letter(&attached) {
-            Some(l) => (l, None),
+        let media = match letter(&attached) {
+            Some(l) => WindowsMedia { root: PathBuf::from(format!("{l}:\\")), mounted: None },
             None => {
-                let out = powershell(&format!(
-                    "(Mount-DiskImage -ImagePath '{quoted}' -Access ReadOnly -PassThru | Get-Volume).DriveLetter"
-                ))?;
-                let l = letter(&out).ok_or_else(|| format!("{} mounted without a drive letter", p.display()))?;
-                (l, Some(p.to_path_buf()))
+                powershell(&format!("Mount-DiskImage -ImagePath '{quoted}' -Access ReadOnly | Out-Null"))?;
+                // Dismounted on drop, whatever goes wrong from here.
+                let mut media = WindowsMedia { root: PathBuf::new(), mounted: Some(p.to_path_buf()) };
+                // The volume gets its letter a moment after the mount returns.
+                let l = (0..20)
+                    .find_map(|i| {
+                        if i > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        }
+                        powershell(&format!("(Get-DiskImage -ImagePath '{quoted}' | Get-Volume).DriveLetter"))
+                            .ok()
+                            .and_then(|s| letter(&s))
+                    })
+                    .ok_or_else(|| format!("{} mounted without a drive letter", p.display()))?;
+                media.root = PathBuf::from(format!("{l}:\\"));
+                media
             }
         };
-        let root = PathBuf::from(format!("{l}:\\"));
-        let media = WindowsMedia { root, mounted };
         if !media.root.join("efi").is_dir() || !media.root.join("sources").is_dir() {
             return Err(format!("{} is not a Windows install disc (no efi and sources folders)", p.display()));
         }
@@ -459,6 +468,16 @@ fn boot_files_from(root: &Path, wim: &Path) -> Result<(Vec<iso::Entry>, iso::Boo
 
 /// Build the ISO. `say` gets each step.
 pub fn build(o: &Options, say: &mut dyn FnMut(&str)) -> Result<(), String> {
+    // Relative paths would be read against other programs' folders
+    // (Mount-DiskImage, DISM): make them whole first.
+    let full = |p: &PathBuf| std::path::absolute(p).map_err(|e| format!("{}: {e}", p.display()));
+    let o = &Options {
+        out: full(&o.out)?,
+        exe: full(&o.exe)?,
+        wim: o.wim.as_ref().map(full).transpose()?,
+        windows: o.windows.as_ref().map(full).transpose()?,
+        work: o.work.as_ref().map(full).transpose()?,
+    };
     let media = match &o.windows {
         Some(p) => {
             say(&format!("opening {}", p.display()));
