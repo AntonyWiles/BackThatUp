@@ -212,7 +212,7 @@ pub fn restore_to_new_partition(
     let src = if shrink {
         progress("planning how to shrink the volume");
         let r = a.part_reader(id, part).map_err(|e| e.to_string())?;
-        Some(btu_core::ntfsresize::shrink(r, v.total_bytes, size, a.version(id).map_err(|e| e.to_string())?.block_size).map_err(|e| e.to_string())?)
+        Some(btu_core::ntfsresize::shrink(r, v.total_bytes, size, a.version(id).map_err(|e| e.to_string())?.block_size, &v.zeroed_files).map_err(|e| e.to_string())?)
     } else {
         None
     };
@@ -288,7 +288,7 @@ pub fn restore_over_partition(
     let mut stale = Vec::new();
     if room > 0 && room < p.total_bytes {
         progress("planning how to shrink the volume");
-        let mut s = btu_core::ntfsresize::shrink(src, p.total_bytes, room / 4096 * 4096, a.version(id).map_err(|e| e.to_string())?.block_size)
+        let mut s = btu_core::ntfsresize::shrink(src, p.total_bytes, room / 4096 * 4096, a.version(id).map_err(|e| e.to_string())?.block_size, &p.zeroed_files)
             .map_err(|e| e.to_string())?;
         stale = std::mem::take(&mut s.stale);
         write_all(&mut s, &root, verify, progress)?;

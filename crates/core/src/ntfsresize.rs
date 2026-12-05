@@ -13,7 +13,7 @@
 //! The volume must have been left clean, its log empty: a log replayed
 //! later would write to the old places.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 
 use crate::error::{Error, Result};
@@ -23,7 +23,10 @@ const MFT: u64 = 0;
 const MFT_MIRR: u64 = 1;
 const LOGFILE: u64 = 2;
 const BITMAP: u64 = 6;
+const ROOT: u64 = 5;
 const BADCLUS: u64 = 8;
+/// Records below this are the system's own.
+const FIRST_USER: u64 = 24;
 const ATTR_LIST: u32 = 0x20;
 const FILE_NAME: u32 = 0x30;
 const DATA: u32 = 0x80;
@@ -480,7 +483,67 @@ fn alloc(free: &mut BTreeSet<(u64, u64)>, want: u64) -> Option<(u64, u64)> {
 /// Plan shrinking the NTFS volume in `fs` (`old_total` bytes) to
 /// `new_total` bytes, read in blocks of `block_size`. Fails, before
 /// anything is written anywhere, when it can't be done.
-pub fn shrink<R: Read + Seek>(mut fs: R, old_total: u64, new_total: u64, block_size: u32) -> Result<Shrunk<R>> {
+/// The path of directory record `r` from the root (`/` between names),
+/// from `dirs` (record: parent, name); `None` when the chain breaks.
+fn dir_path(dirs: &HashMap<u64, (u64, String)>, mut r: u64) -> Option<String> {
+    let mut names = Vec::new();
+    for _ in 0..1024 {
+        if r == ROOT {
+            names.reverse();
+            return Some(names.join("/"));
+        }
+        let (p, n) = dirs.get(&r)?;
+        names.push(n.as_str());
+        r = *p;
+    }
+    None
+}
+
+/// Empty the unnamed `$DATA` of record `b` (a file the backup zeroed):
+/// its clusters, which it returns, are freed. `None` when it can't be done
+/// in this record alone (resident data, or data listed in other records).
+fn empty_data(b: &mut Vec<u8>) -> Result<Option<Vec<Run>>> {
+    let Some(list) = attrs(b) else { return Ok(None) };
+    if list.iter().any(|a| a.ty == ATTR_LIST) {
+        return Ok(None);
+    }
+    let Some(a) = data_attr(b, "") else { return Ok(None) };
+    if !a.nonres || le64(b, a.off + 16) != 0 {
+        return Ok(None);
+    }
+    let runs = runs_of(b, &a)?;
+    if !set_runs(b, &a, &[]) {
+        return Ok(None);
+    }
+    let a = data_attr(b, "").expect("still there");
+    // No clusters: highest VCN -1, every size 0.
+    put64(b, a.off + 24, u64::MAX);
+    put64(b, a.off + 40, 0);
+    put64(b, a.off + 48, 0);
+    put64(b, a.off + 56, 0);
+    if usize::from(le16(b, a.off + 32)) >= 72 {
+        put64(b, a.off + 64, 0);
+    }
+    Ok(Some(runs))
+}
+
+/// Shrink the NTFS volume `fs` (`old_total` bytes) to `new_total`.
+/// `drop` names files the backup zeroed (excluded; `/` between names,
+/// from the root): their data is not kept, so its clusters count as free
+/// (the files are left empty, and deleted after the restore).
+pub fn shrink<R: Read + Seek>(
+    mut fs: R,
+    old_total: u64,
+    new_total: u64,
+    block_size: u32,
+    drop: &[String],
+) -> Result<Shrunk<R>> {
+    let drop_paths: HashSet<String> = drop.iter().map(|p| p.trim_matches('/').replace('\\', "/").to_lowercase()).collect();
+    let drop_names: HashSet<String> =
+        drop_paths.iter().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).collect();
+    // Directories (record: parent, name) and files named like one to drop.
+    let mut dirs: HashMap<u64, (u64, String)> = HashMap::new();
+    let mut cands: Vec<(u64, u64, String)> = Vec::new();
     let bt = boot(&mut fs)?;
     let (cs, rs, bps, spc) = (bt.cs, bt.rs, bt.bps, bt.spc);
     if new_total >= old_total || !new_total.is_multiple_of(bps) {
@@ -565,6 +628,7 @@ pub fn shrink<R: Read + Seek>(mut fs: R, old_total: u64, new_total: u64, block_s
                         return Err(no(format!("file record {no_} is damaged")));
                     }
                     let list = attrs(&b).ok_or_else(|| no(format!("file record {no_} is damaged")))?;
+                    let is_dir = le16(&b, 0x16) & 2 != 0;
                     let mut past = false;
                     for a in &list {
                         if a.ty == FILE_NAME && !a.nonres {
@@ -576,6 +640,15 @@ pub fn shrink<R: Read + Seek>(mut fs: R, old_total: u64, new_total: u64, block_s
                                     let name = String::from_utf16_lossy(&units);
                                     if name.to_ascii_lowercase().ends_with(VSS_STORE) && !stale.iter().any(|s: &String| s.ends_with(&name)) {
                                         stale.push(format!("System Volume Information/{name}"));
+                                    }
+                                    // Not a DOS 8.3 alias.
+                                    if v[65] != 2 {
+                                        let parent = le64(v, 0) & 0xFFFF_FFFF_FFFF;
+                                        if is_dir {
+                                            dirs.insert(no_, (parent, name));
+                                        } else if no_ >= FIRST_USER && drop_names.contains(&name.to_lowercase()) {
+                                            cands.push((no_, parent, name));
+                                        }
                                     }
                                 }
                             }
@@ -709,6 +782,41 @@ pub fn shrink<R: Read + Seek>(mut fs: R, old_total: u64, new_total: u64, block_s
             }
         }
     }
+
+    // The files the backup zeroed: left empty, their clusters free.
+    let mut emptied = 0u64;
+    {
+        let mut recs = BTreeSet::new();
+        for (rec, parent, name) in &cands {
+            if let Some(dir) = dir_path(&dirs, *parent) {
+                let full = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
+                if drop_paths.contains(&full.to_lowercase()) {
+                    recs.insert(*rec);
+                }
+            }
+        }
+        for rec in recs {
+            let mut b = match kept.get(&rec) {
+                Some(b) => b.clone(),
+                None => {
+                    let mut b = read_stream(&mut fs, &mft_runs, cs, rec * rs, rs)?;
+                    if !unfix(&mut b) {
+                        return Err(no(format!("file record {rec} is damaged")));
+                    }
+                    b
+                }
+            };
+            let Some(runs) = empty_data(&mut b)? else { continue };
+            for r in &runs {
+                if let Some(l) = r.lcn {
+                    set_bits(&mut bm, l, (l + r.len).min(n).saturating_sub(l), false);
+                    emptied += r.len;
+                }
+            }
+            kept.insert(rec, b);
+        }
+    }
+    let old_used = old_used.saturating_sub(emptied);
 
     // Move what is past the new end into free space below it.
     let mut free = free_extents(&bm, n);
@@ -1006,5 +1114,63 @@ mod tests {
         assert_eq!(&r[0x32..0x36], &[0xAB, 0, 0, 0xCD]);
         assert_eq!(r[..0x32], plain[..0x32]);
         assert_eq!(r[0x36..], plain[0x36..]);
+    }
+
+    /// A 1 KiB file record holding one non-resident unnamed `$DATA` with
+    /// `runs`.
+    fn record_with_data(runs: &[Run]) -> Vec<u8> {
+        let mut b = vec![0u8; 1024];
+        b[..4].copy_from_slice(b"FILE");
+        put32(&mut b, 0x1C, 1024);
+        b[0x14] = 0x38;
+        let off = 0x38;
+        let mp = encode_runs(runs);
+        let len = (64 + mp.len()).div_ceil(8) * 8;
+        put32(&mut b, off, DATA);
+        put32(&mut b, off + 4, len as u32);
+        b[off + 8] = 1;
+        b[off + 32] = 64;
+        let clusters: u64 = runs.iter().map(|r| r.len).sum();
+        put64(&mut b, off + 24, clusters - 1);
+        put64(&mut b, off + 40, clusters * 4096);
+        put64(&mut b, off + 48, clusters * 4096 - 100);
+        put64(&mut b, off + 56, clusters * 4096 - 100);
+        b[off + 64..off + 64 + mp.len()].copy_from_slice(&mp);
+        put32(&mut b, off + len, END);
+        put32(&mut b, 0x18, (off + len + 8) as u32);
+        b
+    }
+
+    #[test]
+    fn empties_a_dropped_files_data() {
+        let runs = vec![Run { vcn: 0, lcn: Some(1000), len: 50 }, Run { vcn: 50, lcn: Some(90_000), len: 7 }];
+        let mut b = record_with_data(&runs);
+        assert_eq!(runs_of(&b, &data_attr(&b, "").unwrap()).unwrap(), runs);
+        assert_eq!(empty_data(&mut b).unwrap(), Some(runs));
+        let a = data_attr(&b, "").unwrap();
+        assert!(runs_of(&b, &a).unwrap().is_empty());
+        assert_eq!(le64(&b, a.off + 24), u64::MAX);
+        assert_eq!([40, 48, 56].map(|o| le64(&b, a.off + o)), [0, 0, 0]);
+        assert_eq!(a.len, 72, "the attribute shrinks to its header and an empty runlist");
+        assert_eq!(le32(&b, a.off + a.len), END);
+        assert_eq!(le32(&b, 0x18) as usize, a.off + a.len + 8);
+        // Resident data, or data listed elsewhere: left alone.
+        let mut r = record_with_data(&[Run { vcn: 0, lcn: Some(5), len: 1 }]);
+        r[0x38 + 8] = 0;
+        assert_eq!(empty_data(&mut r).unwrap(), None);
+    }
+
+    #[test]
+    fn finds_directory_paths() {
+        let mut dirs = HashMap::new();
+        dirs.insert(40, (ROOT, "Users".to_string()));
+        dirs.insert(41, (40, "me".to_string()));
+        dirs.insert(42, (99, "orphan".to_string()));
+        assert_eq!(dir_path(&dirs, ROOT).as_deref(), Some(""));
+        assert_eq!(dir_path(&dirs, 41).as_deref(), Some("Users/me"));
+        assert_eq!(dir_path(&dirs, 42), None);
+        dirs.insert(50, (51, "a".to_string()));
+        dirs.insert(51, (50, "b".to_string()));
+        assert_eq!(dir_path(&dirs, 50), None, "a loop ends");
     }
 }

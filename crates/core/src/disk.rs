@@ -600,14 +600,17 @@ pub fn min_part_size(p: &Part) -> u64 {
     if !can_resize(p) {
         return p.total_bytes;
     }
-    // Two upper bounds on what it uses: all but its free clusters, and
-    // the blocks the backup had to keep (stored, all-zero or excluded).
-    // Either can be missing; the smaller one that is there counts.
+    // Two upper bounds on what it needs: all but its free clusters, and
+    // the blocks the backup kept (stored or all-zero). Either can be
+    // missing; the smaller one that is there counts. Excluded files
+    // (zeroed, listed) are emptied by the shrink, so their clusters are
+    // free too; without the list they are kept.
+    let dropped = if p.zeroed_files.is_empty() { 0 } else { p.excluded_bytes };
     let mut used = p.total_bytes;
     if p.used_clusters_only && p.unallocated_bytes > 0 {
-        used = used.min(p.total_bytes.saturating_sub(p.unallocated_bytes));
+        used = used.min(p.total_bytes.saturating_sub(p.unallocated_bytes).saturating_sub(dropped));
     }
-    let kept = p.data_bytes.saturating_add(p.zero_bytes).saturating_add(p.excluded_bytes);
+    let kept = p.data_bytes.saturating_add(p.zero_bytes).saturating_add(p.excluded_bytes - dropped);
     if p.blocks > 0 && kept > 0 {
         used = used.min(kept);
     }
@@ -806,7 +809,7 @@ pub fn restore_disk_laid_out(
         if pl.size < part.total_bytes {
             st.part = format!("planning how to shrink {}", part.name());
             progress(&st);
-            let s = crate::ntfsresize::shrink(r, part.total_bytes, pl.size, v.block_size)
+            let s = crate::ntfsresize::shrink(r, part.total_bytes, pl.size, v.block_size, &part.zeroed_files)
                 .map_err(|e| Error::Invalid(format!("{}: {e}", part.name())))?;
             if !s.stale.is_empty() {
                 st.stale.push((pl.offset, s.stale.clone()));
@@ -1351,6 +1354,16 @@ mod tests {
         let l = fit_layout(&w, &disk, target, 512).unwrap();
         assert!(layout_unfit(&w, &disk, &l, target, 512).is_none());
         assert!(min_part_size(&w.parts[2]) < 350 * GIB);
+        // 600 GiB allocated, 280 GiB of it excluded files (listed): those
+        // don't count; without the list they do.
+        let mut x = v.clone();
+        x.parts[2].unallocated_bytes = c - 600 * GIB;
+        x.parts[2].excluded_bytes = 280 * GIB;
+        assert!(fit_layout(&x, &disk, target, 512).unwrap_err().contains("at the least"));
+        x.parts[2].zeroed_files = vec!["Users/me/big.vhdx".into()];
+        let l = fit_layout(&x, &disk, target, 512).unwrap();
+        assert!(layout_unfit(&x, &disk, &l, target, 512).is_none());
+        assert!(min_part_size(&x.parts[2]) < 330 * GIB);
     }
 
     #[test]
