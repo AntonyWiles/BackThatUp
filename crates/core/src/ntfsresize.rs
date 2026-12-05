@@ -271,6 +271,85 @@ fn set_runs(b: &mut Vec<u8>, a: &Attr, runs: &[Run]) -> bool {
     true
 }
 
+/// Whether non-resident attribute `a` of record `b` has the compressed
+/// size field at +64: its header is 72 bytes, not 64 (compressed and
+/// sparse attributes). The header ends where its name starts, or where its
+/// mapping pairs start when it has no name. Mapping pairs at 72 alone don't
+/// say: a named attribute such as `$BadClus:$Bad` keeps its name at 64.
+fn has_compressed_size(b: &[u8], a: &Attr) -> bool {
+    let end = if b[a.off + 9] > 0 { le16(b, a.off + 10) } else { le16(b, a.off + 32) };
+    usize::from(end) >= 72
+}
+
+/// What a record holds, to check that rewriting it lost nothing: its
+/// attributes' types and names, in order.
+fn shape(b: &[u8]) -> Option<blake3::Hash> {
+    let mut h = blake3::Hasher::new();
+    for a in attrs(b)? {
+        h.update(&a.ty.to_le_bytes());
+        h.update(a.name.as_bytes());
+        h.update(&[0]);
+    }
+    Some(h.finalize())
+}
+
+/// Check rewritten record `rec` against its `shape` before: the same
+/// attributes, every cluster list readable and inside `n` clusters.
+fn check_record(rec: u64, b: &[u8], before: Option<&blake3::Hash>, n: u64) -> Result<()> {
+    let bad = |why: &str| no(format!("rewriting file record {rec} would damage it ({why})"));
+    let list = attrs(b).ok_or_else(|| bad("its attributes no longer read"))?;
+    if before.is_some_and(|s| shape(b).as_ref() != Some(s)) {
+        return Err(bad("an attribute or its name changed"));
+    }
+    for a in list.iter().filter(|a| a.nonres) {
+        for r in runs_of(b, a).map_err(|_| bad("a cluster list no longer reads"))? {
+            if r.lcn.is_some_and(|l| l + r.len > n) {
+                return Err(bad("it still names clusters past the new end"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cut `$BadClus`'s `$Bad` stream (in record `b`), which is as long as the
+/// volume, to `n` clusters of `cs` bytes.
+fn cut_bad(b: &mut Vec<u8>, n: u64, cs: u64) -> Result<()> {
+    let Some(a) = data_attr(b, "$Bad") else { return Ok(()) };
+    if !a.nonres {
+        return Err(no("its bad cluster list is laid out oddly"));
+    }
+    let init = le64(b, a.off + 56);
+    let mut runs = Vec::new();
+    for r in runs_of(b, &a)? {
+        if let Some(l) = r.lcn
+            && l + r.len > n
+        {
+            return Err(no("it has bad clusters past the new end"));
+        }
+        if r.vcn < n {
+            runs.push(Run { len: r.len.min(n - r.vcn), ..r });
+        }
+    }
+    let have: u64 = runs.iter().map(|r| r.len).sum();
+    if have < n {
+        runs.push(Run { vcn: have, lcn: None, len: n - have });
+    }
+    let runs = merge(runs);
+    if !set_runs(b, &a, &runs) {
+        return Err(no("its bad cluster list's record is full"));
+    }
+    let a = data_attr(b, "$Bad").expect("still there");
+    put64(b, a.off + 24, n - 1);
+    put64(b, a.off + 40, n * cs);
+    put64(b, a.off + 48, n * cs);
+    put64(b, a.off + 56, init.min(n * cs));
+    if has_compressed_size(b, &a) {
+        let real: u64 = runs.iter().filter(|r| r.lcn.is_some()).map(|r| r.len).sum();
+        put64(b, a.off + 64, real * cs);
+    }
+    Ok(())
+}
+
 /// The unnamed (or `name`d) `$DATA` attribute of a record.
 fn data_attr(b: &[u8], name: &str) -> Option<Attr> {
     attrs(b)?.into_iter().find(|a| a.ty == DATA && a.name == name)
@@ -602,7 +681,7 @@ fn empty_data(b: &mut Vec<u8>) -> Result<Option<Vec<Run>>> {
     put64(b, a.off + 40, 0);
     put64(b, a.off + 48, 0);
     put64(b, a.off + 56, 0);
-    if usize::from(le16(b, a.off + 32)) >= 72 {
+    if has_compressed_size(b, &a) {
         put64(b, a.off + 64, 0);
     }
     Ok(Some(runs))
@@ -766,6 +845,7 @@ pub fn shrink<R: Read + Seek>(
     // copies: a big volume can have a hundred thousand records to keep,
     // and the recovery environment has little memory.
     let original: HashMap<u64, blake3::Hash> = kept.iter().map(|(&r, b)| (r, blake3::hash(b))).collect();
+    let mut shapes: HashMap<u64, blake3::Hash> = kept.iter().filter_map(|(&r, b)| Some((r, shape(b)?))).collect();
 
     // Clean?
     {
@@ -834,42 +914,7 @@ pub fn shrink<R: Read + Seek>(
     }
 
     // $BadClus: its $Bad stream is as long as the volume.
-    {
-        let b = kept.get_mut(&BADCLUS).expect("kept");
-        if let Some(a) = data_attr(b, "$Bad") {
-            if !a.nonres {
-                return Err(no("its bad cluster list is laid out oddly"));
-            }
-            let mut runs = Vec::new();
-            for r in runs_of(b, &a)? {
-                if let Some(l) = r.lcn
-                    && l + r.len > n
-                {
-                    return Err(no("it has bad clusters past the new end"));
-                }
-                if r.vcn < n {
-                    runs.push(Run { len: r.len.min(n - r.vcn), ..r });
-                }
-            }
-            let have: u64 = runs.iter().map(|r| r.len).sum();
-            if have < n {
-                runs.push(Run { vcn: have, lcn: None, len: n - have });
-            }
-            let runs = merge(runs);
-            if !set_runs(b, &a, &runs) {
-                return Err(no("its bad cluster list's record is full"));
-            }
-            let a = data_attr(b, "$Bad").expect("still there");
-            put64(b, a.off + 24, n - 1);
-            put64(b, a.off + 40, n * cs);
-            put64(b, a.off + 48, n * cs);
-            put64(b, a.off + 56, n * cs);
-            if usize::from(le16(b, a.off + 32)) >= 72 {
-                let real: u64 = runs.iter().filter(|r| r.lcn.is_some()).map(|r| r.len).sum();
-                put64(b, a.off + 64, real * cs);
-            }
-        }
-    }
+    cut_bad(kept.get_mut(&BADCLUS).expect("kept"), n, cs)?;
 
     // The files the backup zeroed: left empty, their clusters free.
     let mut emptied = 0u64;
@@ -890,6 +935,9 @@ pub fn shrink<R: Read + Seek>(
                     let mut b = read_stream(&mut fs, &mft_runs, cs, rec * rs, rs)?;
                     if !unfix(&mut b) {
                         return Err(no(format!("file record {rec} is damaged")));
+                    }
+                    if let Some(s) = shape(&b) {
+                        shapes.insert(rec, s);
                     }
                     b
                 }
@@ -988,6 +1036,7 @@ pub fn shrink<R: Read + Seek>(
         if original.get(&r) == Some(&blake3::hash(&raw)) {
             continue;
         }
+        check_record(r, &raw, shapes.get(&r), n)?;
         refix(&mut raw);
         let mut put = |runs: &[Run], raw: &[u8]| -> Result<()> {
             let mut at = 0usize;
@@ -1261,6 +1310,88 @@ mod tests {
         let mut r = record_with_data(&[Run { vcn: 0, lcn: Some(5), len: 1 }]);
         r[0x38 + 8] = 0;
         assert_eq!(empty_data(&mut r).unwrap(), None);
+    }
+
+    /// `$BadClus` (record 8) as Windows 11 formats it: the used part, from
+    /// a 2 GB volume (490,479 clusters of 4 KiB). Its `$Bad` stream is not
+    /// sparse-flagged: a 64-byte header, the name at 64, the mapping pairs
+    /// (one hole as long as the volume) at 72.
+    const BADCLUS: &str = "\
+        46494c4530000300f35320000000000008000100380001007801000000040000\
+        0000000000000000050000000800000004000000000000001000000060000000\
+        00001800000000004800000018000000248bc4277e84dd01248bc4277e84dd01\
+        248bc4277e84dd01248bc4277e84dd0106000000000000000000000000000000\
+        0000000000010000000000000000000000000000000000003000000070000000\
+        000018000000030052000000180001000500000000000500248bc4277e84dd01\
+        248bc4277e84dd01248bc4277e84dd01248bc4277e84dd010000000000000000\
+        000000000000000006000000000000000803240042006100640043006c007500\
+        7300000000000000800000001800000000001800000002000000000018000000\
+        800000005000000001044000000001000000000000000000ee7b070000000000\
+        480000000000000000f0be770000000000f0be77000000000000000000000000\
+        240042006100640003ef7b0700000000ffffffff00000000";
+
+    fn badclus() -> Vec<u8> {
+        let mut b: Vec<u8> =
+            (0..BADCLUS.len() / 2).map(|i| u8::from_str_radix(&BADCLUS[2 * i..2 * i + 2], 16).unwrap()).collect();
+        b.resize(1024, 0);
+        b
+    }
+
+    #[test]
+    fn cutting_the_bad_cluster_list_keeps_its_name() {
+        // A shrink wrote the compressed size over `$Bad`'s name (mapping
+        // pairs at 72 taken for a 72-byte header): Windows then found
+        // record 8 corrupt, would not mount the volume, and a system
+        // volume stopped with NTFS_FILE_SYSTEM on boot.
+        let mut b = badclus();
+        let before = shape(&b).unwrap();
+        let a = data_attr(&b, "$Bad").unwrap();
+        assert!(!has_compressed_size(&b, &a));
+        assert_eq!(runs_of(&b, &a).unwrap(), vec![Run { vcn: 0, lcn: None, len: 490_479 }]);
+        let n = 293_630u64;
+        cut_bad(&mut b, n, 4096).unwrap();
+        let a = data_attr(&b, "$Bad").expect("$Bad is still found by its name");
+        assert_eq!(&b[a.off + 64..a.off + 72], &[0x24, 0, 0x42, 0, 0x61, 0, 0x64, 0], "the name is intact");
+        assert_eq!(runs_of(&b, &a).unwrap(), vec![Run { vcn: 0, lcn: None, len: n }]);
+        assert_eq!(le64(&b, a.off + 24), n - 1);
+        assert_eq!([40, 48].map(|o| le64(&b, a.off + o)), [n * 4096; 2]);
+        assert_eq!(le64(&b, a.off + 56), 0, "nothing was initialized, and still isn't");
+        assert_eq!(shape(&b), Some(before));
+        check_record(8, &b, Some(&before), n).unwrap();
+        // Everything before $Bad is as it was.
+        let orig = badclus();
+        assert_eq!(b[..a.off], orig[..a.off]);
+    }
+
+    #[test]
+    fn compressed_size_only_in_long_headers() {
+        let mut b = record_with_data(&[Run { vcn: 0, lcn: Some(5), len: 3 }]);
+        let a = data_attr(&b, "").unwrap();
+        assert!(!has_compressed_size(&b, &a), "unnamed, mapping pairs at 64");
+        b[a.off + 32] = 72;
+        assert!(has_compressed_size(&b, &a), "unnamed, mapping pairs at 72");
+        // Named, its name at 72: a compressed or sparse named stream.
+        b[a.off + 9] = 1;
+        b[a.off + 10] = 72;
+        assert!(has_compressed_size(&b, &a));
+        b[a.off + 10] = 64;
+        assert!(!has_compressed_size(&b, &a), "named, its name at 64");
+    }
+
+    #[test]
+    fn a_damaging_rewrite_is_caught() {
+        let b = badclus();
+        let s = shape(&b).unwrap();
+        check_record(8, &b, Some(&s), 490_479).unwrap();
+        // The name wiped, as the bug did.
+        let mut d = b.clone();
+        let a = data_attr(&d, "$Bad").unwrap();
+        d[a.off + 64..a.off + 72].fill(0);
+        assert!(check_record(8, &d, Some(&s), 490_479).is_err());
+        // Clusters left past the new end.
+        let r = record_with_data(&[Run { vcn: 0, lcn: Some(1000), len: 10 }]);
+        assert!(check_record(30, &r, shape(&r).as_ref(), 1005).is_err());
+        check_record(30, &r, shape(&r).as_ref(), 1010).unwrap();
     }
 
     #[test]
