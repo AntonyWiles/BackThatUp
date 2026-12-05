@@ -74,12 +74,14 @@ The explorer plan is in `docs\plans\explorer\PLAN.md`.
   (BLAKE3). On demand, or per job: a quick check after every run and a full
   re-read every so many days; a check that finds missing or damaged data
   fails the run.
-- **Verify when done** (on by default, per job): after a partition backup,
+- **Compare with source** (on by default, per job): after a partition backup,
   read the sources again from the same shadow copies and compare every block
   with what was stored, and read every block the new backup needs back off
   the backup disk, bypassing the Windows file cache. For a versioned job,
   every file of the new snapshot is restored in memory and compared with the
-  original. A difference fails the run.
+  original. A difference fails the run. The checks after a run go in this
+  order (compare with source or test restore, then the quick or full check),
+  and the status line names each one, as "check 2 of 2: full check".
 - **Destinations** page: every job's destination, whether it can be
   reached (and if it is a network share), free space, the backup file or
   folder itself with its size and date, every version kept there (full or

@@ -344,7 +344,7 @@ fn subdirs(dir: &str) -> Result<Vec<(String, String)>, String> {
     if btu_jobs::vdisk::is_virtual(dir) {
         return Ok(files::dirs_of(dir));
     }
-    let rd = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+    let rd = std::fs::read_dir(btu_shell::disk_path(dir)).map_err(|e| e.to_string())?;
     let mut v: Vec<(String, String)> = rd
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
@@ -520,14 +520,15 @@ fn find_newer(cov: &Coverage, job: usize, dir: &str, since: u64) -> Found {
     let mut todo = vec![dir.to_string()];
     let mut seen = 0usize;
     while let Some(d) = todo.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(btu_shell::disk_path(&d)) else { continue };
         for e in rd.flatten() {
             seen += 1;
             if seen > LOOK_BUDGET {
                 return Found::TooMany;
             }
             let Ok(md) = e.metadata() else { continue };
-            let full = norm(&e.path().to_string_lossy());
+            // From `d`: `e.path()` carries `\\?\` under an odd name.
+            let full = norm(&Path::new(&d).join(e.file_name()).to_string_lossy());
             if md.is_dir() {
                 if backs_up(&full, true) {
                     todo.push(full);
@@ -1130,12 +1131,12 @@ fn context_menu(ui: &mut egui::Ui, cfg: &Config, cov: &Coverage, paths: &[String
     ui.set_min_width(240.0);
     let one = paths.len() == 1;
     let first = paths.first().cloned().unwrap_or_default();
-    let dir = one && Path::new(&first).is_dir();
+    let dir = one && btu_shell::disk_path(&first).is_dir();
     ui.weak(if one { first.clone() } else { format!("{} items", paths.len()) });
     ui.separator();
     let all_hits: Vec<Hit> = paths
         .iter()
-        .flat_map(|p| cov.hits(p, Path::new(p).is_dir(), 0))
+        .flat_map(|p| cov.hits(p, btu_shell::disk_path(p).is_dir(), 0))
         .collect();
     let mut backing: Vec<usize> = all_hits
         .iter()
@@ -1378,7 +1379,7 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
             let t = v.path_edit.trim().to_string();
             if t.is_empty() || t.eq_ignore_ascii_case("this pc") {
                 acts.push(Act::Navigate(None));
-            } else if Path::new(&t).is_dir() {
+            } else if btu_shell::disk_path(&t).is_dir() {
                 acts.push(Act::Navigate(Some(t)));
             } else {
                 v.path_edit_for = None;
@@ -1395,7 +1396,7 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
             let can = !busy
                 && cov.is_some_and(|c| {
                     targets.iter().any(|p| {
-                        c.hits(p, Path::new(p).is_dir(), 0)
+                        c.hits(p, btu_shell::disk_path(p).is_dir(), 0)
                             .iter()
                             .any(|h| c.enabled(h.job) && h.cover.backs_up())
                     })
@@ -2509,7 +2510,7 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<String, Strin
     match a {
         Act::Navigate(to) => {
             if let Some(p) = &to
-                && !Path::new(p).is_dir()
+                && !btu_shell::disk_path(p).is_dir()
                 && !btu_jobs::vdisk::is_virtual(p)
             {
                 return Err(format!("{p} is not a folder"));
@@ -2524,7 +2525,7 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<String, Strin
             let cov = Coverage::with_mounts(&app.cfg, &disk_mounts(app));
             let mut idx: Vec<usize> = paths
                 .iter()
-                .flat_map(|p| cov.hits(p, Path::new(p).is_dir(), 0))
+                .flat_map(|p| cov.hits(p, btu_shell::disk_path(p).is_dir(), 0))
                 .filter(|h| cov.enabled(h.job) && h.cover.backs_up())
                 .map(|h| h.job)
                 .collect();

@@ -23,7 +23,7 @@ fn key(p: &str) -> String {
 /// Subfolders of `dir`, hidden and system ones left out, in Explorer's order.
 pub fn subfolders(dir: &str) -> Kids {
     use std::os::windows::fs::MetadataExt;
-    let Ok(rd) = std::fs::read_dir(dir) else {
+    let Ok(rd) = std::fs::read_dir(btu_shell::disk_path(dir)) else {
         return Vec::new();
     };
     let mut v: Kids = rd
@@ -32,7 +32,10 @@ pub fn subfolders(dir: &str) -> Kids {
             let md = e.metadata().ok()?;
             let a = md.file_attributes();
             (a & 0x10 != 0 && a & 0x6 == 0).then(|| {
-                (e.file_name().to_string_lossy().into_owned(), e.path().to_string_lossy().into_owned())
+                let name = e.file_name().to_string_lossy().into_owned();
+                // From `dir`: `e.path()` would carry `\\?\` for odd names.
+                let full = std::path::Path::new(dir).join(&name).to_string_lossy().into_owned();
+                (name, full)
             })
         })
         .collect();

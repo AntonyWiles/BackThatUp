@@ -230,7 +230,7 @@ pub fn set_bars(on: bool) {
 /// Scan `path` (again), after any scan already waiting.
 pub fn scan(path: &str) -> Result<String, String> {
     let path = norm(path);
-    if path.is_empty() || !Path::new(&path).is_dir() {
+    if path.is_empty() || !btu_shell::disk_path(&path).is_dir() {
         return Err(format!("{path} is not a folder"));
     }
     let k = key(&path);
@@ -312,7 +312,9 @@ fn work() {
             (root, progress)
         };
         let t0 = Instant::now();
-        let found = sizes::scan(Path::new(&root), threads, &progress);
+        // From `\\?\`, so folders whose names end in a space or a dot are
+        // read as they are; the prefix comes off the keys again below.
+        let found = sizes::scan(&btu_shell::verbatim(&root), threads, &progress);
         let took = t0.elapsed();
         let mut s = store();
         s.running = None;
@@ -324,7 +326,7 @@ fn work() {
                     .into_iter()
                     .map(|(p, t)| {
                         let size = Size { bytes: t.bytes, files: t.files, dirs: t.dirs, at };
-                        (key(&p.to_string_lossy()), size)
+                        (key(&plain(&p.to_string_lossy())), size)
                     })
                     .collect();
                 merge(&mut s, &root, fresh);
@@ -347,6 +349,15 @@ fn work() {
         if let Some(f) = drive_file(&key(&root)) {
             save(&f);
         }
+    }
+}
+
+/// A path read under a `\\?\` root, as it is shown and kept.
+fn plain(p: &str) -> String {
+    if let Some(unc) = p.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        p.strip_prefix(r"\\?\").unwrap_or(p).to_string()
     }
 }
 
@@ -514,7 +525,7 @@ pub fn thousands(n: u64) -> String {
 /// `here` is the folder in view (offered for scanning on its own).
 pub fn controls(ui: &mut egui::Ui, here: Option<&str>) {
     let st = status();
-    let here = here.filter(|h| !h.is_empty() && Path::new(h).is_dir());
+    let here = here.filter(|h| !h.is_empty() && btu_shell::disk_path(h).is_dir());
     let mut msg: Option<Result<String, String>> = None;
     ui.menu_button(style::label(icon::RULER, "Folder sizes"), |ui| {
         ui.set_min_width(260.0);

@@ -59,7 +59,7 @@ fn read(dir: &str) -> Listing {
         read_virtual(dir, &mut l);
         return l;
     }
-    match std::fs::read_dir(dir) {
+    match std::fs::read_dir(btu_shell::disk_path(dir)) {
         Ok(rd) => {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();

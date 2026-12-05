@@ -118,15 +118,26 @@ pub fn transfer(op: Op, from: &[String], to: &str) -> Result<Outcome, String> {
 
 /// Whether some part of `path` ends in a space or a dot: names Windows
 /// allows on disk but the shell and ordinary paths can't reach.
-fn odd_name(path: &str) -> bool {
+pub fn odd_name(path: &str) -> bool {
     path.trim_end_matches('\\')
         .split('\\')
         .skip(1)
         .any(|c| !c.is_empty() && c != "." && c != ".." && (c.ends_with(' ') || c.ends_with('.')))
 }
 
+/// `path` as it should be handed to the file system: ordinary paths stay
+/// as they are, and one with an odd name in it (see `odd_name`) gets `\\?\`
+/// so Windows doesn't trim the name and look up a different item.
+pub fn disk_path(path: &str) -> std::path::PathBuf {
+    let absolute = path.starts_with(r"\\") || path.as_bytes().get(1..3) == Some(b":\\");
+    if absolute && odd_name(path) { verbatim(path) } else { path.into() }
+}
+
 /// `path` with `\\?\` in front, which keeps every name exactly as written.
-fn verbatim(path: &str) -> std::path::PathBuf {
+/// For walking a tree: every path read below it keeps the prefix, so
+/// names further down that end in a space or a dot are reached too.
+/// `path` must be absolute and use backslashes.
+pub fn verbatim(path: &str) -> std::path::PathBuf {
     if path.starts_with(r"\\?\") {
         path.into()
     } else if let Some(unc) = path.strip_prefix(r"\\") {
@@ -255,6 +266,10 @@ mod tests {
         assert!(!odd_name(r"\\server\share\a"));
         assert_eq!(verbatim(r"C:\x").to_string_lossy(), r"\\?\C:\x");
         assert_eq!(verbatim(r"\\s\sh\x").to_string_lossy(), r"\\?\UNC\s\sh\x");
+        assert_eq!(disk_path(r"C:\x\a.txt").to_string_lossy(), r"C:\x\a.txt");
+        assert_eq!(disk_path(r"D:\x\Mazda ").to_string_lossy(), r"\\?\D:\x\Mazda ");
+        assert_eq!(disk_path(r"D:\x\Mazda \a").to_string_lossy(), r"\\?\D:\x\Mazda \a");
+        assert_eq!(disk_path(r"x\Mazda ").to_string_lossy(), r"x\Mazda ");
     }
 
     #[test]

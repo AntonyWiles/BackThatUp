@@ -23,6 +23,68 @@ pub(crate) fn now() -> u64 {
 /// What a running job reports as it goes: a status line.
 pub type Progress<'a> = &'a mut dyn FnMut(&str);
 
+/// The checks a backup job can run after it, named as in its options, so
+/// the status line says which one is running.
+pub const CHECK_COMPARE: &str = "compare with source";
+pub const CHECK_TEST: &str = "test restore";
+pub const CHECK_QUICK: &str = "quick check";
+pub const CHECK_FULL: &str = "full check";
+
+/// The checks this run of `job` will do, in order: comparing with the
+/// source (or a test restore), then the backup file's own check, full when
+/// one is due. Each is shown as "check 1 of 2: ..." while it runs.
+struct Checks {
+    first: Option<&'static str>,
+    file: Option<&'static str>,
+}
+
+impl Checks {
+    fn of(store: &Store, job: &Job) -> Checks {
+        let full = full_verify_due(job, &store.load_state(), now());
+        Checks {
+            first: if job.compare_source {
+                Some(CHECK_COMPARE)
+            } else if job.test_restore > 0 && job.kind != Kind::Partition {
+                Some(CHECK_TEST)
+            } else {
+                None
+            },
+            file: if full {
+                Some(CHECK_FULL)
+            } else if job.verify {
+                Some(CHECK_QUICK)
+            } else {
+                None
+            },
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.file == Some(CHECK_FULL)
+    }
+
+    /// The label for the first check (compare or test restore).
+    fn first_label(&self) -> String {
+        self.label(1, self.first.unwrap_or(CHECK_COMPARE))
+    }
+
+    /// The label for the backup file's check.
+    fn file_label(&self) -> String {
+        self.label(1 + usize::from(self.first.is_some()), self.file.unwrap_or(CHECK_QUICK))
+    }
+
+    fn label(&self, k: usize, name: &str) -> String {
+        let n = usize::from(self.first.is_some()) + usize::from(self.file.is_some());
+        if n > 1 { format!("check {k} of {n}: {name}") } else { name.to_string() }
+    }
+}
+
+/// "1,234 of 56,789 blocks (2%)".
+fn blocks_done(d: u64, t: u64) -> String {
+    let pct = if t > 0 { d as f64 * 100.0 / t as f64 } else { 100.0 };
+    format!("{d} of {t} blocks ({pct:.0}%)")
+}
+
 /// Run one job now and record the result. Returns the record.
 pub fn run_job(store: &Store, job: &Job, progress: Progress) -> RunRecord {
     let started = now();
@@ -255,6 +317,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
             let mut failed = Vec::new();
             // Destination lost data: shown first, even when the run fails.
             let mut lost: Vec<String> = Vec::new();
+            let checks = Checks::of(store, job);
 
             // Sources inside virtual disks: their partitions as drives,
             // read from a shadow copy of the disk files.
@@ -330,7 +393,12 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                             lost.push(restored_warning(src, &snap.restored));
                         }
                         if job.test_restore > 0 || job.compare_source {
-                            progress(if job.compare_source { "verify against source" } else { "test restore" });
+                            let what = if job.compare_source {
+                                "reading every file back and comparing it with the source"
+                            } else {
+                                "restoring a sample of files and comparing them with the source"
+                            };
+                            progress(&format!("{}: {what}  {src}", checks.first_label()));
                             match testrestore::test_restore(
                                 &repo,
                                 &snap,
@@ -349,7 +417,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                                 Ok(t) => {
                                     let m = format!(
                                         "{src}: {} failed for {} files: {}",
-                                        if job.compare_source { "verify against source" } else { "test restore" },
+                                        if job.compare_source { CHECK_COMPARE } else { CHECK_TEST },
                                         t.failures.len(),
                                         t.failures.iter().take(5).cloned().collect::<Vec<_>>().join("; ")
                                     );
@@ -386,7 +454,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                     ));
                 }
             }
-            match verify_after_run(store, job, &mut repo, &mut *progress) {
+            match verify_after_run(store, job, &checks, &mut repo, &mut *progress) {
                 Ok(Some(p)) => parts.push(p),
                 Ok(None) => {}
                 Err(e) => failed.push(e),
@@ -672,7 +740,8 @@ struct Opened {
 /// volume read from one set of shadow copies taken at the same instant
 /// (FAT volumes, and unlettered ones VSS refuses, read live), raw
 /// partitions and disk areas read off the disk. `ignore(root)` gives the
-/// rules for each volume.
+/// rules for each volume. `compare` asks for the compare with the source
+/// afterwards, shown under that label.
 #[allow(clippy::too_many_arguments)]
 pub fn back_up_plan(
     archive: &mut Archive,
@@ -681,7 +750,7 @@ pub fn back_up_plan(
     all_sectors: bool,
     compression: Compression,
     full: bool,
-    compare: bool,
+    compare: Option<&str>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(btu_core::archive::Version, Option<btu_core::archive::CompareReport>), String> {
     use crate::diskplan::Read;
@@ -861,10 +930,12 @@ pub fn back_up_plan(
         before += total;
     }
     let v = b.finish(plan.disks.clone()).map_err(|e| e.to_string())?;
-    let checked = if compare {
-        Some(compare_with_source(archive, &v, &mut opened, all, progress).map_err(|e| format!("verify: {e}"))?)
-    } else {
-        None
+    let checked = match compare {
+        Some(label) => Some(
+            compare_with_source(archive, &v, &mut opened, all, label, progress)
+                .map_err(|e| format!("{CHECK_COMPARE}: {e}"))?,
+        ),
+        None => None,
     };
     // Release the shadow copies before tidying.
     drop(opened);
@@ -880,6 +951,7 @@ fn compare_with_source(
     v: &btu_core::archive::Version,
     opened: &mut [Opened],
     all: u64,
+    label: &str,
     progress: &mut dyn FnMut(&str),
 ) -> Result<btu_core::archive::CompareReport, String> {
     use std::sync::atomic::AtomicU64;
@@ -903,7 +975,7 @@ fn compare_with_source(
                     part_total = t;
                     let done = before + d;
                     progress(&format!(
-                        "verify: source {:.0}% ({} / {}), backup file {:.0}%",
+                        "{label}: source read again {:.0}% ({} / {}), new blocks read back from the backup file {:.0}%",
                         pct(done, all),
                         btu_core_human(done),
                         btu_core_human(all),
@@ -917,7 +989,10 @@ fn compare_with_source(
             r.add(if o.opts.vss { c } else { c.as_live(&o.name) });
         }
         while !reread.is_finished() {
-            progress(&format!("verify: source done, backup file {:.0}%", file_pct()));
+            progress(&format!(
+                "{label}: source done, new blocks read back from the backup file {:.0}%",
+                file_pct()
+            ));
             std::thread::sleep(Duration::from_millis(250));
         }
         let reread = reread
@@ -971,6 +1046,8 @@ fn run_partition(
         ));
     }
     progress(&format!("{kind} backup of {name}"));
+    let checks = Checks::of(store, job);
+    let compare_label = checks.first_label();
     let (v, compared) = back_up_plan(
         &mut archive,
         &plan,
@@ -978,7 +1055,7 @@ fn run_partition(
         job.image_all_sectors,
         job.compression.unwrap_or(Compression::DEFAULT),
         full,
-        job.compare_source,
+        job.compare_source.then_some(compare_label.as_str()),
         progress,
     )?;
     let s = partition::ImageStats {
@@ -1016,7 +1093,7 @@ fn run_partition(
             }
         }
         Some(c) => {
-            let m = format!("verify FAILED: {} blocks differ: {}", c.different, c.problems.join("; "));
+            let m = format!("{CHECK_COMPARE} FAILED: {} blocks differ: {}", c.different, c.problems.join("; "));
             let _ = store.record_check(&job.name, CheckKind::Source, false, &format!("backup {}: {m}", v.id));
             failed.push(m)
         }
@@ -1046,12 +1123,17 @@ fn run_partition(
         }
     }
 
-    let check_full = full_verify_due(job, &store.load_state(), now());
-    if check_full || job.verify {
-        progress(if check_full { "full check" } else { "checking" });
+    let check_full = checks.full();
+    if checks.file.is_some() {
+        let label = checks.file_label();
+        if check_full {
+            progress(&format!("{label}: re-reading every block of every backup in the file"));
+        } else {
+            progress(&format!("{label}: reading every backup's block map"));
+        }
         match archive.verify(check_full, &mut |d, t| {
             if d % 512 == 0 || d == t {
-                progress(&format!("full check: {d} of {t} blocks"));
+                progress(&format!("{label}: re-reading, {}", blocks_done(d, t)));
             }
         }) {
             Ok(r) if r.ok() => {
@@ -1060,18 +1142,22 @@ fn run_partition(
                     progress(&format!("could not save the check time: {e}"));
                 }
                 if check_full {
-                    parts.push(format!("full check OK ({} blocks re-read)", r.blocks));
+                    parts.push(format!("{CHECK_FULL} OK ({} blocks re-read)", r.blocks));
                 } else {
-                    parts.push("check OK".into());
+                    parts.push(format!("{CHECK_QUICK} OK"));
                 }
             }
             Ok(r) => {
-                let m = format!("check FAILED: {}", r.problems.join("; "));
+                let m = format!(
+                    "{} FAILED: {}",
+                    if check_full { CHECK_FULL } else { CHECK_QUICK },
+                    r.problems.join("; ")
+                );
                 let kind = if check_full { CheckKind::Full } else { CheckKind::Quick };
                 let _ = store.record_check(&job.name, kind, false, &m);
                 failed.push(m)
             }
-            Err(e) => failed.push(format!("check: {e}")),
+            Err(e) => failed.push(format!("{}: {e}", if check_full { CHECK_FULL } else { CHECK_QUICK })),
         }
     }
 
@@ -1165,20 +1251,26 @@ pub fn full_verify_due(job: &Job, state: &State, now: u64) -> bool {
 fn verify_after_run(
     store: &Store,
     job: &Job,
+    checks: &Checks,
     repo: &mut Repo,
     progress: Progress,
 ) -> Result<Option<String>, String> {
-    let full = full_verify_due(job, &store.load_state(), now());
-    if !full && !job.verify {
+    if checks.file.is_none() {
         return Ok(None);
     }
-    progress(if full { "full verify" } else { "verifying" });
+    let full = checks.full();
+    let label = checks.file_label();
+    if full {
+        progress(&format!("{label}: re-reading every stored chunk of every snapshot"));
+    } else {
+        progress(&format!("{label}: checking that every snapshot's data is there"));
+    }
     let r = verify::verify(repo, full, &mut |done, total| {
         if done % 256 == 0 || done == total {
-            progress(&format!("full verify: {done} of {total} blocks"));
+            progress(&format!("{label}: re-reading, {}", blocks_done(done as u64, total as u64)));
         }
     })
-    .map_err(|e| format!("verify: {e}"))?;
+    .map_err(|e| format!("{}: {e}", if full { CHECK_FULL } else { CHECK_QUICK }))?;
     let kind = if full { CheckKind::Full } else { CheckKind::Quick };
     let _ = store.record_check(&job.name, kind, r.ok(), &crate::dest::repo_check_words(&r));
     if !r.ok() {
@@ -1199,15 +1291,16 @@ fn verify_after_run(
             bad.push(format!("{} snapshots unreadable", r.bad_snapshots.len()));
         }
         return Err(format!(
-            "verify FAILED: {}; run 'btu verify \"{}\" --full' for details",
+            "{} FAILED: {}; run 'btu verify \"{}\" --full' for details",
+            if full { CHECK_FULL } else { CHECK_QUICK },
             bad.join(", "),
             job.destination
         ));
     }
     if full {
-        Ok(Some(format!("full verify OK ({} chunks re-read)", r.stored)))
+        Ok(Some(format!("{CHECK_FULL} OK ({} chunks re-read)", r.stored)))
     } else {
-        Ok(Some("verify OK".into()))
+        Ok(Some(format!("{CHECK_QUICK} OK")))
     }
 }
 

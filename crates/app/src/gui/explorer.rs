@@ -46,7 +46,8 @@ pub use crate::settings::{ExplorerPrefs as Prefs, SortCol as Col};
 
 /// `C:` is the current directory on C:; the drive itself is `C:\`.
 pub fn norm_dir(d: &str) -> String {
-    let d = d.trim().trim_matches('"');
+    // Not `trim()`: a folder's name can end in a space ("Mazda ").
+    let d = d.trim_start().trim_end_matches(['\r', '\n', '\t']).trim_matches('"');
     if d.len() == 2 && d.ends_with(':') {
         format!("{d}\\")
     } else if d.len() > 3 {
@@ -58,7 +59,7 @@ pub fn norm_dir(d: &str) -> String {
 
 fn read(dir: &str) -> Result<Vec<Entry>, String> {
     use std::os::windows::fs::MetadataExt;
-    let rd = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+    let rd = std::fs::read_dir(btu_shell::disk_path(dir)).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for e in rd.flatten() {
         // On Windows this comes with the directory listing: no extra call.
@@ -68,7 +69,9 @@ fn read(dir: &str) -> Result<Vec<Entry>, String> {
         let ft = md.last_write_time();
         out.push(Entry {
             key: name.to_lowercase(),
-            path: e.path().to_string_lossy().into_owned(),
+            // Built from `dir`, not `e.path()`, which carries `\\?\` when
+            // the folder has an odd name.
+            path: Path::new(dir).join(&name).to_string_lossy().into_owned(),
             dir: attrs & ATTR_DIR != 0,
             size: md.file_size(),
             modified: (ft / 10_000_000).saturating_sub(11_644_473_600),
@@ -645,7 +648,7 @@ pub fn poll_ops(app: &mut App) {
 pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String>, String> {
     match a {
         Act::Open(paths) => {
-            let (dirs, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| Path::new(p).is_dir());
+            let (dirs, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| btu_shell::disk_path(p).is_dir());
             for f in &files {
                 btu_shell::open(f)?;
             }
@@ -1296,6 +1299,7 @@ mod tests {
         assert_eq!(norm_dir("C:\\"), "C:\\");
         assert_eq!(norm_dir("C:\\Users\\"), "C:\\Users");
         assert_eq!(norm_dir("\"D:\\x\""), "D:\\x");
+        assert_eq!(norm_dir("D:\\x\\Mazda \\"), "D:\\x\\Mazda ");
     }
 
     #[test]

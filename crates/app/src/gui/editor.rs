@@ -1845,10 +1845,33 @@ fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
     style::card(ui, |ui| {
         ui.set_width(ui.available_width());
         style::title(ui, icon::DONE, "Check after each run");
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut ed.compare_source, "Verify when done");
-        });
-        if ed.kind != Kind::Partition {
+        ui.label(
+            RichText::new("They run in this order, after the backup. The status line names the one running.")
+                .size(11.5)
+                .color(MUTED),
+        );
+        ui.add_space(4.0);
+        // What a check does, under its switch.
+        let explain = |ui: &mut egui::Ui, text: &str| {
+            ui.horizontal(|ui| {
+                ui.add_space(44.0);
+                ui.add(egui::Label::new(RichText::new(text).size(11.5).color(MUTED)).wrap());
+            });
+            ui.add_space(4.0);
+        };
+        let partition = ed.kind == Kind::Partition;
+        style::switch_row(ui, &mut ed.compare_source, "", "Compare with source");
+        explain(
+            ui,
+            if partition {
+                "Reads the disks again and compares them with what was just stored, and reads the new blocks back \
+                 from the backup file. Takes about as long as the backup."
+            } else {
+                "Reads every file back from the backup and compares it with the source. Takes about as long as the \
+                 backup."
+            },
+        );
+        if !partition {
             ui.horizontal(|ui| {
                 let mut on = ed.test_restore > 0;
                 if style::switch_row(ui, &mut on, "", "Test restore").changed() {
@@ -1859,21 +1882,41 @@ fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
                     ui.label(RichText::new("files").color(MUTED));
                 });
             });
+            explain(
+                ui,
+                if ed.compare_source {
+                    "Restores files picked at random and compares them with the source. Skipped while Compare with \
+                     source is on: that checks every file."
+                } else {
+                    "Restores files picked at random and compares them with the source."
+                },
+            );
         }
-        ui.horizontal(|ui| {
-            style::switch_row(ui, &mut ed.verify, "", "Quick check");
-        });
+        style::switch_row(ui, &mut ed.verify, "", "Quick check");
+        explain(
+            ui,
+            if partition {
+                "Checks every backup's block map in the file reads and nothing it needs is missing. Takes seconds."
+            } else {
+                "Checks every snapshot's data is in the backup. Takes seconds."
+            },
+        );
         ui.horizontal(|ui| {
             let mut on = ed.full_verify_days > 0;
             if style::switch_row(ui, &mut on, "", "Full check").changed() {
                 ed.full_verify_days = if on { 30 } else { 0 };
             }
             ui.add_enabled_ui(on, |ui| {
-                ui.label(RichText::new("read all stored data back every").color(MUTED));
+                ui.label(RichText::new("every").color(MUTED));
                 ui.add(egui::DragValue::new(&mut ed.full_verify_days).range(0..=3650));
                 ui.label(RichText::new("days").color(MUTED));
             });
         });
+        explain(
+            ui,
+            "Reads back and re-checks every stored block of every backup kept, so it takes as long as reading the \
+             whole backup file. Runs in place of the quick check when it is due, and on the first run.",
+        );
     });
     ui.add_space(10.0);
     style::card(ui, |ui| {

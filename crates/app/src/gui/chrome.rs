@@ -154,7 +154,7 @@ fn place_from(s: &str) -> Place {
     if let Some(name) = s.strip_prefix("page:") {
         return Place::Page(PAGE_NAMES.iter().find(|x| x.1 == name).map_or(Tab::Home, |x| x.0));
     }
-    if Path::new(s).is_dir() { Place::Folder(s.to_string()) } else { Place::Page(Tab::Home) }
+    if btu_shell::disk_path(s).is_dir() { Place::Folder(s.to_string()) } else { Place::Page(Tab::Home) }
 }
 
 /// The open tabs and panes, to save.
@@ -720,7 +720,7 @@ fn go_to_typed(app: &mut App, text: &str) {
         return;
     }
     let expanded = expand_env(t);
-    let p = Path::new(&expanded);
+    let p = btu_shell::disk_path(&expanded);
     if p.is_dir() {
         go(app, Place::Folder(expanded));
         return;

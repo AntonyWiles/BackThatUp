@@ -736,7 +736,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
         }
         "menu_items" => {
             let path = arg_str(body, "path")?;
-            let dir = std::path::Path::new(path).is_dir();
+            let dir = btu_shell::disk_path(path).is_dir();
             let n = menu::same_path_key(path);
             let skipped = app.cfg.skip.paths.iter().any(|p| menu::same_path_key(p) == n);
             Ok(json!(menu::path_items(dir, skipped).into_iter().map(|a| a.label(dir)).collect::<Vec<_>>()))

@@ -604,8 +604,8 @@ fn quick_verify_after_each_run_finds_missing_data() {
 
     let rec = runner::run_job(&store, &job, &mut |_| {});
     assert!(rec.ok, "{}", rec.summary);
-    assert!(rec.summary.contains("verify OK"), "{}", rec.summary);
-    assert!(!rec.summary.contains("full verify"), "{}", rec.summary);
+    assert!(rec.summary.contains("quick check OK"), "{}", rec.summary);
+    assert!(!rec.summary.contains("full check"), "{}", rec.summary);
     assert!(store.load_state().last_full_verify.is_empty(), "quick only");
 
     // Lose every chunk, and one of the files. The backup stores the four
@@ -617,7 +617,7 @@ fn quick_verify_after_each_run_finds_missing_data() {
     fs::remove_file(t.0.join("src/f0.txt")).unwrap();
     let rec = runner::run_job(&store, &job, &mut |_| {});
     assert!(!rec.ok, "a missing chunk fails the run: {}", rec.summary);
-    assert!(rec.summary.contains("verify FAILED: 1 chunks missing"), "{}", rec.summary);
+    assert!(rec.summary.contains("quick check FAILED: 1 chunks missing"), "{}", rec.summary);
     assert!(rec.summary.contains("--full"), "says what to run: {}", rec.summary);
     assert!(rec.summary.contains("lost the data of 4 files"), "{}", rec.summary);
     let st = store.load_state();
@@ -631,7 +631,7 @@ fn quick_verify_after_each_run_finds_missing_data() {
         ..job
     };
     let rec = runner::run_job(&store, &off, &mut |_| {});
-    assert!(rec.ok && !rec.summary.contains("verify OK"), "{}", rec.summary);
+    assert!(rec.ok && !rec.summary.contains("check OK"), "{}", rec.summary);
 }
 
 #[test]
@@ -656,7 +656,7 @@ fn a_job_warns_when_the_destination_lost_data() {
         "{}",
         rec.summary
     );
-    assert!(rec.summary.contains("verify OK"), "{}", rec.summary);
+    assert!(rec.summary.contains("quick check OK"), "{}", rec.summary);
 
     // Nothing lost since: no warning.
     let rec = runner::run_job(&store, &job, &mut |_| {});
@@ -672,7 +672,7 @@ fn full_verify_runs_when_due_and_finds_damage() {
     // Never checked: due on the first run.
     let rec = runner::run_job(&store, &job, &mut |_| {});
     assert!(rec.ok, "{}", rec.summary);
-    assert!(rec.summary.contains("full verify OK ("), "{}", rec.summary);
+    assert!(rec.summary.contains("full check OK ("), "{}", rec.summary);
     let first = store.load_state().last_full_verify["full"];
     assert!(first > 0);
 
@@ -682,7 +682,7 @@ fn full_verify_runs_when_due_and_finds_damage() {
     fs::write(&chunks[0], b"not what was stored").unwrap();
     let rec = runner::run_job(&store, &job, &mut |_| {});
     assert!(rec.ok, "{}", rec.summary);
-    assert!(!rec.summary.contains("full verify"), "not due: {}", rec.summary);
+    assert!(!rec.summary.contains("full check"), "not due: {}", rec.summary);
     assert_eq!(store.load_state().last_full_verify["full"], first);
 
     // Eight days later it is due, re-reads everything and fails.
@@ -690,9 +690,9 @@ fn full_verify_runs_when_due_and_finds_damage() {
     let mut lines = Vec::new();
     let rec = runner::run_job(&store, &job, &mut |l| lines.push(l.to_string()));
     assert!(!rec.ok, "{}", rec.summary);
-    assert!(rec.summary.contains("verify FAILED: 1 chunks damaged"), "{}", rec.summary);
-    assert!(lines.iter().any(|l| l == "full verify"), "{lines:?}");
-    assert!(lines.iter().any(|l| l.starts_with("full verify: ") && l.contains(" blocks")));
+    assert!(rec.summary.contains("full check FAILED: 1 chunks damaged"), "{}", rec.summary);
+    assert!(lines.iter().any(|l| l == "full check: re-reading every stored chunk of every snapshot"), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("full check: re-reading, ") && l.contains(" blocks (")), "{lines:?}");
     // A failed check isn't recorded, so the next run checks again.
     assert_eq!(store.load_state().last_full_verify["full"], first - 8 * 86_400);
     let rec = runner::run_job(&store, &job, &mut |_| {});
@@ -715,7 +715,7 @@ fn full_verify_runs_when_due_and_finds_damage() {
     };
     let rec = runner::run_job(&store, &keep_new, &mut |_| {});
     assert!(rec.ok, "{}", rec.summary);
-    assert!(rec.summary.contains("full verify OK"), "{}", rec.summary);
+    assert!(rec.summary.contains("full check OK"), "{}", rec.summary);
     assert!(store.load_state().last_full_verify["full"] > first - 8 * 86_400);
 }
 

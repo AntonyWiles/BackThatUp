@@ -84,7 +84,7 @@ pub fn count_into(
     let mut shown = Instant::now();
     for (root, ignore) in roots {
         // A ticked file is its own root.
-        if let Ok(md) = fs::metadata(root)
+        if let Ok(md) = fs::metadata(btu_shell::disk_path(&root.to_string_lossy()))
             && md.is_file()
         {
             c.files += 1;
@@ -136,7 +136,9 @@ pub fn count_into(
             }
             continue;
         }
-        let mut stack = vec![(root.clone(), String::new())];
+        // From `\\?\`, so folders below whose names end in a space or a
+        // dot are read as they are, not trimmed to a name that isn't there.
+        let mut stack = vec![(btu_shell::verbatim(&rs), String::new())];
         while let Some((dir, rel_dir)) = stack.pop() {
             if cancel.load(Ordering::Relaxed) {
                 return;

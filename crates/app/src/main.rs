@@ -802,7 +802,7 @@ fn cmd_partition_backup(a: &Args) -> Result<(), String> {
         all_sectors,
         compression,
         full,
-        a.flag("--verify"),
+        a.flag("--verify").then_some(runner::CHECK_COMPARE),
         &mut |m| status.show(|| m.to_string()),
     );
     status.clear();

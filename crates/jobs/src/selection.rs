@@ -25,7 +25,9 @@ pub struct Selection {
 
 /// `C:/Users/x/` -> `C:\Users\x`; a drive stays `C:\`.
 pub fn norm(p: &str) -> String {
-    let mut s = p.trim().replace('/', "\\");
+    // A trailing space can be part of a name ("Mazda "), so only line
+    // breaks and tabs come off the end.
+    let mut s = p.trim_start().trim_end_matches(['\r', '\n', '\t']).replace('/', "\\");
     while s.ends_with('\\') && s.len() > 3 {
         s.pop();
     }
@@ -264,6 +266,8 @@ mod tests {
         assert_eq!(norm("c:/users/"), "c:\\users");
         assert_eq!(norm("C:"), "C:\\");
         assert_eq!(norm("C:\\"), "C:\\");
+        assert_eq!(norm("D:\\x\\Mazda \\"), "D:\\x\\Mazda ");
+        assert_eq!(norm("  D:\\x\r\n"), "D:\\x");
         assert!(within("C:\\Users\\A", "c:\\users"));
         assert!(within("C:\\Users", "C:\\"));
         assert!(!within("C:\\Users2", "C:\\Users"));

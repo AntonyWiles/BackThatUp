@@ -119,7 +119,7 @@ pub fn list(dir: &str) -> Result<Vec<Entry>, String> {
             })
             .collect());
     }
-    let rd = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+    let rd = std::fs::read_dir(btu_shell::disk_path(dir)).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
