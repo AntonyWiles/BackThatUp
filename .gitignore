@@ -32,3 +32,6 @@ desktop.ini
 
 # QEMU screen size tools\qmp.py remembers
 /tools/screen-size.txt
+
+# Private, machine-specific agent rules (never commit)
+/CLAUDE.local.md
