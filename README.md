@@ -362,7 +362,10 @@ on BIOS (tried in QEMU; Secure Boot on is not tried yet, though everything
 the firmware loads is signed by Microsoft). The image is changed with DISM in a
 copy under `%TEMP%` (`--work DIR` elsewhere; about 4 GB, local NTFS), so
 nothing on the PC changes. `--wim` uses another WinPE or WinRE image,
-`--exe` another `btu.exe`. The ISO itself is written by btu (ISO 9660 and
+`--exe` another `btu.exe`. `--windows <Windows install ISO>` builds from
+a Microsoft Windows ISO instead of this PC: its boot files, laid out as on
+it (Secure Boot policy files included; without them the boot manager stops
+with 0xc000000f when Secure Boot is on), and its WinRE. The ISO itself is written by btu (ISO 9660 and
 Joliet with a UDF bridge, El Torito for BIOS and UEFI), so no ADK is needed.
 Attach it to a VM, burn it, or write it to USB.
 

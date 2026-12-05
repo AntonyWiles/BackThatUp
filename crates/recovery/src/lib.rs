@@ -3,7 +3,10 @@
 //! place of the recovery menu, plus the Microsoft-signed boot files from
 //! `%windir%\Boot`, written by our own ISO writer ([`iso`]). It boots on
 //! UEFI and BIOS machines; everything the firmware loads is signed by
-//! Microsoft, so Secure Boot should accept it (not tried yet).
+//! Microsoft. With `--windows`, every boot file and the image come from a
+//! Windows install ISO instead, laid out as on it, Secure Boot policy files
+//! (`boot.stl`, `winsipolicy.p7b`, `cipolicies`) included: the boot manager
+//! reads those only under Secure Boot and stops with 0xc000000f without them.
 //!
 //! Changing the image goes through DISM, so building needs administrator
 //! rights. Nothing on the PC is changed: the image is copied first.
@@ -26,6 +29,11 @@ pub struct Options {
     pub exe: PathBuf,
     /// A WinPE or WinRE `.wim` to use instead of this PC's WinRE.
     pub wim: Option<PathBuf>,
+    /// A Windows install ISO (or a folder holding its files) to build from
+    /// instead of this PC: every boot file comes from it, and the image is
+    /// its WinRE unless `wim` is given. Nothing from this PC goes on the
+    /// disc but btu and its fonts.
+    pub windows: Option<PathBuf>,
     /// Folder for the copy of the image while it is changed (needs about
     /// 4 GB, on a local NTFS drive). Default: `%TEMP%`.
     pub work: Option<PathBuf>,
@@ -121,16 +129,20 @@ fn dism(mount: &Path, args: &[&str]) -> Result<String, String> {
 
 impl Mount {
     fn new(wim: &Path, dir: &Path) -> Result<Mount, String> {
+        Mount::open(wim, dir, false)
+    }
+
+    /// Image 1 of `wim` at `dir`; `read_only` for an image that is only
+    /// read from (it may be on read-only media).
+    fn open(wim: &Path, dir: &Path, read_only: bool) -> Result<Mount, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        dism(
-            dir,
-            &[
-                "/Mount-Image",
-                &format!("/ImageFile:{}", wim.display()),
-                "/Index:1",
-                &format!("/MountDir:{}", dir.display()),
-            ],
-        )?;
+        let image = format!("/ImageFile:{}", wim.display());
+        let at = format!("/MountDir:{}", dir.display());
+        let mut args = vec!["/Mount-Image", image.as_str(), "/Index:1", at.as_str()];
+        if read_only {
+            args.push("/ReadOnly");
+        }
+        dism(dir, &args)?;
         Ok(Mount {
             dir: dir.to_path_buf(),
             done: false,
@@ -329,17 +341,141 @@ fn bios_highest_mode(entries: &mut [iso::Entry], work: &Path, say: &mut dyn FnMu
     }
 }
 
+/// The files of a Windows install disc: a folder, or an ISO mounted
+/// read-only for as long as this lives.
+struct WindowsMedia {
+    root: PathBuf,
+    /// The ISO this mounted (dismounted on drop).
+    mounted: Option<PathBuf>,
+}
+
+/// PowerShell, for the disk image cmdlets.
+fn powershell(script: &str) -> Result<String, String> {
+    run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script])
+}
+
+impl WindowsMedia {
+    fn open(p: &Path) -> Result<WindowsMedia, String> {
+        if p.is_dir() {
+            return Ok(WindowsMedia { root: p.to_path_buf(), mounted: None });
+        }
+        if !p.is_file() {
+            return Err(format!("{} is not there", p.display()));
+        }
+        let quoted = p.display().to_string().replace('\'', "''");
+        // An ISO already mounted is used where it is, and left mounted.
+        let letter = |s: &str| s.lines().map(str::trim).find(|l| l.len() == 1).map(str::to_string);
+        let attached = powershell(&format!(
+            "$i = Get-DiskImage -ImagePath '{quoted}'; if ($i.Attached) {{ ($i | Get-Volume).DriveLetter }}"
+        ))?;
+        let (l, mounted) = match letter(&attached) {
+            Some(l) => (l, None),
+            None => {
+                let out = powershell(&format!(
+                    "(Mount-DiskImage -ImagePath '{quoted}' -Access ReadOnly -PassThru | Get-Volume).DriveLetter"
+                ))?;
+                let l = letter(&out).ok_or_else(|| format!("{} mounted without a drive letter", p.display()))?;
+                (l, Some(p.to_path_buf()))
+            }
+        };
+        let root = PathBuf::from(format!("{l}:\\"));
+        let media = WindowsMedia { root, mounted };
+        if !media.root.join("efi").is_dir() || !media.root.join("sources").is_dir() {
+            return Err(format!("{} is not a Windows install disc (no efi and sources folders)", p.display()));
+        }
+        Ok(media)
+    }
+
+    /// The disc's WinRE: `Windows\System32\Recovery\Winre.wim` in image 1
+    /// of its install image, copied to `to`.
+    fn winre(&self, work: &Path, to: &Path, say: &mut dyn FnMut(&str)) -> Result<(), String> {
+        let install = self.root.join(r"sources\install.wim");
+        if !install.is_file() {
+            return Err(format!(
+                "{} has no sources\\install.wim (an install.esd can't be opened): give the image with --wim",
+                self.root.display()
+            ));
+        }
+        say("opening the Windows image on the disc");
+        let m = Mount::open(&install, &work.join("install"), true)?;
+        say("copying its recovery image");
+        let winre = m.dir.join(r"Windows\System32\Recovery\Winre.wim");
+        let r = std::fs::copy(&winre, to).map(|_| ()).map_err(|e| format!("copying {}: {e}", winre.display()));
+        drop(m);
+        r
+    }
+}
+
+impl Drop for WindowsMedia {
+    fn drop(&mut self) {
+        if let Some(p) = &self.mounted {
+            let quoted = p.display().to_string().replace('\'', "''");
+            let _ = powershell(&format!("Dismount-DiskImage -ImagePath '{quoted}' | Out-Null"));
+        }
+    }
+}
+
+/// Every boot file of a Windows install disc, laid out as on it: `bootmgr`,
+/// `bootmgr.efi` and the whole `boot` and `efi` folders (BCDs, boot.sdi,
+/// fonts, and the Secure Boot policy files the boot manager reads when
+/// Secure Boot is on), with `wim` as `sources/boot.wim`. El Torito: the
+/// disc's own BIOS and no-prompt UEFI images.
+fn boot_files_from(root: &Path, wim: &Path) -> Result<(Vec<iso::Entry>, iso::Boot), String> {
+    let file = |path: String, p: PathBuf| iso::Entry {
+        path,
+        src: iso::Source::File(p),
+    };
+    let mut v = Vec::new();
+    for name in ["bootmgr", "bootmgr.efi"] {
+        let p = root.join(name);
+        if !p.is_file() {
+            return Err(format!("{} is missing", p.display()));
+        }
+        v.push(file(name.into(), p));
+    }
+    for dir in ["boot", "efi"] {
+        let files = files_under(&root.join(dir));
+        if files.is_empty() {
+            return Err(format!("{} is missing", root.join(dir).display()));
+        }
+        for (rel, p) in files {
+            v.push(file(format!("{dir}/{}", rel.to_lowercase()), p));
+        }
+    }
+    v.push(file("sources/boot.wim".into(), wim.to_path_buf()));
+    let read = |p: PathBuf| std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()));
+    let efi = root.join(r"efi\microsoft\boot\efisys_noprompt.bin");
+    let efi = if efi.is_file() { efi } else { root.join(r"efi\microsoft\boot\efisys.bin") };
+    let el = iso::Boot {
+        bios: Some(read(root.join(r"boot\etfsboot.com"))?),
+        efi: Some(read(efi)?),
+    };
+    Ok((v, el))
+}
+
 /// Build the ISO. `say` gets each step.
 pub fn build(o: &Options, say: &mut dyn FnMut(&str)) -> Result<(), String> {
-    let source = match &o.wim {
-        Some(w) => w.clone(),
-        None => find_winre()?,
+    let media = match &o.windows {
+        Some(p) => {
+            say(&format!("opening {}", p.display()));
+            Some(WindowsMedia::open(p)?)
+        }
+        None => None,
     };
     let base = o.work.clone().unwrap_or_else(std::env::temp_dir);
     let work = base.join(format!("btu-recovery-{}", std::process::id()));
     remove_tree(&work);
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     let r = (|| {
+        let source = match (&o.wim, &media) {
+            (Some(w), _) => w.clone(),
+            (None, Some(m)) => {
+                let to = work.join("winre-source.wim");
+                m.winre(&work, &to, say)?;
+                to
+            }
+            (None, None) => find_winre()?,
+        };
         say("copying the recovery image");
         let wim = work.join("boot.wim");
         std::fs::copy(&source, &wim).map_err(|e| format!("copying {}: {e}", source.display()))?;
@@ -356,7 +492,10 @@ pub fn build(o: &Options, say: &mut dyn FnMut(&str)) -> Result<(), String> {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         customize(&wim, &work.join("mount"), &o.exe, say)?;
-        let (mut entries, boot) = boot_files(&wim)?;
+        let (mut entries, boot) = match &media {
+            Some(m) => boot_files_from(&m.root, &wim)?,
+            None => boot_files(&wim)?,
+        };
         bios_highest_mode(&mut entries, &work, say);
         say("writing the ISO");
         let mut last = 0u64;

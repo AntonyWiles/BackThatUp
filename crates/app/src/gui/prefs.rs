@@ -467,7 +467,7 @@ fn start_iso(app: &mut App, ctx: &egui::Context) {
     };
     let out = std::path::PathBuf::from(app.prefs.iso.trim());
     app.spawn(ctx, "Making the recovery ISO", None, move |set, _| {
-        let o = btu_recovery::Options { out: out.clone(), exe, wim: None, work: None };
+        let o = btu_recovery::Options { out: out.clone(), exe, wim: None, windows: None, work: None };
         Done::Message(btu_recovery::build(&o, &mut |m| set(m.to_string())).map(|()| {
             let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
             format!("Wrote {} ({})", out.display(), btu_scan::human_bytes(size))

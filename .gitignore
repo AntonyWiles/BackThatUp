@@ -10,6 +10,9 @@
 # Release build and recovery ISO
 /dist/
 
+# Windows install ISO and its work files for building the recovery ISO
+/.winsrc/
+
 # Test scratch areas
 /scratch/
 /test-output/

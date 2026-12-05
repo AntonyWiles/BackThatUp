@@ -240,12 +240,14 @@ CLEAN UP:
                                     on, it first asks Windows to restart it as
                                     administrator
     --no-elevate                    Never ask to restart as administrator
-    recovery-iso <out.iso> [--wim FILE] [--exe FILE] [--work DIR]
+    recovery-iso <out.iso> [--windows ISO] [--wim FILE] [--exe FILE] [--work DIR]
                                     Make a bootable recovery ISO (UEFI and BIOS): this
                                     PC's Windows RE with btu in it, opening on Restore.
-                                    Needs administrator rights. --wim: another WinPE/WinRE
-                                    image; --exe: the btu.exe to put on it; --work: where
-                                    to change the image (about 4 GB, local NTFS)
+                                    Needs administrator rights. --windows: a Windows
+                                    install ISO (or its files) to take the boot files and
+                                    Windows RE from instead of this PC; --wim: another
+                                    WinPE/WinRE image; --exe: the btu.exe to put on it;
+                                    --work: where to change the image (about 4 GB, NTFS)
     recovery [--api]                The recovery window (what the ISO starts)
     ctl <command> [key=value...]    Send a command to a window started with --api,
                                     e.g. 'ctl state', 'ctl tab tab=restore',
@@ -339,7 +341,7 @@ fn main() -> ExitCode {
             mount::serve(Path::new(rec), Path::new(&p[0]), v, part, a.opt("--trace").map(Path::new))
         }),
         "unmount" => Args::parse(rest, &[], &[]).and_then(|a| cmd_unmount(&store, &a)),
-        "recovery-iso" => Args::parse(rest, &["--wim", "--exe", "--work"], &[]).and_then(|a| cmd_recovery_iso(&a)),
+        "recovery-iso" => Args::parse(rest, &["--windows", "--wim", "--exe", "--work"], &[]).and_then(|a| cmd_recovery_iso(&a)),
         "recovery" => Args::parse(rest, &[], &["--api"]).and_then(|a| {
             hide_own_console();
             applog::log(&format!("recovery window starting: btu {}", env!("CARGO_PKG_VERSION")));
@@ -1096,7 +1098,7 @@ fn cmd_ls(a: &Args) -> Result<(), String> {
 }
 
 fn cmd_recovery_iso(a: &Args) -> Result<(), String> {
-    let p = a.positional(1, 0, "recovery-iso <out.iso> [--wim FILE] [--exe FILE] [--work DIR]")?;
+    let p = a.positional(1, 0, "recovery-iso <out.iso> [--windows ISO] [--wim FILE] [--exe FILE] [--work DIR]")?;
     if !elevate::is_elevated() {
         return Err("making a recovery ISO needs administrator rights (DISM changes a copy of the recovery image)".into());
     }
@@ -1108,6 +1110,7 @@ fn cmd_recovery_iso(a: &Args) -> Result<(), String> {
         out: PathBuf::from(&p[0]),
         exe,
         wim: a.opt("--wim").map(PathBuf::from),
+        windows: a.opt("--windows").map(PathBuf::from),
         work: a.opt("--work").map(PathBuf::from),
     };
     let started = std::time::Instant::now();
