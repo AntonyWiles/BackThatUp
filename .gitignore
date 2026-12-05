@@ -24,8 +24,8 @@
 Thumbs.db
 desktop.ini
 
-# Local agent settings
-.claude/settings.local.json
+# Claude Code: everything in .claude/ stays local, never in the repo
+/.claude/
 
 # VM link: logs and results the test-vm VM writes here (tools\vmlink-setup.ps1)
 /vmlink/
