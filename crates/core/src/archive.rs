@@ -945,7 +945,7 @@ impl Archive {
             version: v,
             pos: 0,
             cached: VecDeque::new(),
-            stored: VecDeque::new(),
+            shared: Arc::new(crate::split::SharedFiles::new(self.segs())),
         })
     }
 
@@ -1745,13 +1745,12 @@ pub struct VersionReader {
     /// The last few blocks decoded, newest first: a filesystem reader
     /// (shrink planning, browsing) goes back and forth between a few.
     cached: VecDeque<(usize, Vec<u8>)>,
-    /// The last few blocks read as stored, newest first, for
-    /// [`Pieces`](crate::pipeline::Pieces): a shrunk volume's moved data
-    /// comes a few clusters at a time from the same blocks.
-    stored: VecDeque<(usize, Arc<crate::pipeline::Stored>)>,
+    /// The same files for the restore workers, which read blocks
+    /// themselves, several at once.
+    shared: Arc<crate::split::SharedFiles>,
 }
 
-/// Blocks [`VersionReader`] keeps decoded, and as stored.
+/// Blocks [`VersionReader`] keeps decoded.
 const READER_CACHE: usize = 4;
 
 impl VersionReader {
@@ -1779,30 +1778,16 @@ impl VersionReader {
         Ok(&self.cached[0].1)
     }
 
-    /// Block `i` as stored, not yet decoded.
-    fn stored(&mut self, i: usize) -> Result<crate::pipeline::Stored> {
+    /// Block `i` as stored, not read yet: a worker reads and decodes it.
+    fn stored(&self, i: usize) -> crate::pipeline::Stored {
         let b = self.blocks[i];
-        let obj = self.files.read_at(b.pos, u64::from(b.stored))?;
-        Ok(crate::pipeline::Stored {
+        crate::pipeline::Stored {
             key: b.pos,
-            obj,
+            obj: crate::pipeline::Obj::At(self.shared.clone(), b.pos, b.stored),
             length: b.length,
             hash: b.hash,
             what: format!("{}: block at partition offset {:#x}", self.path.display(), b.offset),
-        })
-    }
-
-    fn stored_cached(&mut self, i: usize) -> Result<Arc<crate::pipeline::Stored>> {
-        if let Some(k) = self.stored.iter().position(|c| c.0 == i) {
-            let c = self.stored.remove(k).expect("found");
-            let s = c.1.clone();
-            self.stored.push_front(c);
-            return Ok(s);
         }
-        let s = Arc::new(self.stored(i)?);
-        self.stored.push_front((i, s.clone()));
-        self.stored.truncate(READER_CACHE);
-        Ok(s)
     }
 }
 
@@ -1817,7 +1802,7 @@ impl crate::pipeline::Pieces for VersionReader {
             let b = self.blocks[i];
             let from = pos.max(b.offset);
             let to = end.min(b.offset + u64::from(b.length));
-            let s = self.stored_cached(i)?;
+            let s = Arc::new(self.stored(i));
             out.push(crate::pipeline::Piece {
                 at: at + (from - pos) as usize,
                 from: crate::pipeline::PieceSrc::Stored(s),
@@ -1914,7 +1899,7 @@ impl BlockSource for VersionReader {
         self.load(i).map(<[u8]>::to_vec)
     }
     fn fetch(&mut self, i: usize) -> Result<crate::pipeline::Fetched> {
-        self.stored(i).map(crate::pipeline::Fetched::stored)
+        Ok(crate::pipeline::Fetched::stored(self.stored(i)))
     }
     fn zeros(&self) -> Option<Vec<(u64, u64)>> {
         Some(self.part.zeros.clone())

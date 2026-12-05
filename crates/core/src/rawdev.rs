@@ -28,7 +28,7 @@ const GENERIC_WRITE: u32 = 0x4000_0000;
 /// Bytes per write; larger writes are split.
 const SLOT: usize = 1 << 20;
 /// Writes in flight at once.
-const DEPTH: usize = 8;
+const DEPTH: usize = 16;
 const ALIGN: usize = 4096;
 
 struct Slot {

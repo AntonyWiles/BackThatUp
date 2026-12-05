@@ -432,6 +432,30 @@ impl Files {
     }
 }
 
+/// [`Files`] for several threads at once: each read takes a set of open
+/// files nobody is using (or opens another), so reads don't wait on each
+/// other.
+pub(crate) struct SharedFiles {
+    segs: Vec<Seg>,
+    pool: std::sync::Mutex<Vec<Files>>,
+}
+
+impl SharedFiles {
+    pub fn new(segs: Vec<Seg>) -> SharedFiles {
+        SharedFiles { segs, pool: std::sync::Mutex::new(Vec::new()) }
+    }
+}
+
+impl crate::pipeline::Load for SharedFiles {
+    fn load(&self, pos: u64, len: u32) -> Result<Vec<u8>> {
+        let taken = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let mut f = taken.unwrap_or_else(|| Files::new(self.segs.clone()));
+        let r = f.read_at(pos, u64::from(len));
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+        r
+    }
+}
+
 /// The error for a position no file holds.
 pub(crate) fn missing_at(pos: u64) -> Error {
     match id_of(pos) {

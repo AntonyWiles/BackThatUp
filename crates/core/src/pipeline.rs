@@ -3,9 +3,11 @@
 //! order, so reading, decoding and writing all go on at once.
 //!
 //! A [`BlockSource`] says where block `i` comes from with
-//! [`BlockSource::fetch`]: the stored, still compressed bytes of one or
-//! more backup blocks and which parts of them go where. The decoding
-//! happens later, on a worker.
+//! [`BlockSource::fetch`]: one or more backup blocks as stored (or just
+//! where they are stored) and which parts of them go where. Reading what
+//! is not read yet and decoding happen later, on a worker, so several
+//! reads are under way at once: a backup on a network share or an SSD
+//! gives far more with a queue than one read at a time.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
@@ -15,11 +17,23 @@ use crate::error::{Error, Result};
 use crate::object;
 use crate::partition::BlockSource;
 
+/// Reads stored bytes; shared by the workers, so it must take reads from
+/// several threads at once.
+pub trait Load: Send + Sync {
+    fn load(&self, pos: u64, len: u32) -> Result<Vec<u8>>;
+}
+
+/// A stored block's bytes: read already, or where to read them.
+pub enum Obj {
+    Bytes(Vec<u8>),
+    At(Arc<dyn Load>, u64, u32),
+}
+
 /// A backup block as stored: still compressed.
 pub struct Stored {
     /// Where it is in the backup; the same block always has the same key.
     pub key: u64,
-    pub obj: Vec<u8>,
+    pub obj: Obj,
     pub length: u32,
     /// BLAKE3 of the raw block.
     pub hash: [u8; 32],
@@ -31,7 +45,15 @@ impl Stored {
     /// Decompress and check length and hash.
     pub fn decode(&self) -> Result<Vec<u8>> {
         let bad = |why: String| Error::Corrupt(format!("{}: {why}", self.what));
-        let data = object::decode(&self.obj).map_err(|e| bad(e.to_string()))?;
+        let read;
+        let obj = match &self.obj {
+            Obj::Bytes(b) => b.as_slice(),
+            Obj::At(l, pos, len) => {
+                read = l.load(*pos, *len).map_err(|e| bad(e.to_string()))?;
+                read.as_slice()
+            }
+        };
+        let data = object::decode(obj).map_err(|e| bad(e.to_string()))?;
         if data.len() != self.length as usize {
             return Err(bad(format!("decoded {} bytes, expected {}", data.len(), self.length)));
         }
@@ -179,17 +201,20 @@ pub trait Pieces: Read + Seek {
 
 /// Decoded blocks kept for pieces: a shrunk volume's moved data comes from
 /// all over, often a few clusters at a time from the same blocks.
-const CACHED: usize = 16;
+const CACHED: usize = 64;
 
 /// Hand blocks `which` (in that order) of `src` to `sink`, in order, read
-/// on this thread and decoded on workers, a few blocks ahead.
+/// and decoded on workers, a few blocks ahead. This thread only says
+/// where each block is and hands it on, so the sink (disk writes) never
+/// waits for a read.
 pub fn run(
     src: &mut dyn BlockSource,
     which: impl IntoIterator<Item = usize>,
     sink: &mut dyn FnMut(usize, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
-    let ahead = (threads * 2).max(4) as u64;
+    // Workers mostly wait on reads, so a few cores still get as many.
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(8, 16);
+    let ahead = (threads * 2) as u64;
     let cache = Cache::new(CACHED);
     let mut which = which.into_iter();
     let (job_tx, job_rx) = mpsc::channel::<(u64, Fetched)>();
@@ -274,7 +299,7 @@ mod tests {
             let raw = &self.0[i];
             Ok(Fetched::stored(Stored {
                 key: i as u64,
-                obj: object::encode(raw, Compression::Fast),
+                obj: Obj::Bytes(object::encode(raw, Compression::Fast)),
                 length: raw.len() as u32,
                 hash: *blake3::hash(raw).as_bytes(),
                 what: format!("block {i}"),
@@ -317,7 +342,7 @@ mod tests {
         let raw: Vec<u8> = (0..8192u32).map(|i| (i % 253) as u8).collect();
         let s = Arc::new(Stored {
             key: 7,
-            obj: object::encode(&raw, Compression::Fast),
+            obj: Obj::Bytes(object::encode(&raw, Compression::Fast)),
             length: raw.len() as u32,
             hash: *blake3::hash(&raw).as_bytes(),
             what: "b".into(),

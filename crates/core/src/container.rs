@@ -412,7 +412,7 @@ impl ContainerReader {
         }
         Ok(crate::pipeline::Stored {
             key: e.pos,
-            obj,
+            obj: crate::pipeline::Obj::Bytes(obj),
             length: e.length,
             hash: e.hash,
             what: format!("{}: block at offset {:#x}", self.path.display(), e.offset),
