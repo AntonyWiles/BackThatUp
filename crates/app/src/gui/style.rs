@@ -34,6 +34,10 @@ pub mod icon {
     pub const DELETE: &str = "\u{E74D}";
     pub const ADD: &str = "\u{E710}";
     pub const CLOSE: &str = "\u{E711}";
+    pub const MINIMIZE: &str = "\u{E921}";
+    pub const MAXIMIZE: &str = "\u{E922}";
+    pub const RESTORE: &str = "\u{E923}";
+    pub const WIN_CLOSE: &str = "\u{E8BB}";
     pub const CLOCK: &str = "\u{E823}";
     pub const CALENDAR: &str = "\u{E787}";
     pub const SETTINGS: &str = "\u{E713}";

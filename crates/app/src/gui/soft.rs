@@ -133,7 +133,11 @@ impl Soft {
         if self.fill {
             attrs = attrs.with_maximized(true);
         } else {
-            attrs = attrs.with_min_inner_size(LogicalSize::new(super::MIN_SIZE[0], super::MIN_SIZE[1]));
+            // Shown once the tab strip has taken over the title bar and the
+            // window is in place (see below).
+            attrs = attrs
+                .with_min_inner_size(LogicalSize::new(super::MIN_SIZE[0], super::MIN_SIZE[1]))
+                .with_visible(false);
         }
         let place = match self.place.filter(|p| on_screen(el, p)) {
             _ if self.fill => None,
@@ -145,8 +149,8 @@ impl Soft {
             None => first_place(el),
         };
         match place {
-            Some((pos, size, max)) => {
-                attrs = attrs.with_position(pos).with_inner_size(size).with_maximized(max);
+            Some((pos, size, _)) => {
+                attrs = attrs.with_position(pos).with_inner_size(size);
                 self.normal = Some((pos, size));
             }
             None if self.fill => {}
@@ -181,7 +185,21 @@ impl Soft {
                 if self.elevated {
                     super::dropfiles::accept(w.hwnd.get());
                 }
+                if !self.fill {
+                    // The tab strip is the title bar. Sizes are the whole
+                    // window's, frame included.
+                    btu_shell::caption::install(w.hwnd.get());
+                    if let Some((pos, size, _)) = place {
+                        btu_shell::caption::place(w.hwnd.get(), pos.x, pos.y, size.width as i32, size.height as i32);
+                    }
+                }
             }
+        }
+        if !self.fill {
+            if place.is_some_and(|p| p.2) {
+                window.set_maximized(true);
+            }
+            window.set_visible(true);
         }
         let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
         let surface =
@@ -230,7 +248,7 @@ impl Soft {
     }
 
     /// Remember the normal place: not while maximized or minimized.
-    fn track(&mut self, pos: Option<PhysicalPosition<i32>>, size: Option<PhysicalSize<u32>>) {
+    fn track(&mut self, pos: Option<PhysicalPosition<i32>>) {
         let Some(win) = self.win.as_ref() else { return };
         let w = &win.window;
         if w.is_maximized() || w.is_minimized() == Some(true) {
@@ -238,7 +256,9 @@ impl Soft {
         }
         let Ok(p) = w.outer_position() else { return };
         let pos = pos.unwrap_or(p);
-        let size = size.unwrap_or_else(|| w.inner_size());
+        // The whole window: with the tab strip as title bar, the inner size
+        // doesn't say what size to open at.
+        let size = if self.fill { w.inner_size() } else { w.outer_size() };
         if pos.x <= -30_000 || size.width == 0 || size.height == 0 {
             return;
         }
@@ -374,10 +394,10 @@ impl ApplicationHandler<Wake> for Soft {
         match event {
             // Moving doesn't change the contents (see NoRepaintOnMove).
             WindowEvent::Moved(p) => {
-                self.track(Some(p), None);
+                self.track(Some(p));
                 return;
             }
-            WindowEvent::Resized(s) => self.track(None, Some(s)),
+            WindowEvent::Resized(_) => self.track(None),
             WindowEvent::CloseRequested => {
                 self.close(el);
                 return;

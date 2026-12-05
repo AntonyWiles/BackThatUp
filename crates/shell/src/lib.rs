@@ -5,6 +5,7 @@
 //!
 //! Nothing here knows about egui; the GUI calls in with plain paths.
 
+pub mod caption;
 pub mod clipboard;
 pub mod drag;
 pub mod fileop;

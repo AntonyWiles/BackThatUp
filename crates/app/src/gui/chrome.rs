@@ -468,16 +468,27 @@ pub fn keys(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-/// The tab strip along the top of the window.
+/// Height of the tab strip, which is also the window's title bar.
+const STRIP: f32 = 40.0;
+/// Width of each window button (minimize, maximize, close).
+const WIN_BUTTON: f32 = 46.0;
+
+/// The tab strip along the top of the window. It is the title bar too: the
+/// space around the tabs drags the window, and the window buttons sit at
+/// its right end.
 pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
     egui::Panel::top("tabs")
-        .exact_size(40.0)
-        .frame(egui::Frame::new().fill(NAV).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 0 }))
+        .exact_size(STRIP)
+        .frame(egui::Frame::new().fill(NAV))
         .show(ui, |ui| {
+            let full = ui.max_rect();
+            let mut hot = Vec::new();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                ui.add_space(8.0);
                 let n = app.tabs.len();
-                let room = ui.available_width() - 40.0;
+                // Keep some title bar free to drag the window by.
+                let room = ui.available_width() - 40.0 - 3.0 * WIN_BUTTON - 56.0;
                 let w = (room / n as f32).clamp(90.0, 240.0);
                 let mut switch_to = None;
                 let mut close_it = None;
@@ -485,7 +496,10 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
                     let page = if i == app.cur { app.tab } else { app.tabs[i].panes[app.tabs[i].active].page };
                     let (title, path, ic) = tab_label(&app.tabs[i], page);
                     let active = i == app.cur;
-                    let (rect, r) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+                    let (slot, _) = ui.allocate_exact_size(vec2(w, STRIP), Sense::hover());
+                    let rect = Rect::from_min_max(slot.left_top() + vec2(0.0, 6.0), slot.right_bottom());
+                    let r = ui.interact(rect, egui::Id::unique(("tab", i)), Sense::click());
+                    hot.push(rect);
                     let p = ui.painter();
                     let rounding = egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
                     if active {
@@ -534,7 +548,10 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
                         }
                     });
                 }
-                let (rect, r) = ui.allocate_exact_size(vec2(32.0, 30.0), Sense::click());
+                let (slot, _) = ui.allocate_exact_size(vec2(32.0, STRIP), Sense::hover());
+                let rect = Rect::from_center_size(slot.center() + vec2(0.0, 3.0), vec2(32.0, 30.0));
+                let r = ui.interact(rect, egui::Id::unique("tab_new"), Sense::click());
+                hot.push(rect);
                 if r.hovered() {
                     ui.painter().rect_filled(rect, 6, SURFACE);
                 }
@@ -548,7 +565,51 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
                     switch(app, i);
                 }
             });
+            window_buttons(ui, full, &mut hot);
         });
+}
+
+/// Minimize, maximize and close at the strip's right end. Maximize is
+/// Windows' own as far as the pointer goes (for its snap layouts), so its
+/// hover and click come from `btu_shell::caption`.
+fn window_buttons(ui: &mut egui::Ui, full: Rect, hot: &mut Vec<Rect>) {
+    let ctx = ui.ctx().clone();
+    let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    let at = |k: f32| Rect::from_min_size(egui::pos2(full.right() - WIN_BUTTON * (3.0 - k), full.top()), vec2(WIN_BUTTON, STRIP));
+    let (min_r, max_r, close_r) = (at(0.0), at(1.0), at(2.0));
+    let glyph = |rect: Rect, g: &str, col: Color32| {
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, g, egui::FontId::proportional(10.0), col);
+    };
+
+    let r = ui.interact(min_r, egui::Id::unique("win_min"), Sense::click());
+    if r.hovered() {
+        ui.painter().rect_filled(min_r, 0, if r.is_pointer_button_down_on() { HOVER } else { SURFACE });
+    }
+    glyph(min_r, icon::MINIMIZE, TEXT);
+    if r.clicked() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    }
+
+    if btu_shell::caption::max_hovered() {
+        ui.painter().rect_filled(max_r, 0, if btu_shell::caption::max_pressed() { HOVER } else { SURFACE });
+    }
+    glyph(max_r, if maxed { icon::RESTORE } else { icon::MAXIMIZE }, TEXT);
+
+    let r = ui.interact(close_r, egui::Id::unique("win_close"), Sense::click());
+    let red = Color32::from_rgb(196, 43, 28);
+    if r.hovered() {
+        ui.painter().rect_filled(close_r, 0, if r.is_pointer_button_down_on() { red.gamma_multiply(0.8) } else { red });
+    }
+    glyph(close_r, icon::WIN_CLOSE, if r.hovered() { Color32::WHITE } else { TEXT });
+    if r.clicked() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    hot.push(min_r);
+    hot.push(close_r);
+    let ppp = ctx.pixels_per_point();
+    let px = |r: Rect| [(r.left() * ppp).round() as i32, (r.top() * ppp).round() as i32, (r.right() * ppp).round() as i32, (r.bottom() * ppp).round() as i32];
+    btu_shell::caption::set_layout((full.bottom() * ppp).round() as i32, px(max_r), hot.iter().map(|&r| px(r)).collect());
 }
 
 /// The address bar's text when typing: the folder's path.
