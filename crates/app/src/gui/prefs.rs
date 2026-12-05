@@ -31,6 +31,9 @@ pub struct View {
     pub elevated: bool,
     /// Where the recovery ISO goes.
     pub iso: String,
+    /// The Windows install ISO it is built from (empty: from this PC);
+    /// None until the page first looks for one.
+    pub windows_iso: Option<String>,
 }
 
 impl Default for View {
@@ -41,6 +44,7 @@ impl Default for View {
             shares: None,
             elevated: crate::elevate::is_elevated(),
             iso: String::new(),
+            windows_iso: None,
         }
     }
 }
@@ -369,6 +373,28 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             if app.prefs.iso.is_empty() {
                 app.prefs.iso = default_iso_path();
             }
+            let windows = app.prefs.windows_iso.get_or_insert_with(default_windows_iso);
+            ui.horizontal(|ui| {
+                ui.label("Windows ISO");
+                ui.add(egui::TextEdit::singleline(windows).desired_width(520.0));
+                if style::button(ui, icon::OPEN_FOLDER, "Browse").clicked()
+                    && let Some(f) = super::folder_dialog::pick_file("Windows ISO", windows, ("Disc images", "*.iso"))
+                {
+                    *windows = f.to_string_lossy().into_owned();
+                }
+            });
+            ui.label(
+                RichText::new(if windows.trim().is_empty() {
+                    "None: built from this PC's own boot files and recovery image, which may not start with Secure \
+                     Boot on."
+                } else {
+                    "The boot files and recovery image come from this Windows install ISO, so the disc starts with \
+                     Secure Boot on."
+                })
+                .size(11.5)
+                .color(MUTED),
+            );
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("File");
                 ui.add(egui::TextEdit::singleline(&mut app.prefs.iso).desired_width(520.0));
@@ -454,6 +480,32 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
 }
 
+/// The folder a Windows install ISO is looked for in by default.
+const WINSRC: &str = ".winsrc";
+
+/// A Windows install ISO in a `.winsrc` folder next to btu.exe or the
+/// folder above it (the project's, when btu runs from `dist`); the last by
+/// name when there are several (Win11_25H2 after Win11_23H2). Empty: none.
+fn default_windows_iso() -> String {
+    let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) else {
+        return String::new();
+    };
+    let places = [Some(dir.join(WINSRC)), dir.parent().map(|p| p.join(WINSRC))];
+    for place in places.into_iter().flatten() {
+        let Ok(rd) = std::fs::read_dir(&place) else { continue };
+        let mut isos: Vec<_> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("iso")))
+            .collect();
+        isos.sort();
+        if let Some(p) = isos.pop() {
+            return p.to_string_lossy().into_owned();
+        }
+    }
+    String::new()
+}
+
 fn default_iso_path() -> String {
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Public".into());
     format!(r"{home}\Downloads\BackThatUp Recovery.iso")
@@ -466,8 +518,22 @@ fn start_iso(app: &mut App, ctx: &egui::Context) {
         Err(e) => return app.toast(e.to_string(), false),
     };
     let out = std::path::PathBuf::from(app.prefs.iso.trim());
+    let windows = app
+        .prefs
+        .windows_iso
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(std::path::PathBuf::from);
+    // An ISO kept in a `.winsrc` folder has its work files next to it, on
+    // the same drive; elsewhere they go in %TEMP%.
+    let work = windows
+        .as_ref()
+        .and_then(|w| w.parent())
+        .filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case(WINSRC)))
+        .map(|d| d.join("work"));
     app.spawn(ctx, "Making the recovery ISO", None, move |set, _| {
-        let o = btu_recovery::Options { out: out.clone(), exe, wim: None, windows: None, work: None };
+        let o = btu_recovery::Options { out: out.clone(), exe, wim: None, windows, work };
         Done::Message(btu_recovery::build(&o, &mut |m| set(m.to_string())).map(|()| {
             let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
             format!("Wrote {} ({})", out.display(), btu_scan::human_bytes(size))
