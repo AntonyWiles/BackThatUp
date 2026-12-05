@@ -67,6 +67,8 @@ pub struct ExplorerPrefs {
     pub show_hidden: bool,
     /// Rows as tight as File Explorer's (Compact) instead of Comfortable.
     pub compact: bool,
+    /// Sidebar folders expand on a double click instead of a single one.
+    pub tree_double_click: bool,
 }
 
 impl Default for ExplorerPrefs {
@@ -76,6 +78,7 @@ impl Default for ExplorerPrefs {
             ascending: true,
             show_hidden: false,
             compact: false,
+            tree_double_click: false,
         }
     }
 }

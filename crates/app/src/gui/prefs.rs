@@ -247,6 +247,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let shares = if matches!(svc, Ok(State::NotInstalled)) { Vec::new() } else { app.prefs.shares(&app.store) };
     let mut share_act: Option<(ShareRow, bool)> = None;
     let mut compact = app.settings.explorer.compact;
+    let mut double = app.settings.explorer.tree_double_click;
 
     style::page_header(ui, icon::SETTINGS, "Settings", |_| {});
     egui::ScrollArea::vertical().id_salt("settings_scroll").show(ui, |ui| {
@@ -265,6 +266,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         ui.selectable_value(&mut compact, true, "Compact");
                     });
                 ui.label(RichText::new("Compact spaces files and the sidebar like File Explorer").color(MUTED));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Expand folders");
+                egui::ComboBox::from_id_salt("view_expand")
+                    .width(140.0)
+                    .selected_text(if double { "Double click" } else { "Single click" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut double, false, "Single click");
+                        ui.selectable_value(&mut double, true, "Double click");
+                    });
             });
         });
         ui.add_space(10.0);
@@ -442,8 +453,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         });
     });
 
-    if compact != app.settings.explorer.compact {
+    if compact != app.settings.explorer.compact || double != app.settings.explorer.tree_double_click {
         app.settings.explorer.compact = compact;
+        app.settings.explorer.tree_double_click = double;
         app.save_settings();
     }
     if always_changed {

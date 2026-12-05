@@ -983,8 +983,14 @@ fn folder_rows(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, here: &Pla
         app.tree_scroll = None;
     }
     // A click on the row opens the folder and expands it; on the folder
-    // already shown it folds and unfolds it.
-    if row.toggled || (row.r.clicked() && arrow.is_some() && (sel || !open)) {
+    // already shown it folds and unfolds it. With double click set, a click
+    // only opens the folder and a double click folds and unfolds it.
+    let expand = if app.settings.explorer.tree_double_click {
+        row.r.double_clicked()
+    } else {
+        row.r.clicked() && (sel || !open)
+    };
+    if row.toggled || (expand && arrow.is_some()) {
         app.tree.toggle(path, ctx);
     }
     if !row.toggled && row.r.clicked() && !sel {
