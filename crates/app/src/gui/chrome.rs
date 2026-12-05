@@ -982,9 +982,12 @@ fn folder_rows(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, here: &Pla
         row.r.scroll_to_me(Some(egui::Align::Center));
         app.tree_scroll = None;
     }
-    if row.toggled {
+    // A click on the row opens the folder and expands it; on the folder
+    // already shown it folds and unfolds it.
+    if row.toggled || (row.r.clicked() && arrow.is_some() && (sel || !open)) {
         app.tree.toggle(path, ctx);
-    } else if row.r.clicked() {
+    }
+    if !row.toggled && row.r.clicked() && !sel {
         go(app, Place::Folder(path.to_string()));
     }
     if row.r.middle_clicked() {
