@@ -621,15 +621,24 @@ fn boot_record(catalog: u32) -> Vec<u8> {
     v
 }
 
-fn boot_entry(lba: u32, len: usize) -> [u8; 32] {
+/// `count`: 512-byte sectors the firmware loads.
+fn boot_entry(lba: u32, count: u16) -> [u8; 32] {
     let mut e = [0u8; 32];
     e[0] = 0x88; // bootable
     e[1] = 0; // no emulation
-    let count = len.div_ceil(512).min(u16::MAX as usize) as u16;
     e[6..8].copy_from_slice(&count.to_le_bytes());
     e[8..12].copy_from_slice(&lba.to_le_bytes());
     e
 }
+
+fn bios_count(len: usize) -> u16 {
+    len.div_ceil(512).min(u16::MAX as usize) as u16
+}
+
+/// The UEFI entry's sector count is 1, as on Microsoft's discs: UEFI
+/// firmware sizes the FAT image from its own header, and some is only
+/// tested against that layout.
+const EFI_COUNT: u16 = 1;
 
 fn boot_catalog(boot: &Boot, lay: &Layout) -> Vec<u8> {
     let mut c = Vec::with_capacity(128);
@@ -646,17 +655,17 @@ fn boot_catalog(boot: &Boot, lay: &Layout) -> Vec<u8> {
     c.extend(val);
     match (&boot.bios, &boot.efi) {
         (Some(b), efi) => {
-            c.extend(boot_entry(lay.bios_lba, b.len()));
-            if let Some(e) = efi {
+            c.extend(boot_entry(lay.bios_lba, bios_count(b.len())));
+            if efi.is_some() {
                 let mut h = [0u8; 32];
                 h[0] = 0x91; // final section header
                 h[1] = 0xEF;
                 h[2..4].copy_from_slice(&1u16.to_le_bytes());
                 c.extend(h);
-                c.extend(boot_entry(lay.efi_lba, e.len()));
+                c.extend(boot_entry(lay.efi_lba, EFI_COUNT));
             }
         }
-        (None, Some(e)) => c.extend(boot_entry(lay.efi_lba, e.len())),
+        (None, Some(_)) => c.extend(boot_entry(lay.efi_lba, EFI_COUNT)),
         (None, None) => {}
     }
     c
@@ -868,7 +877,7 @@ mod tests {
         assert_eq!(data[u32le(cat, 40) as usize * 2048], 0xB1);
         assert_eq!(cat[64], 0x91);
         assert_eq!(cat[65], 0xEF);
-        assert_eq!(u16::from_le_bytes([cat[102], cat[103]]), 2880);
+        assert_eq!(u16::from_le_bytes([cat[102], cat[103]]), 1);
         assert_eq!(data[u32le(cat, 104) as usize * 2048], 0xEF);
 
         // UDF: the same files, the same data.

@@ -433,6 +433,10 @@ fn boot_files_from(root: &Path, wim: &Path) -> Result<(Vec<iso::Entry>, iso::Boo
         }
         v.push(file(name.into(), p));
     }
+    // Newer discs (25H2) also carry the UEFI boot manager at the root.
+    if root.join("bootmgfw.efi").is_file() {
+        v.push(file("bootmgfw.efi".into(), root.join("bootmgfw.efi")));
+    }
     for dir in ["boot", "efi"] {
         let files = files_under(&root.join(dir));
         if files.is_empty() {
