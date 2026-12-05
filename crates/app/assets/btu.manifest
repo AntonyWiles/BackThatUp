@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  btu.exe is a console program (it is also the command line), so Windows
+  would open a console window for it whenever it is started without one:
+  from Explorer, a shortcut, or the "Run as administrator" relaunch. That
+  window flashed up before the GUI could hide it. "detached" tells Windows
+  not to create one: a console is only inherited from a parent that has
+  one (a terminal), so the command line works as before. Windows versions
+  that don't know the setting ignore it; hide_own_console() covers them.
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <consoleAllocationPolicy xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">detached</consoleAllocationPolicy>
+    </windowsSettings>
+  </application>
+</assembly>

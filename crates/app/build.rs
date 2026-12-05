@@ -1,10 +1,11 @@
 //! Puts the program icon (assets/btu.ico) into btu.exe, so Explorer, the
 //! desktop shortcut and the taskbar show it. The window loads it from there
-//! too (resource 1).
+//! too (resource 1). Also the manifest (assets/btu.manifest), so no console
+//! window flashes up when it is started from Explorer.
 //!
 //! Uses llvm-windres from the project toolchain (`llvm-mingw`, next to
 //! CARGO_HOME), or `BTU_WINDRES`, or `windres` on PATH. Without one the
-//! build still works, just without the icon.
+//! build still works, just without the icon and manifest.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,6 +13,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=assets/btu.ico");
     println!("cargo:rerun-if-changed=assets/btu.rc");
+    println!("cargo:rerun-if-changed=assets/btu.manifest");
     println!("cargo:rerun-if-env-changed=BTU_WINDRES");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -30,7 +32,7 @@ fn main() {
             return;
         }
     }
-    println!("cargo:warning=no windres found: btu.exe is built without its icon");
+    println!("cargo:warning=no windres found: btu.exe is built without its icon and manifest");
 }
 
 /// Where a resource compiler may be, best first.

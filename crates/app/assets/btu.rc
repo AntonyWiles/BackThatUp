@@ -1,2 +1,4 @@
-// The program icon (see tools/make-icon.py). Compiled by build.rs.
+// The program icon (see tools/make-icon.py) and the manifest (btu.manifest).
+// Compiled by build.rs.
 1 ICON "btu.ico"
+1 24 "btu.manifest"
