@@ -996,8 +996,6 @@ fn folder_rows(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, here: &Pla
     };
     if row.toggled || (expand && arrow.is_some()) {
         app.tree.toggle(path, ctx);
-        // Opening (not closing) scrolls its subfolders into view once in.
-        app.tree_expand = (!open).then(|| (path.to_string(), std::time::Instant::now()));
     }
     if !row.toggled && row.r.clicked() && !sel {
         go(app, Place::Folder(path.to_string()));
@@ -1018,21 +1016,7 @@ fn folder_rows(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, here: &Pla
         for (n, p) in kids {
             folder_rows(ui, app, ctx, here, depth + 1, &n, &p, false, &p, None, acts);
         }
-        if app.tree_expand.as_ref().is_some_and(|(e, _)| e == path) {
-            app.tree_expand = None;
-            let next = ui.spacing().item_spacing.y + app.settings.explorer.side_row_height();
-            show_opened(ui, r.rect, ui.min_rect().bottom() + next);
-        }
-    } else if app.tree_expand.as_ref().is_some_and(|(e, t)| e == path && (!open || app.tree.known_empty(path) || t.elapsed().as_secs() >= 3)) {
-        app.tree_expand = None;
     }
-}
-
-/// A folder just expanded: scroll down far enough to show its subfolders and
-/// the row after them (`bottom`), but never so far that the folder's own row
-/// (`top`) leaves the view. Nothing moves when they already show.
-pub(super) fn show_opened(ui: &egui::Ui, top: Rect, bottom: f32) {
-    ui.scroll_to_rect(Rect::from_x_y_ranges(top.x_range(), top.top()..=bottom), None);
 }
 
 /// When the folder shown changes, open the sidebar tree down to it and
