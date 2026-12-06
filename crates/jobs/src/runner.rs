@@ -731,6 +731,8 @@ struct Opened {
     disk: String,
     name: String,
     src: Box<dyn ReadSeek>,
+    /// The volume device it reads (a shadow copy, or the volume read live).
+    device: Option<String>,
     bitmap: Option<partition::ClusterBitmap>,
     excluded: Vec<(u64, u64)>,
     opts: partition::ImageOptions,
@@ -812,6 +814,7 @@ pub fn back_up_plan(
                     disk: p.disk.clone(),
                     name,
                     src: Box::new(vol.file),
+                    device: Some(device),
                     bitmap: vol.bitmap,
                     excluded: vol.excluded,
                     opts: vol.opts,
@@ -837,6 +840,7 @@ pub fn back_up_plan(
                             disk: p.disk.clone(),
                             name,
                             src: Box::new(ip.reader),
+                            device: None,
                             bitmap: ip.bitmap,
                             excluded: ip.excluded,
                             opts: partition::ImageOptions {
@@ -858,6 +862,7 @@ pub fn back_up_plan(
                         disk: p.disk.clone(),
                         name,
                         src: Box::new(crate::vdisk::region(o, *offset, *len)),
+                        device: None,
                         bitmap: None,
                         excluded: Vec::new(),
                         opts: partition::ImageOptions {
@@ -882,6 +887,7 @@ pub fn back_up_plan(
                     disk: p.disk.clone(),
                     name,
                     src: Box::new(r),
+                    device: None,
                     bitmap: None,
                     excluded: Vec::new(),
                     opts: partition::ImageOptions {
@@ -984,6 +990,7 @@ fn compare_with_source(
                 })
                 .map_err(|e| format!("{}: {e}", o.name))?;
             before += part_total;
+            let c = name_differing(c, o);
             // Read live (no shadow copy): Windows may write to it meanwhile
             // (the BCD hive on the EFI partition), so a difference is a change.
             r.add(if o.opts.vss { c } else { c.as_live(&o.name) });
@@ -1004,6 +1011,33 @@ fn compare_with_source(
         r.bytes = bytes;
         Ok(r)
     })
+}
+
+/// Say which files hold each block of `c` that differs, as the volume
+/// `o` reads sees them, so a failed compare points at what changed.
+fn name_differing(mut c: btu_core::archive::CompareReport, o: &Opened) -> btu_core::archive::CompareReport {
+    let Some(device) = o.device.as_deref() else { return c };
+    let (cs, fao) = o
+        .bitmap
+        .as_ref()
+        .map_or((u64::from(o.opts.partition.cluster_size), 0), |b| (b.cluster_size, b.file_area_offset));
+    let block = u64::from(o.opts.block_size.max(4096));
+    for (i, &at) in c.differing.iter().enumerate() {
+        let Some(line) = c.problems.get_mut(i) else { break };
+        match partition::files_at(device, cs, fao, at, at + block) {
+            Ok(names) if names.is_empty() => line.push_str(" (no file there)"),
+            Ok(names) => {
+                let more = names.len().saturating_sub(5);
+                let mut list = names.into_iter().take(5).collect::<Vec<_>>().join(", ");
+                if more > 0 {
+                    list.push_str(&format!(" and {more} more"));
+                }
+                line.push_str(&format!(" (in {list})"));
+            }
+            Err(e) => line.push_str(&format!(" (could not tell which files are there: {e})")),
+        }
+    }
+    c
 }
 
 /// A short name for what a partition job backs up.

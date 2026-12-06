@@ -1230,6 +1230,94 @@ fn open_volume_read(device: &str) -> Result<*mut c_void> {
     Ok(h)
 }
 
+/// The files (with what part of them: data, a folder index, file system
+/// metadata) whose clusters lie in `[start, end)` of the volume
+/// `device`, as its file system sees them. For naming what is in a block
+/// that went wrong.
+pub fn files_at(device: &str, cluster_size: u64, file_area_offset: u64, start: u64, end: u64) -> Result<Vec<String>> {
+    const FSCTL_LOOKUP_STREAM_FROM_CLUSTER: u32 = 0x0009_03F0;
+    let cs = cluster_size.max(512);
+    let first = start.saturating_sub(file_area_offset) / cs;
+    let last = end.saturating_sub(file_area_offset).div_ceil(cs);
+    let clusters: Vec<u64> = (first..last).take(4096).collect();
+    if clusters.is_empty() {
+        return Ok(Vec::new());
+    }
+    let h = open_volume_read(device.trim_end_matches('\\'))?;
+    // Flags, the cluster count, then the clusters.
+    let mut input: Vec<u64> = Vec::with_capacity(clusters.len() + 1);
+    input.push(u64::from(clusters.len() as u32) << 32);
+    input.extend(&clusters);
+    let mut out: Vec<u64> = vec![0; 8 << 10];
+    let mut returned = 0u32;
+    let got = loop {
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                FSCTL_LOOKUP_STREAM_FROM_CLUSTER,
+                input.as_ptr().cast::<c_void>(),
+                (input.len() * 8) as u32,
+                out.as_mut_ptr().cast::<c_void>(),
+                (out.len() * 8) as u32,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            let e = std::io::Error::last_os_error();
+            unsafe { CloseHandle(h) };
+            return Err(Error::io(Path::new(device), e));
+        }
+        // SAFETY: the output starts with three u32s (offset, matches, size needed).
+        let bytes = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), out.len() * 8) };
+        let need = u32::from_le_bytes(bytes[8..12].try_into().expect("4")) as usize;
+        if need > bytes.len() && out.len() < (4 << 20) {
+            out = vec![0; need.div_ceil(8)];
+            continue;
+        }
+        break bytes[..(returned as usize).min(bytes.len())].to_vec();
+    };
+    unsafe { CloseHandle(h) };
+    Ok(lookup_entries(&got))
+}
+
+/// The names in an FSCTL_LOOKUP_STREAM_FROM_CLUSTER answer, each once.
+fn lookup_entries(b: &[u8]) -> Vec<String> {
+    let u32_at = |a: usize| b.get(a..a + 4).map(|s| u32::from_le_bytes(s.try_into().expect("4")));
+    let mut names = Vec::new();
+    let (Some(mut at), Some(count)) = (u32_at(0).map(|v| v as usize), u32_at(4)) else { return names };
+    for _ in 0..count {
+        let (Some(next), Some(flags)) = (u32_at(at), u32_at(at + 4)) else { break };
+        let units: Vec<u16> = b
+            .get(at + 24..)
+            .unwrap_or_default()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|&c| c != 0)
+            .collect();
+        let mut name = String::from_utf16_lossy(&units);
+        let what = match flags & 0xFF00_0000 {
+            0x0200_0000 => " (folder index)",
+            0x0300_0000 => " (file system data)",
+            _ => "",
+        };
+        name.push_str(what);
+        if flags & 1 != 0 {
+            name.push_str(" (paging file)");
+        }
+        if !names.contains(&name) {
+            names.push(name);
+        }
+        if next == 0 {
+            break;
+        }
+        at += next as usize;
+    }
+    names
+}
+
 fn query_volume_length(handle: *mut c_void) -> Option<u64> {
     let mut len = GET_LENGTH_INFORMATION::default();
     let mut returned = 0u32;
@@ -1609,6 +1697,45 @@ mod tests {
     use super::*;
     use crate::{Compression, forget, testrestore, verify};
     use std::io::Cursor;
+
+    /// A made-up FSCTL_LOOKUP_STREAM_FROM_CLUSTER answer.
+    fn lookup_answer(entries: &[(u32, &str)]) -> Vec<u8> {
+        let mut b = vec![0u8; 16];
+        b[0..4].copy_from_slice(&16u32.to_le_bytes());
+        b[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (i, (flags, name)) in entries.iter().enumerate() {
+            let mut e = vec![0u8; 24];
+            e.extend(name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+            e.resize(e.len().next_multiple_of(8), 0);
+            let next = if i + 1 == entries.len() { 0 } else { e.len() as u32 };
+            e[0..4].copy_from_slice(&next.to_le_bytes());
+            e[4..8].copy_from_slice(&flags.to_le_bytes());
+            b.extend(e);
+        }
+        b
+    }
+
+    #[test]
+    fn names_the_files_in_a_lookup_answer() {
+        let b = lookup_answer(&[
+            (0x0100_0000, r"\Users\me\a.db::$DATA"),
+            (0x0100_0000, r"\Users\me\a.db::$DATA"),
+            (0x0200_0000, r"\Windows"),
+            (0x0300_0000 | 4, r"\$Mft"),
+            (0x0100_0001, r"\pagefile.sys::$DATA"),
+        ]);
+        assert_eq!(
+            lookup_entries(&b),
+            [
+                r"\Users\me\a.db::$DATA",
+                r"\Windows (folder index)",
+                r"\$Mft (file system data)",
+                r"\pagefile.sys::$DATA (paging file)"
+            ]
+        );
+        assert!(lookup_entries(&lookup_answer(&[])).is_empty());
+        assert!(lookup_entries(&[1, 2]).is_empty(), "too short");
+    }
 
     struct TempDir(PathBuf);
     impl TempDir {

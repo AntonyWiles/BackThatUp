@@ -1422,6 +1422,7 @@ impl Archive {
         r.blocks = seen.len() as u64;
         r.bytes = stats.bytes_read;
         r.different = bad;
+        r.differing = differs.into_iter().take(20).collect();
         r.problems = problems;
         Ok(r)
     }
@@ -1650,6 +1651,9 @@ pub struct CompareReport {
     pub changed: u64,
     /// The parts those blocks are on.
     pub changed_parts: Vec<String>,
+    /// From [`Archive::compare_part`]: where the first blocks that differ
+    /// start, in order; `problems` begins with one line for each.
+    pub differing: Vec<u64>,
 }
 
 impl CompareReport {
