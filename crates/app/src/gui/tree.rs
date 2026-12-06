@@ -1,9 +1,10 @@
-//! The sidebar's folder tree: which folders are opened, and their
-//! subfolders, read on a worker thread the first time a folder is opened
-//! (so a slow network drive never stalls the window).
+//! A folder tree (the sidebar's, and the Backup commander's): which folders
+//! are opened, and their subfolders, read on a worker thread the first time
+//! a folder is opened (so a slow network drive never stalls the window).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
 
 type Kids = Vec<(String, String)>;
 
@@ -12,6 +13,12 @@ pub struct Tree {
     /// Subfolders as (name, path); `None` while first being read. A folder
     /// read again keeps its old list until the new one is in.
     kids: HashMap<String, Option<Kids>>,
+    /// Lists to read again the next time they are shown.
+    stale: HashSet<String>,
+    /// Hidden and system folders are listed too.
+    hidden: bool,
+    /// Just opened down to a folder: scroll its row into view once it shows.
+    scroll: Option<Instant>,
     tx: Sender<(String, Kids)>,
     rx: Receiver<(String, Kids)>,
 }
@@ -20,9 +27,13 @@ fn key(p: &str) -> String {
     p.trim_end_matches('\\').to_lowercase()
 }
 
-/// Subfolders of `dir`, hidden and system ones left out, in Explorer's order.
-pub fn subfolders(dir: &str) -> Kids {
+/// Subfolders of `dir` in Explorer's order, hidden and system ones only
+/// with `hidden`.
+pub fn subfolders(dir: &str, hidden: bool) -> Kids {
     use std::os::windows::fs::MetadataExt;
+    if btu_jobs::vdisk::is_virtual(dir) {
+        return super::files::dirs_of(dir);
+    }
     let Ok(rd) = std::fs::read_dir(btu_shell::disk_path(dir)) else {
         return Vec::new();
     };
@@ -31,7 +42,7 @@ pub fn subfolders(dir: &str) -> Kids {
         .filter_map(|e| {
             let md = e.metadata().ok()?;
             let a = md.file_attributes();
-            (a & 0x10 != 0 && a & 0x6 == 0).then(|| {
+            (a & 0x10 != 0 && (hidden || a & 0x6 == 0)).then(|| {
                 let name = e.file_name().to_string_lossy().into_owned();
                 // From `dir`: `e.path()` would carry `\\?\` for odd names.
                 let full = std::path::Path::new(dir).join(&name).to_string_lossy().into_owned();
@@ -45,10 +56,22 @@ pub fn subfolders(dir: &str) -> Kids {
 
 impl Tree {
     pub fn new() -> Tree {
+        Tree::build(false)
+    }
+
+    /// A tree that lists hidden and system folders too.
+    pub fn with_hidden() -> Tree {
+        Tree::build(true)
+    }
+
+    fn build(hidden: bool) -> Tree {
         let (tx, rx) = mpsc::channel();
         Tree {
             open: HashSet::new(),
             kids: HashMap::new(),
+            stale: HashSet::new(),
+            hidden,
+            scroll: None,
             tx,
             rx,
         }
@@ -74,6 +97,11 @@ impl Tree {
         }
     }
 
+    /// Read every list again as it is next shown.
+    pub fn refresh_all(&mut self) {
+        self.stale = self.kids.keys().cloned().collect();
+    }
+
     pub fn is_open(&self, path: &str) -> bool {
         self.open.contains(&key(path))
     }
@@ -95,9 +123,9 @@ impl Tree {
         if !matches!(self.kids.get(&k), Some(Some(_))) {
             self.kids.insert(k.clone(), None);
         }
-        let (tx, dir, ctx) = (self.tx.clone(), path.to_string(), ctx.clone());
+        let (tx, dir, ctx, hidden) = (self.tx.clone(), path.to_string(), ctx.clone(), self.hidden);
         std::thread::spawn(move || {
-            let v = subfolders(&dir);
+            let v = subfolders(&dir, hidden);
             let _ = tx.send((k, v));
             ctx.request_repaint();
         });
@@ -105,21 +133,31 @@ impl Tree {
 
     /// Open the tree down to `dir`, under the deepest of `roots` (pinned
     /// folders and drives) that holds it, so its row shows. Folders
-    /// already open are left as they are. False when no root holds it.
-    pub fn reveal(&mut self, dir: &str, roots: &[String], ctx: &egui::Context) -> bool {
+    /// already open are left as they are, and its row is scrolled into view
+    /// once it shows (see [`Tree::take_scroll`]).
+    pub fn reveal(&mut self, dir: &str, roots: &[String], ctx: &egui::Context) {
         let Some(root) = deepest_root(dir, roots) else {
-            return false;
+            return;
         };
         for p in path_down(&root, dir) {
             if !self.is_open(&p) {
                 self.expand(&p, ctx);
             }
         }
-        true
+        self.scroll = Some(Instant::now());
+    }
+
+    /// The row of the folder revealed last is drawn: whether to scroll it
+    /// into view (only once, and not after it took too long to show).
+    pub fn take_scroll(&mut self) -> bool {
+        self.scroll.take().is_some_and(|t| t.elapsed().as_secs() < 3)
     }
 
     /// The subfolders of an opened folder; `None` while they are read.
-    pub fn children(&self, path: &str) -> Option<&Kids> {
+    pub fn children(&mut self, path: &str, ctx: &egui::Context) -> Option<&Kids> {
+        if self.stale.remove(&key(path)) {
+            self.read(path, ctx);
+        }
         self.kids.get(&key(path)).and_then(|o| o.as_ref())
     }
 }
@@ -166,7 +204,7 @@ mod tests {
             std::fs::create_dir_all(d.join(s)).unwrap();
         }
         std::fs::write(d.join("file.txt"), "x").unwrap();
-        let names: Vec<_> = subfolders(&d.to_string_lossy()).into_iter().map(|x| x.0).collect();
+        let names: Vec<_> = subfolders(&d.to_string_lossy(), false).into_iter().map(|x| x.0).collect();
         assert_eq!(names, ["a", "b9", "b10"]);
         std::fs::remove_dir_all(&d).unwrap();
     }

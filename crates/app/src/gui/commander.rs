@@ -15,7 +15,7 @@
 //! The status comes from the job definitions (see [`btu_jobs::coverage`])
 //! and the run history, so it costs nothing to show for every row on screen.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use super::details::{self, Entry};
 use super::menu::{self, PathAct};
 use super::style::{self, ACCENT, ACCENT_BG, AMBER, GREEN, MUTED, RED, icon};
-use super::{App, Tab, backups, editor, files, job_health, now_secs, restore, sizes};
+use super::{App, Tab, backups, chrome, editor, files, job_health, now_secs, restore, sizes, tree};
 
 const HIDDEN: u32 = 0x2;
 const SYSTEM: u32 = 0x4;
@@ -173,15 +173,16 @@ pub struct View {
     pub show_dates: bool,
     pub info_pane: bool,
     pub filter: String,
-    /// Tree: open folders (lowercase) and their subfolders.
-    open: HashSet<String>,
-    dirs: HashMap<String, Result<Vec<(String, String)>, String>>,
+    /// The folder tree in the side rail (hidden folders too: they are
+    /// backed up like any other).
+    pub tree: tree::Tree,
     drives: Vec<drives::Drive>,
     listing: Option<Listing>,
     /// The coverage of the job file it was built from.
     cov: Option<(String, Arc<Coverage>)>,
     changes: Changes,
-    scroll_tree: bool,
+    /// Open the tree down to the open folder on its next draw.
+    reveal_tree: bool,
     /// The folder tree is shown under Backup commander in the side rail.
     pub rail_open: bool,
     /// Start the list at the top next frame (a different folder is open).
@@ -306,13 +307,12 @@ impl Default for View {
             show_dates: false,
             info_pane: true,
             filter: String::new(),
-            open: HashSet::new(),
-            dirs: HashMap::new(),
+            tree: tree::Tree::with_hidden(),
             drives: Vec::new(),
             listing: None,
             cov: None,
             changes: Changes::default(),
-            scroll_tree: false,
+            reveal_tree: false,
             rail_open: true,
             list_top: false,
             col_w: COL_W,
@@ -337,25 +337,6 @@ fn name_of(p: &str) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.to_string())
-}
-
-/// The subfolders of `dir`, sorted, for the tree.
-fn subdirs(dir: &str) -> Result<Vec<(String, String)>, String> {
-    if btu_jobs::vdisk::is_virtual(dir) {
-        return Ok(files::dirs_of(dir));
-    }
-    let rd = std::fs::read_dir(btu_shell::disk_path(dir)).map_err(|e| e.to_string())?;
-    let mut v: Vec<(String, String)> = rd
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let full = norm(&Path::new(dir).join(&name).to_string_lossy());
-            (name, full)
-        })
-        .collect();
-    v.sort_by_key(|d| d.0.to_lowercase());
-    Ok(v)
 }
 
 /// A drive as a row of the list.
@@ -651,7 +632,7 @@ impl View {
     }
 
     pub fn refresh(&mut self) {
-        self.dirs.clear();
+        self.tree.refresh_all();
         self.listing = None;
         self.changes.clear();
         self.drives = drives::list();
@@ -772,17 +753,9 @@ impl View {
         None
     }
 
-    /// Open the tree down to the open folder.
+    /// Open the tree down to the open folder (done where it is drawn).
     fn reveal(&mut self) {
-        if let Some(f) = &self.folder {
-            let mut p = Path::new(f);
-            self.open.insert(key(f));
-            while let Some(parent) = p.parent() {
-                self.open.insert(key(&parent.to_string_lossy()));
-                p = parent;
-            }
-            self.scroll_tree = true;
-        }
+        self.reveal_tree = self.folder.is_some();
     }
 
     fn entries(&mut self) -> Result<Vec<Entry>, String> {
@@ -1517,137 +1490,82 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
     list(v, app, &rows, ui, acts, now);
 }
 
-/// One row of the folder tree.
-struct TRow {
-    depth: usize,
-    name: String,
-    full: String,
-    drive: bool,
-}
-
-/// The tree's rows: This PC, the drives (and virtual disks the jobs use),
-/// and every open folder, reading folders as they are opened.
-fn tree_rows(v: &mut View, app: &App) -> Vec<TRow> {
-    if v.drives.is_empty() {
-        v.drives = drives::list();
-    }
-    // Virtual disks the jobs back up from show as drives of their own.
-    let vroots: Vec<String> = btu_jobs::vdisk::disk_files(app.cfg.jobs.iter().flat_map(|j| j.sources.iter()))
-        .into_iter()
-        .map(|f| norm(&f))
-        .collect();
-    // Read every open folder.
-    let mut todo: Vec<String> = v.drives.iter().map(|d| norm(&d.root)).chain(vroots.iter().cloned()).collect();
-    while let Some(d) = todo.pop() {
-        if !v.open.contains(&key(&d)) {
-            continue;
-        }
-        let l = v.dirs.entry(key(&d)).or_insert_with(|| subdirs(&d));
-        if let Ok(l) = l {
-            todo.extend(l.iter().map(|x| x.1.clone()));
-        }
-    }
-    fn push(v: &View, k: &str, depth: usize, out: &mut Vec<TRow>) {
-        if let Some(Ok(l)) = v.dirs.get(k) {
-            for (name, full) in l {
-                out.push(TRow { depth, name: name.clone(), full: full.clone(), drive: false });
-                let kk = key(full);
-                if v.open.contains(&kk) {
-                    push(v, &kk, depth + 1, out);
-                }
-            }
-        }
-    }
-    let mut rows = vec![TRow { depth: 0, name: "This PC".into(), full: String::new(), drive: false }];
-    for d in &v.drives {
-        let root = norm(&d.root);
-        rows.push(TRow { depth: 1, name: drive_entry(d).name, full: root.clone(), drive: true });
-        if v.open.contains(&key(&root)) {
-            push(v, &key(&root), 2, &mut rows);
-        }
-    }
-    for f in &vroots {
-        rows.push(TRow { depth: 1, name: format!("{} (virtual disk)", name_of(f)), full: f.clone(), drive: true });
-        if v.open.contains(&key(f)) {
-            push(v, &key(f), 2, &mut rows);
-        }
-    }
-    rows
-}
-
 /// The commander's folder tree, drawn in the window's side rail under the
-/// Backup commander item: a status mark, the folder, and its size once
-/// scanned. Clicking a folder opens it in the commander; right-click for
-/// the same menu as the list. `page_open`: the commander is the page shown
-/// (so its open folder is highlighted). Returns true when the commander
-/// page should be shown.
-pub fn rail(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context, row_h: f32, page_open: bool) -> bool {
-    let mut v = std::mem::take(&mut app.commander);
+/// Backup commander item: This PC, the drives (and virtual disks the jobs
+/// use), each folder with its status mark and its size once scanned.
+/// Clicking a folder opens it in the commander; right-click for the same
+/// menu as the list. `page_open`: the commander is the page shown (so its
+/// open folder is highlighted). Returns true when the commander page should
+/// be shown.
+pub fn rail(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context, page_open: bool) -> bool {
     let dir = app.store.dir();
-    v.sync_layout(ctx, &dir);
-    v.mounts = disk_mounts(app);
-    v.coverage(&app.cfg);
-    let mut acts = Vec::new();
-    let show = rail_rows(&mut v, app, ui, row_h, page_open, &mut acts);
-    v.sync_layout(ctx, &dir);
-    app.commander = v;
-    for a in acts {
+    app.commander.sync_layout(ctx, &dir);
+    app.commander.mounts = disk_mounts(app);
+    app.commander.coverage(&app.cfg);
+    if app.commander.drives.is_empty() {
+        app.commander.drives = drives::list();
+    }
+    let mut roots: Vec<(String, String)> = app.commander.drives.iter().map(|d| (drive_entry(d).name, norm(&d.root))).collect();
+    // Virtual disks the jobs back up from show as drives of their own.
+    roots.extend(
+        btu_jobs::vdisk::disk_files(app.cfg.jobs.iter().flat_map(|j| j.sources.iter()))
+            .into_iter()
+            .map(|f| (format!("{} (virtual disk)", name_of(&f)), norm(&f))),
+    );
+    if std::mem::take(&mut app.commander.reveal_tree)
+        && let Some(f) = app.commander.folder.clone()
+    {
+        let paths: Vec<String> = roots.iter().map(|r| r.1.clone()).collect();
+        app.commander.tree.reveal(&f, &paths, ctx);
+    }
+    let mut f = Rail { page_open, acts: Vec::new(), show: false, look: None, now: now_secs() };
+    let pc_sel = page_open && app.commander.folder.is_none();
+    let pc = chrome::side_row(ui, app, 0, None, pc_sel, chrome::Glyph::Font(icon::DRIVE), "This PC", None, &chrome::Deco::default());
+    if pc.r.clicked() {
+        f.acts.push(Act::Navigate(None));
+        f.show = true;
+    }
+    for (name, root) in &roots {
+        chrome::folder_tree(ui, app, ctx, &mut f, 1, name, root);
+    }
+    app.commander.sync_layout(ctx, &dir);
+    for a in f.acts {
         match apply(app, ctx, a) {
             Ok(m) if !m.is_empty() => app.toast(m, true),
             Ok(_) => {}
             Err(e) => app.toast(e, false),
         }
     }
-    show
+    f.show
 }
 
-fn rail_rows(v: &mut View, app: &App, ui: &mut egui::Ui, row_h: f32, page_open: bool, acts: &mut Vec<Act>) -> bool {
-    let rows = tree_rows(v, app);
-    let cov = v.cov.as_ref().map(|c| c.1.clone());
-    let now = now_secs();
-    let scroll = page_open && std::mem::take(&mut v.scroll_tree);
-    let mut toggle = None;
-    let mut show = false;
-    for r in &rows {
-        let pc = r.full.is_empty();
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), Sense::click());
-        let here = page_open
-            && match (&v.folder, pc) {
-                (None, true) => true,
-                (Some(f), false) => same(f, &r.full),
-                _ => false,
-            };
-        let p = ui.painter();
-        if here {
-            p.rect_filled(rect, 6, ACCENT_BG);
-        } else if resp.hovered() {
-            p.rect_filled(rect, 6, style::SURFACE);
-        }
-        let x = rect.left() + 14.0 + r.depth as f32 * 12.0;
-        let y = rect.center().y;
-        if !pc {
-            let open = v.open.contains(&key(&r.full));
-            let chev = egui::Rect::from_center_size(egui::pos2(x + 6.0, y), egui::vec2(14.0, row_h.min(22.0)));
-            let cr = ui.interact(chev, egui::Id::unique(("cmd_rail_chevron", &r.full)), Sense::click());
-            let col = if cr.hovered() { style::TEXT } else { MUTED.gamma_multiply(0.8) };
-            ui.painter().text(
-                chev.center(),
-                egui::Align2::CENTER_CENTER,
-                if open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT },
-                egui::FontId::proportional(8.0),
-                col,
-            );
-            if cr.clicked() {
-                toggle = Some(r.full.clone());
-            }
-        }
-        let mut out = false;
-        let mut word = String::new();
-        if !pc && let Some(cov) = &cov {
-            let hits = cov.hits(&r.full, true, 0);
+/// The commander's tree, for [`chrome::folder_tree`].
+struct Rail {
+    page_open: bool,
+    acts: Vec<Act>,
+    /// The page should be shown.
+    show: bool,
+    /// The row being drawn: how the backups cover it.
+    look: Option<Look>,
+    now: u64,
+}
+
+impl chrome::Folders for Rail {
+    fn tree<'a>(&self, app: &'a mut App) -> &'a mut tree::Tree {
+        &mut app.commander.tree
+    }
+
+    fn selected(&self, app: &App, path: &str) -> bool {
+        self.page_open && app.commander.folder.as_deref().is_some_and(|f| same(f, path))
+    }
+
+    fn deco(&mut self, app: &mut App, ui: &egui::Ui, _: usize, name: &str, path: &str) -> chrome::Deco {
+        let right = sizes::get(path).map(|s| (human_bytes(s.bytes), sizes::color(s.bytes)));
+        self.look = app.commander.cov.as_ref().map(|c| c.1.clone()).map(|cov| {
+            let hits = cov.hits(path, true, 0);
             let e = Entry {
-                name: r.name.clone(),
-                full: r.full.clone(),
+                name: name.to_string(),
+                full: path.to_string(),
                 dir: true,
                 size: 0,
                 modified: 0,
@@ -1655,78 +1573,35 @@ fn rail_rows(v: &mut View, app: &App, ui: &mut egui::Ui, row_h: f32, page_open: 
                 accessed: 0,
                 attrs: 0,
             };
-            let mut l = look(&app.cfg, &app.state, cov, &hits, &e, now);
-            v.check_folder(&mut l, &e, ui.ctx());
-            paint_mark(ui.painter(), egui::pos2(x + 19.0, y), &l);
-            out = l.status == Status::Excluded;
-            word = l.word;
+            let mut l = look(&app.cfg, &app.state, &cov, &hits, &e, self.now);
+            app.commander.check_folder(&mut l, &e, ui.ctx());
+            l
+        });
+        let dim = self.look.as_ref().is_some_and(|l| l.status == Status::Excluded);
+        chrome::Deco { mark: true, right, dim }
+    }
+
+    fn row(&mut self, app: &mut App, ui: &mut egui::Ui, _: usize, path: &str, _: bool, row: chrome::Row) {
+        let word = self.look.as_ref().map(|l| l.word.clone()).unwrap_or_default();
+        if let Some(l) = &self.look {
+            paint_mark(ui.painter(), row.mark.center(), l);
         }
-        let (ic, ic_c) = if pc || r.drive { (icon::DRIVE, ACCENT) } else { (icon::FOLDER, AMBER) };
-        let ic_x = if pc { x + 6.0 } else { x + 36.0 };
-        ui.painter().text(
-            egui::pos2(ic_x, y),
-            egui::Align2::CENTER_CENTER,
-            ic,
-            egui::FontId::proportional(13.0),
-            if out { ic_c.gamma_multiply(0.55) } else { ic_c },
-        );
-        let size = (!pc).then(|| sizes::get(&r.full)).flatten();
-        let text_right = rect.right() - if size.is_some() { 62.0 } else { 6.0 };
-        let name_rect = egui::Rect::from_min_max(egui::pos2(ic_x + 11.0, rect.top()), egui::pos2(text_right, rect.bottom()));
-        let col = if here {
-            Color32::WHITE
-        } else if out {
-            MUTED.gamma_multiply(0.7)
-        } else {
-            style::TEXT
+        if !row.toggled && row.r.clicked() {
+            self.acts.push(Act::Navigate(Some(path.to_string())));
+            self.show = true;
+        }
+        let tip = match (sizes::get(path), word.is_empty()) {
+            (Some(s), true) => format!("{path}\n{}", sizes::describe(&s)),
+            (Some(s), false) => format!("{path}\n{word}\n{}", sizes::describe(&s)),
+            (None, true) => path.to_string(),
+            (None, false) => format!("{path}\n{word}"),
         };
-        let font = egui::FontId::proportional(13.0);
-        let galley = ui.painter().layout_no_wrap(r.name.clone(), font, col);
-        let at = egui::pos2(name_rect.left(), y - galley.size().y / 2.0);
-        if out {
-            let w = galley.size().x.min(name_rect.width());
-            ui.painter().with_clip_rect(name_rect).hline(
-                at.x..=at.x + w,
-                y,
-                egui::Stroke::new(1.0, col),
-            );
-        }
-        ui.painter().with_clip_rect(name_rect).galley(at, galley, col);
-        if let Some(s) = size {
-            ui.painter().text(
-                egui::pos2(rect.right() - 6.0, y),
-                egui::Align2::RIGHT_CENTER,
-                human_bytes(s.bytes),
-                egui::FontId::proportional(11.0),
-                sizes::color(s.bytes),
-            );
-        }
-        if scroll && here && !ui.clip_rect().contains_rect(rect) {
-            resp.scroll_to_me(Some(egui::Align::Center));
-        }
-        if resp.clicked() {
-            acts.push(Act::Navigate((!pc).then(|| r.full.clone())));
-            show = true;
-        }
-        let tip = match size {
-            Some(s) if word.is_empty() => format!("{}\n{}", r.full, sizes::describe(&s)),
-            Some(s) => format!("{}\n{word}\n{}", r.full, sizes::describe(&s)),
-            None if word.is_empty() => r.name.clone(),
-            None => format!("{}\n{word}", r.full),
-        };
-        let resp = resp.on_hover_text(tip);
-        if !pc && let Some(cov) = &cov {
-            let p = vec![r.full.clone()];
-            resp.context_menu(|ui| context_menu(ui, &app.cfg, cov, &p, acts));
+        let resp = row.r.on_hover_text(tip);
+        if let Some(cov) = app.commander.cov.as_ref().map(|c| c.1.clone()) {
+            let p = vec![path.to_string()];
+            resp.context_menu(|ui| context_menu(ui, &app.cfg, &cov, &p, &mut self.acts));
         }
     }
-    if let Some(t) = toggle {
-        let k = key(&t);
-        if !v.open.remove(&k) {
-            v.open.insert(k);
-        }
-    }
-    show
 }
 
 /// The Size cell: the size, with a bar behind it for its share of the open

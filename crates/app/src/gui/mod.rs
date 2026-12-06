@@ -224,8 +224,6 @@ pub struct App {
     drag_out: Option<Vec<String>>,
     /// The folder the sidebar tree was last opened down to.
     tree_at: String,
-    /// Scroll the sidebar to the current folder's row (once it shows).
-    tree_scroll: Option<Instant>,
     /// When the open tabs were last saved (at most once a second).
     session_saved: Instant,
 }
@@ -317,7 +315,6 @@ impl App {
             pane_focus: true,
             drag_out: None,
             tree_at: String::new(),
-            tree_scroll: None,
             session_saved: Instant::now(),
         };
         app.reload();
@@ -808,6 +805,7 @@ impl App {
         } else {
             self.icons.frame(&ctx);
             self.tree.poll();
+            self.commander.tree.poll();
             explorer::poll_ops(self);
             chrome::keys(self, &ctx);
             chrome::tab_strip(self, ui);

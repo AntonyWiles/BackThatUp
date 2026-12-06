@@ -16,7 +16,7 @@ use egui::{self, Color32, Key, Rect, RichText, Sense, Stroke, vec2};
 
 use super::explorer::{self, folder_title};
 use super::style::{self, ACCENT, ACCENT_BG, BG, BORDER, FIELD, HOVER, MUTED, NAV, SURFACE, TEXT, icon};
-use super::{App, Tab, commander, job_health, now_secs};
+use super::{App, Tab, commander, job_health, now_secs, tree};
 use crate::settings::{SavedTab, Session};
 
 /// Where a tab is.
@@ -879,24 +879,38 @@ fn section_head(ui: &mut egui::Ui, app: &mut App, key: &'static str, title: &str
     open
 }
 
-enum Glyph<'a> {
+pub(super) enum Glyph<'a> {
     Font(&'a str),
     Shell(&'a str),
 }
 
+/// What a sidebar row shows besides its glyph and name.
+#[derive(Default)]
+pub(super) struct Deco {
+    /// Room for a status mark before the glyph (painted by the caller at
+    /// [`Row::mark`]).
+    pub mark: bool,
+    /// Right-aligned text, in its colour.
+    pub right: Option<(String, Color32)>,
+    /// Struck through and dimmed (left out of the backups).
+    pub dim: bool,
+}
+
 /// What happened to a sidebar row.
-struct Row {
-    r: egui::Response,
+pub(super) struct Row {
+    pub r: egui::Response,
     /// The chevron was clicked (open or close the folder in the tree).
-    toggled: bool,
+    pub toggled: bool,
     /// Files dropped on it.
-    dropped: Option<Vec<String>>,
+    pub dropped: Option<Vec<String>>,
+    /// Where the status mark goes, when [`Deco::mark`].
+    pub mark: Rect,
 }
 
 /// One sidebar row, indented `depth` levels. `open` gives it a chevron;
 /// `drop_on` makes it take dropped files.
 #[allow(clippy::too_many_arguments)]
-fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Option<bool>, selected: bool, g: Glyph, text: &str, drop_on: Option<&str>) -> Row {
+pub(super) fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Option<bool>, selected: bool, g: Glyph, text: &str, drop_on: Option<&str>, deco: &Deco) -> Row {
     let row_h = app.settings.explorer.side_row_height();
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
     let indent = depth as f32 * 14.0;
@@ -923,23 +937,42 @@ fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Option<bool>, 
     let mut toggled = false;
     if let Some(o) = open {
         let chev = Rect::from_center_size(rect.left_center() + vec2(12.0 + indent, 0.0), vec2(18.0, row_h.min(24.0)));
-        let cr = ui.interact(chev, egui::Id::unique(("side_chevron", drop_on, depth)), Sense::click());
+        let cr = ui.interact(chev, r.id.with("chevron"), Sense::click());
         let col = if cr.hovered() { TEXT } else { MUTED.gamma_multiply(0.8) };
         ui.painter().text(chev.center(), egui::Align2::CENTER_CENTER, if o { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT }, egui::FontId::proportional(9.0), col);
         toggled = cr.clicked();
     }
-    let ir = Rect::from_center_size(rect.left_center() + vec2(32.0 + indent, 0.0), vec2(16.0, 16.0));
+    let lead = if deco.mark { 16.0 } else { 0.0 };
+    let mark = Rect::from_center_size(rect.left_center() + vec2(28.0 + indent, 0.0), vec2(14.0, 14.0));
+    let ir = Rect::from_center_size(rect.left_center() + vec2(32.0 + indent + lead, 0.0), vec2(16.0, 16.0));
     match g {
         Glyph::Font(ic) => {
             ui.painter().text(ir.center(), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(14.0), if selected { ACCENT } else { MUTED });
         }
         Glyph::Shell(path) => app.icons.paint(ui.painter(), ir, path, true, true),
     }
-    let tr = Rect::from_min_max(rect.left_top() + vec2(48.0 + indent, 0.0), rect.right_bottom() - vec2(6.0, 0.0));
-    let col = if selected { Color32::WHITE } else { TEXT };
+    let mut right_edge = rect.right() - 6.0;
+    if let Some((t, c)) = &deco.right {
+        let g = ui.painter().layout_no_wrap(t.clone(), egui::FontId::proportional(11.0), *c);
+        right_edge -= g.size().x + 8.0;
+        ui.painter().galley(egui::pos2(rect.right() - 6.0 - g.size().x, rect.center().y - g.size().y / 2.0), g, *c);
+    }
+    let tr = Rect::from_min_max(rect.left_top() + vec2(48.0 + indent + lead, 0.0), egui::pos2(right_edge, rect.bottom()));
+    let col = if selected {
+        Color32::WHITE
+    } else if deco.dim {
+        MUTED.gamma_multiply(0.7)
+    } else {
+        TEXT
+    };
     let gal = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(13.0), col);
-    ui.painter().with_clip_rect(tr).galley(egui::pos2(tr.left(), rect.center().y - gal.size().y / 2.0), gal, col);
-    Row { r, toggled, dropped }
+    let at = egui::pos2(tr.left(), rect.center().y - gal.size().y / 2.0);
+    let clip = ui.painter().with_clip_rect(tr);
+    if deco.dim {
+        clip.hline(at.x..=at.x + gal.size().x.min(tr.width()), rect.center().y, Stroke::new(1.0, col));
+    }
+    clip.galley(at, gal, col);
+    Row { r, toggled, dropped, mark }
 }
 
 fn folder_menu(r: &egui::Response, path: &str, pinned: bool) -> Option<explorer::Act> {
@@ -963,58 +996,107 @@ fn folder_menu(r: &egui::Response, path: &str, pinned: bool) -> Option<explorer:
     out
 }
 
-/// A folder in the sidebar, with its subfolders below it when opened.
-#[allow(clippy::too_many_arguments)]
-fn folder_rows(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, here: &Place, depth: usize, name: &str, path: &str, pinned: bool, hover: &str, usage: Option<f32>, acts: &mut Vec<explorer::Act>) {
-    let open = app.tree.is_open(path);
-    let sel = *here == Place::Folder(path.to_string());
+/// A folder tree in the sidebar: which [`tree::Tree`] it is, and what its
+/// rows add and do. [`folder_tree`] draws it.
+pub(super) trait Folders {
+    fn tree<'a>(&self, app: &'a mut App) -> &'a mut tree::Tree;
+    /// The folder shown, highlighted.
+    fn selected(&self, app: &App, path: &str) -> bool;
+    /// Before the row is drawn: what it shows besides its name.
+    fn deco(&mut self, app: &mut App, ui: &egui::Ui, depth: usize, name: &str, path: &str) -> Deco;
+    /// Takes dropped files.
+    fn drop(&self) -> bool {
+        false
+    }
+    /// After it is drawn (and opened or closed): open the folder, menus,
+    /// marks.
+    fn row(&mut self, app: &mut App, ui: &mut egui::Ui, depth: usize, path: &str, sel: bool, row: Row);
+}
+
+/// A folder of a sidebar tree, with its subfolders below it when opened.
+/// A click on the row opens the folder and expands it; on the folder
+/// already shown it folds and unfolds it. With double click set, a click
+/// only opens the folder and a double click folds and unfolds it.
+pub(super) fn folder_tree(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, f: &mut impl Folders, depth: usize, name: &str, path: &str) {
+    let open = f.tree(app).is_open(path);
+    let sel = f.selected(app, path);
     // A folder known to have no subfolders gets no arrow.
-    let arrow = (!app.tree.known_empty(path)).then_some(open);
-    let row = side_row(ui, app, depth, arrow, sel, Glyph::Shell(path), name, Some(path));
-    if let Some(used) = usage {
-        let rr = row.r.rect;
-        let full = Rect::from_min_size(rr.left_bottom() + vec2(48.0, -5.0), vec2(rr.width() - 60.0, 2.0));
-        ui.painter().rect_filled(full, 1, BORDER);
-        let bar = Rect::from_min_size(full.min, vec2(full.width() * used, 2.0));
-        ui.painter().rect_filled(bar, 1, if used > 0.9 { style::RED } else { ACCENT.gamma_multiply(0.8) });
+    let arrow = (!f.tree(app).known_empty(path)).then_some(open);
+    let deco = f.deco(app, ui, depth, name, path);
+    let row = side_row(ui, app, depth, arrow, sel, Glyph::Shell(path), name, f.drop().then_some(path), &deco);
+    // Only when the row is out of view: a row already on screen stays put,
+    // so a click never moves the tree under the pointer.
+    if sel && f.tree(app).take_scroll() && !ui.clip_rect().contains_rect(row.r.rect) {
+        row.r.scroll_to_me(Some(egui::Align::Center));
     }
-    if sel && app.tree_scroll.is_some_and(|t| t.elapsed().as_secs() < 3) {
-        // Only when the row is out of view: a row already on screen stays put,
-        // so a click never moves the tree under the pointer.
-        if !ui.clip_rect().contains_rect(row.r.rect) {
-            row.r.scroll_to_me(Some(egui::Align::Center));
-        }
-        app.tree_scroll = None;
-    }
-    // A click on the row opens the folder and expands it; on the folder
-    // already shown it folds and unfolds it. With double click set, a click
-    // only opens the folder and a double click folds and unfolds it.
     let expand = if app.settings.explorer.tree_double_click {
         row.r.double_clicked()
     } else {
         row.r.clicked() && (sel || !open)
     };
     if row.toggled || (expand && arrow.is_some()) {
-        app.tree.toggle(path, ctx);
+        f.tree(app).toggle(path, ctx);
     }
-    if !row.toggled && row.r.clicked() && !sel {
-        go(app, Place::Folder(path.to_string()));
-    }
-    if row.r.middle_clicked() {
-        acts.push(explorer::Act::NewTab(path.to_string()));
-    }
-    if let Some(d) = row.dropped {
-        acts.push(explorer::Act::DropInto(d, path.to_string()));
-    }
-    let r = row.r.on_hover_text(hover);
-    if let Some(a) = folder_menu(&r, path, pinned) {
-        acts.push(a);
-    }
+    f.row(app, ui, depth, path, sel, row);
     // Subfolders still being read show nothing (no placeholder row to jump
     // in and out); they appear when they are in.
-    if open && let Some(kids) = app.tree.children(path).cloned() {
+    if open && let Some(kids) = f.tree(app).children(path, ctx).cloned() {
         for (n, p) in kids {
-            folder_rows(ui, app, ctx, here, depth + 1, &n, &p, false, &p, None, acts);
+            folder_tree(ui, app, ctx, f, depth + 1, &n, &p);
+        }
+    }
+}
+
+/// The sidebar's own tree: pinned folders and drives, opened in the
+/// explorer.
+struct Places<'a> {
+    here: &'a Place,
+    acts: &'a mut Vec<explorer::Act>,
+    /// The root being drawn: pinned (can be unpinned), its tip, and how full
+    /// its drive is.
+    pinned: bool,
+    hover: String,
+    usage: Option<f32>,
+}
+
+impl Folders for Places<'_> {
+    fn tree<'a>(&self, app: &'a mut App) -> &'a mut tree::Tree {
+        &mut app.tree
+    }
+
+    fn selected(&self, _: &App, path: &str) -> bool {
+        *self.here == Place::Folder(path.to_string())
+    }
+
+    fn deco(&mut self, _: &mut App, _: &egui::Ui, _: usize, _: &str, _: &str) -> Deco {
+        Deco::default()
+    }
+
+    fn drop(&self) -> bool {
+        true
+    }
+
+    fn row(&mut self, app: &mut App, ui: &mut egui::Ui, depth: usize, path: &str, sel: bool, row: Row) {
+        let root = depth == 0;
+        if root && let Some(used) = self.usage {
+            let rr = row.r.rect;
+            let full = Rect::from_min_size(rr.left_bottom() + vec2(48.0, -5.0), vec2(rr.width() - 60.0, 2.0));
+            ui.painter().rect_filled(full, 1, BORDER);
+            let bar = Rect::from_min_size(full.min, vec2(full.width() * used, 2.0));
+            ui.painter().rect_filled(bar, 1, if used > 0.9 { style::RED } else { ACCENT.gamma_multiply(0.8) });
+        }
+        if !row.toggled && row.r.clicked() && !sel {
+            go(app, Place::Folder(path.to_string()));
+        }
+        if row.r.middle_clicked() {
+            self.acts.push(explorer::Act::NewTab(path.to_string()));
+        }
+        if let Some(d) = row.dropped {
+            self.acts.push(explorer::Act::DropInto(d, path.to_string()));
+        }
+        let r = row.r.on_hover_text(if root { self.hover.as_str() } else { path });
+        if let Some(a) = folder_menu(&r, path, root && self.pinned) {
+            self.acts.push(a);
         }
     }
 }
@@ -1037,7 +1119,7 @@ fn reveal(app: &mut App, here: &Place, ctx: &egui::Context) {
         .chain(app.settings.pins.iter().cloned())
         .chain(app.drives.iter().filter(|d| d.total.is_some()).map(|d| d.root.clone()))
         .collect();
-    app.tree_scroll = app.tree.reveal(dir, &roots, ctx).then(std::time::Instant::now);
+    app.tree.reveal(dir, &roots, ctx);
 }
 
 /// The sidebar: Home, pinned folders and drives (each a folder tree), the
@@ -1058,7 +1140,7 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    if side_row(ui, app, 0, None, here == Place::Page(Tab::Home), Glyph::Font(icon::HOME), "Home", None).r.clicked() {
+                    if side_row(ui, app, 0, None, here == Place::Page(Tab::Home), Glyph::Font(icon::HOME), "Home", None, &Deco::default()).r.clicked() {
                         go(app, Place::Page(Tab::Home));
                     }
                     if section_head(ui, app, "pinned", "Pinned") {
@@ -1069,7 +1151,8 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             .map(|(n, p)| (n, p, false))
                             .chain(pins.into_iter().map(|p| (folder_title(&p), p, true)))
                         {
-                            folder_rows(ui, app, ctx, &here, 0, &name, &path, pinned, &path, None, &mut acts);
+                            let mut f = Places { here: &here, acts: &mut acts, pinned, hover: path.clone(), usage: None };
+                            folder_tree(ui, app, ctx, &mut f, 0, &name, &path);
                         }
                     }
                     if section_head(ui, app, "drives", "Drives") {
@@ -1079,7 +1162,8 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 (Some(f), Some(t)) if t > 0 => (format!("{} free of {}", human_bytes(f), human_bytes(t)), Some(1.0 - f as f32 / t as f32)),
                                 _ => (String::new(), None),
                             };
-                            folder_rows(ui, app, ctx, &here, 0, &folder_title(&d.root), &d.root, false, &hover, usage, &mut acts);
+                            let mut f = Places { here: &here, acts: &mut acts, pinned: false, hover, usage };
+                            folder_tree(ui, app, ctx, &mut f, 0, &folder_title(&d.root), &d.root);
                         }
                     }
                     for (key, title, pages) in [("backup", "Backup", &BACKUP_PAGES[..]), ("tools", "Tools", &TOOL_PAGES[..])] {
@@ -1088,7 +1172,7 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 // The Backup commander's folder tree opens under it.
                                 let tree = *t == Tab::Commander && !app.recovery;
                                 let open = tree.then_some(app.commander.rail_open);
-                                let row = side_row(ui, app, 0, open, here == Place::Page(*t), Glyph::Font(ic), name, None);
+                                let row = side_row(ui, app, 0, open, here == Place::Page(*t), Glyph::Font(ic), name, None, &Deco::default());
                                 if row.toggled {
                                     app.commander.rail_open = !app.commander.rail_open;
                                 } else if row.r.clicked() {
@@ -1098,9 +1182,8 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                     new(app, Place::Page(*t), true);
                                 }
                                 if tree && app.commander.rail_open {
-                                    let row_h = app.settings.explorer.side_row_height();
                                     let page_open = here == Place::Page(Tab::Commander);
-                                    if commander::rail(app, ui, ctx, row_h, page_open) && !page_open {
+                                    if commander::rail(app, ui, ctx, page_open) && !page_open {
                                         go(app, Place::Page(Tab::Commander));
                                     }
                                 }
@@ -1110,7 +1193,7 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 });
             ui.add_space((ui.available_height() - bottom).max(0.0));
             ui.separator();
-            if side_row(ui, app, 0, None, here == Place::Page(Tab::Settings), Glyph::Font(icon::SETTINGS), "Settings", None).r.clicked() {
+            if side_row(ui, app, 0, None, here == Place::Page(Tab::Settings), Glyph::Font(icon::SETTINGS), "Settings", None, &Deco::default()).r.clicked() {
                 go(app, Place::Page(Tab::Settings));
             }
             ui.add_space(4.0);
