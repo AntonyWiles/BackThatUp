@@ -979,7 +979,11 @@ fn folder_rows(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, here: &Pla
         ui.painter().rect_filled(bar, 1, if used > 0.9 { style::RED } else { ACCENT.gamma_multiply(0.8) });
     }
     if sel && app.tree_scroll.is_some_and(|t| t.elapsed().as_secs() < 3) {
-        row.r.scroll_to_me(Some(egui::Align::Center));
+        // Only when the row is out of view: a row already on screen stays put,
+        // so a click never moves the tree under the pointer.
+        if !ui.clip_rect().contains_rect(row.r.rect) {
+            row.r.scroll_to_me(Some(egui::Align::Center));
+        }
         app.tree_scroll = None;
     }
     // A click on the row opens the folder and expands it; on the folder

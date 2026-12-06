@@ -1701,7 +1701,7 @@ fn rail_rows(v: &mut View, app: &App, ui: &mut egui::Ui, row_h: f32, page_open: 
                 sizes::color(s.bytes),
             );
         }
-        if scroll && here {
+        if scroll && here && !ui.clip_rect().contains_rect(rect) {
             resp.scroll_to_me(Some(egui::Align::Center));
         }
         if resp.clicked() {
