@@ -1199,7 +1199,6 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             if side_row(ui, app, 0, None, here == Place::Page(Tab::Settings), Glyph::Font(icon::SETTINGS), "Settings", None, &Deco::default()).r.clicked() {
                 go(app, Place::Page(Tab::Settings));
             }
-            app.scheduler_card(ui);
             let used = ui.cursor().top() - top;
             if (used - bottom).abs() > 0.5 {
                 ui.data_mut(|d| d.insert_temp(bottom_id, used));
