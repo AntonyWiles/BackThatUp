@@ -9,6 +9,11 @@
 //! a hibernation file without a valid header, and drops shadow copies it
 //! can't use.
 //!
+//! Nor does it freeze the space a file has but hasn't written yet (past its
+//! valid data length): NTFS reads that back as zeros whatever the disk
+//! holds there, and tells the shadow copy not to keep it when it is written
+//! later. Read through the copy, it changes as the file grows.
+//!
 //! The paging files can't be opened, not even for their attributes, so the
 //! volume's file table is read directly instead.
 
@@ -56,7 +61,52 @@ fn plain(e: Error) -> Error {
     Error::Invalid(why.to_string())
 }
 
-fn find_files<R: Read + Seek>(vol: &mut R, wanted: &dyn Fn(u64, &str) -> Option<String>) -> Result<Option<Files>> {
+/// Records below this are NTFS's own files.
+const FIRST_FILE: u64 = 16;
+
+/// A data stream with space past its valid data length: what is needed to
+/// find those clusters once every piece of its cluster list is known.
+struct Tail {
+    /// The first cluster (VCN) holding nothing written.
+    from_vcn: u64,
+    runs: Vec<Run>,
+}
+
+/// The first cluster of a stream that holds nothing written, from its
+/// first piece's sizes; `None` when everything it has is written.
+/// Compressed streams are cut at a whole compression unit.
+fn unwritten_from(b: &[u8], a: &crate::ntfsresize::Attr, cs: u64) -> Option<u64> {
+    let alloc = le64(b, a.off + 0x28);
+    let init = le64(b, a.off + 0x38);
+    if init >= alloc || init > le64(b, a.off + 0x30) {
+        return None;
+    }
+    let unit = 1u64 << le16(b, a.off + 0x22).min(16);
+    let from = init.div_ceil(cs).next_multiple_of(unit);
+    (from * cs < alloc).then_some(from)
+}
+
+/// Every file's clusters past its valid data length, as byte ranges.
+fn unwritten_ranges(tails: HashMap<(u64, String), Tail>, cs: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for t in tails.into_values() {
+        for r in t.runs {
+            let Some(lcn) = r.lcn else { continue };
+            let end = r.vcn + r.len;
+            if end <= t.from_vcn {
+                continue;
+            }
+            let skip = t.from_vcn.saturating_sub(r.vcn);
+            out.push(((lcn + skip) * cs, (lcn + r.len) * cs));
+        }
+    }
+    out
+}
+
+fn find_files<R: Read + Seek>(
+    vol: &mut R,
+    wanted: &dyn Fn(u64, &str) -> Option<String>,
+) -> Result<Option<(Files, Ranges)>> {
     let mut head = [0u8; 512];
     vol.seek(SeekFrom::Start(0))
         .and_then(|_| vol.read_exact(&mut head))
@@ -74,6 +124,11 @@ fn find_files<R: Read + Seek>(vol: &mut R, wanted: &dyn Fn(u64, &str) -> Option<
     let mut found: BTreeMap<u64, String> = BTreeMap::new();
     let mut runs: HashMap<u64, Vec<Run>> = HashMap::new();
     let mut ext_runs: HashMap<u64, Vec<Run>> = HashMap::new();
+    // Streams with unwritten space (by base record and stream name), and
+    // the later pieces of every stream's cluster list that has more than
+    // one (few: only files with an attribute list).
+    let mut tails: HashMap<(u64, String), Tail> = HashMap::new();
+    let mut later: HashMap<(u64, String), Vec<Run>> = HashMap::new();
     let mut rec_no = 0u64;
     let mut pending: Vec<u8> = Vec::new();
     'runs: for run in &mft_runs {
@@ -103,6 +158,18 @@ fn find_files<R: Read + Seek>(vol: &mut R, wanted: &dyn Fn(u64, &str) -> Option<
                 }
                 let Some(list) = attrs(b) else { continue };
                 let base = le64(b, 0x20) & REF_MASK;
+                let owner = if base != 0 { base } else { no };
+                if owner >= FIRST_FILE {
+                    for a in list.iter().filter(|a| a.ty == DATA && a.nonres) {
+                        let Ok(r) = runs_of(b, a) else { continue };
+                        let key = (owner, a.name.clone());
+                        if le64(b, a.off + 0x10) != 0 {
+                            later.entry(key).or_default().extend(r);
+                        } else if let Some(from_vcn) = unwritten_from(b, a, cs) {
+                            tails.insert(key, Tail { from_vcn, runs: r });
+                        }
+                    }
+                }
                 let data = || {
                     list.iter()
                         .filter(|a| a.ty == DATA && a.nonres && a.name.is_empty())
@@ -143,14 +210,21 @@ fn find_files<R: Read + Seek>(vol: &mut R, wanted: &dyn Fn(u64, &str) -> Option<
             (path, all.filter_map(|r| r.lcn.map(|l| (l * cs, (l + r.len) * cs))).collect())
         })
         .collect();
-    Ok(Some(files))
+    for (key, t) in &mut tails {
+        if let Some(more) = later.remove(key) {
+            t.runs.extend(more);
+        }
+    }
+    Ok(Some((files, unwritten_ranges(tails, cs))))
 }
 
 /// Files found by [`find_files`]: each path with its byte ranges.
 type Files = Vec<(String, Vec<(u64, u64)>)>;
+/// Volume byte ranges `[start, end)`.
+type Ranges = Vec<(u64, u64)>;
 
 fn find_with<R: Read + Seek>(vol: &mut R, wanted: &dyn Fn(u64, &str) -> Option<String>) -> Result<Option<Unpreserved>> {
-    Ok(find_files(vol, wanted)?.map(|files| {
+    Ok(find_files(vol, wanted)?.map(|(files, unwritten)| {
         let mut out = Unpreserved::default();
         for (path, ranges) in files {
             if !ranges.is_empty() {
@@ -158,6 +232,7 @@ fn find_with<R: Read + Seek>(vol: &mut R, wanted: &dyn Fn(u64, &str) -> Option<S
                 out.paths.push(path);
             }
         }
+        out.ranges.extend(unwritten);
         out.ranges.sort_unstable();
         out
     }))
@@ -248,6 +323,48 @@ mod tests {
         fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
             self.0.seek(to)
         }
+    }
+
+    /// A stream's attribute header with these sizes.
+    fn sized(alloc: u64, data: u64, init: u64, unit_log2: u16) -> (Vec<u8>, crate::ntfsresize::Attr) {
+        let mut b = vec![0u8; 0x48];
+        b[0x22..0x24].copy_from_slice(&unit_log2.to_le_bytes());
+        b[0x28..0x30].copy_from_slice(&alloc.to_le_bytes());
+        b[0x30..0x38].copy_from_slice(&data.to_le_bytes());
+        b[0x38..0x40].copy_from_slice(&init.to_le_bytes());
+        let a = crate::ntfsresize::Attr { off: 0, len: 0x48, ty: DATA, nonres: true, name: String::new() };
+        (b, a)
+    }
+
+    #[test]
+    fn finds_where_a_files_unwritten_space_starts() {
+        let cs = 4096;
+        let at = |alloc, data, init, unit| {
+            let (b, a) = sized(alloc, data, init, unit);
+            unwritten_from(&b, &a, cs)
+        };
+        assert_eq!(at(10 * cs, 10 * cs, 10 * cs, 0), None, "all written");
+        assert_eq!(at(10 * cs, 9 * cs + 1, 9 * cs + 1, 0), None, "the last cluster is partly written");
+        assert_eq!(at(10 * cs, 10 * cs, 3 * cs, 0), Some(3));
+        assert_eq!(at(10 * cs, 10 * cs, 3 * cs + 1, 0), Some(4), "a partly written cluster is kept");
+        assert_eq!(at(10 * cs, 10 * cs, 0, 0), Some(0));
+        assert_eq!(at(32 * cs, 32 * cs, 3 * cs, 4), Some(16), "compressed: whole units");
+        assert_eq!(at(16 * cs, 16 * cs, 3 * cs, 4), None, "compressed: within the only unit");
+        assert_eq!(at(10 * cs, 2 * cs, 5 * cs, 0), None, "damaged sizes are trusted for nothing");
+    }
+
+    #[test]
+    fn unwritten_space_follows_the_cluster_list() {
+        let run = |vcn, lcn, len| Run { vcn, lcn, len };
+        let mut tails = HashMap::new();
+        tails.insert(
+            (40, String::new()),
+            Tail { from_vcn: 5, runs: vec![run(0, Some(100), 4), run(4, None, 2), run(6, Some(200), 4), run(10, Some(50), 2)] },
+        );
+        tails.insert((41, String::new()), Tail { from_vcn: 2, runs: vec![run(0, Some(300), 6)] });
+        let mut got = unwritten_ranges(tails, 10);
+        got.sort_unstable();
+        assert_eq!(got, [(500, 520), (2000, 2040), (3020, 3060)]);
     }
 
     #[test]
