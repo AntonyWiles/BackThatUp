@@ -386,7 +386,7 @@ pub fn split_view(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         set_active(app, k);
         app.pane_focus = k == real;
         let inner = rect - app.page_frame(ctx).inner_margin;
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("pane", cur, k)).max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
         child.set_clip_rect(rect);
         app.page(&mut child, ctx);
         if k != real {
@@ -1134,7 +1134,9 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             let here = current(app);
             reveal(app, &here, ctx);
             let mut acts: Vec<explorer::Act> = Vec::new();
-            let bottom = 120.0;
+            // Room for what sits under the tree, as tall as it was last frame.
+            let bottom_id = egui::Id::unique("sidebar_bottom");
+            let bottom = ui.data(|d| d.get_temp::<f32>(bottom_id)).unwrap_or(48.0);
             egui::ScrollArea::vertical()
                 .max_height(ui.available_height() - bottom)
                 .auto_shrink([false, false])
@@ -1192,11 +1194,17 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     }
                 });
             ui.add_space((ui.available_height() - bottom).max(0.0));
+            let top = ui.cursor().top();
             ui.separator();
             if side_row(ui, app, 0, None, here == Place::Page(Tab::Settings), Glyph::Font(icon::SETTINGS), "Settings", None, &Deco::default()).r.clicked() {
                 go(app, Place::Page(Tab::Settings));
             }
             app.scheduler_card(ui);
+            let used = ui.cursor().top() - top;
+            if (used - bottom).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(bottom_id, used));
+                ctx.request_repaint();
+            }
             for a in acts {
                 match explorer::apply(app, ctx, a) {
                     Ok(Some(m)) => app.toast(m, true),
