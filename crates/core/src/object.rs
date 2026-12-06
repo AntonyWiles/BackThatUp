@@ -123,7 +123,7 @@ pub fn decode(obj: &[u8]) -> Result<Vec<u8>> {
             _ => zstd::decode_all(payload),
         };
         out.map_err(|e| {
-            if e.to_string().contains("memory") {
+            if e.kind() == std::io::ErrorKind::OutOfMemory || e.to_string().contains("memory") {
                 Error::Invalid(format!("not enough memory to unpack the backup's data ({e})"))
             } else {
                 Error::Corrupt(format!("decompression failed: {e}"))

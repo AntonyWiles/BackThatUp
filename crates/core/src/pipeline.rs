@@ -45,15 +45,21 @@ impl Stored {
     /// Decompress and check length and hash.
     pub fn decode(&self) -> Result<Vec<u8>> {
         let bad = |why: String| Error::Corrupt(format!("{}: {why}", self.what));
+        // Only a check that fails says the backup is damaged: a read that
+        // fails or running out of memory says so, with the block named.
+        let pass = |e: Error| match e {
+            Error::Corrupt(m) => bad(m),
+            e => Error::Invalid(format!("{}: {e}", self.what)),
+        };
         let read;
         let obj = match &self.obj {
             Obj::Bytes(b) => b.as_slice(),
             Obj::At(l, pos, len) => {
-                read = l.load(*pos, *len).map_err(|e| bad(e.to_string()))?;
+                read = l.load(*pos, *len).map_err(pass)?;
                 read.as_slice()
             }
         };
-        let data = object::decode(obj).map_err(|e| bad(e.to_string()))?;
+        let data = object::decode(obj).map_err(pass)?;
         if data.len() != self.length as usize {
             return Err(bad(format!("decoded {} bytes, expected {}", data.len(), self.length)));
         }
@@ -120,8 +126,12 @@ impl Fetched {
             }
         }
         let mut buf = vec![0u8; self.len];
-        // Pieces of one block often share a stored block.
-        let mut local: Vec<(u64, Arc<Vec<u8>>)> = Vec::new();
+        // Pieces of one block often share a stored block. Only the last few
+        // are kept here: a block of a shrunk volume can be put together from
+        // hundreds of stored blocks, and keeping them all, on every worker,
+        // ran a recovery system with no page file out of memory. Older ones
+        // come back from the shared cache.
+        let mut local: VecDeque<(u64, Arc<Vec<u8>>)> = VecDeque::new();
         for p in self.pieces {
             let src = match p.from {
                 PieceSrc::Plain(b) => b,
@@ -132,7 +142,8 @@ impl Fetched {
                             Some(c) => c.get_or_decode(&s)?,
                             None => Arc::new(s.decode()?),
                         };
-                        local.push((s.key, d.clone()));
+                        local.push_front((s.key, d.clone()));
+                        local.truncate(LOCAL);
                         d
                     }
                 },
@@ -148,6 +159,9 @@ impl Fetched {
         Ok(buf)
     }
 }
+
+/// Stored blocks one worker keeps decoded while putting a block together.
+const LOCAL: usize = 4;
 
 /// The last few blocks decoded for pieces, shared by the workers.
 pub struct Cache {
@@ -362,5 +376,37 @@ mod tests {
         assert_eq!(&d[50..60], &raw[5000..5010]);
         assert_eq!(&d[60..65], &[9; 5]);
         assert_eq!(&d[65..80], &raw[5015..5030]);
+    }
+
+    #[test]
+    fn puts_together_a_block_from_more_stored_blocks_than_it_keeps() {
+        let raws: Vec<Vec<u8>> = (0..(LOCAL as u8 * 3)).map(|i| vec![i + 1; 4096]).collect();
+        let stored: Vec<Arc<Stored>> = raws
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| {
+                Arc::new(Stored {
+                    key: i as u64,
+                    obj: Obj::Bytes(object::encode(raw, Compression::Fast)),
+                    length: raw.len() as u32,
+                    hash: *blake3::hash(raw).as_bytes(),
+                    what: format!("b{i}"),
+                })
+            })
+            .collect();
+        // Every stored block once, then the first again, long after it
+        // left the worker's own few.
+        let order: Vec<usize> = (0..stored.len()).chain([0]).collect();
+        for cache in [None, Some(Cache::new(2))] {
+            let pieces = order
+                .iter()
+                .enumerate()
+                .map(|(k, &i)| Piece { at: k * 8, from: PieceSrc::Stored(stored[i].clone()), skip: 0, n: 8 })
+                .collect();
+            let d = Fetched { len: order.len() * 8, pieces }.assemble(cache.as_ref()).unwrap();
+            for (k, &i) in order.iter().enumerate() {
+                assert!(d[k * 8..k * 8 + 8].iter().all(|&b| b == i as u8 + 1), "piece {k}");
+            }
+        }
     }
 }
