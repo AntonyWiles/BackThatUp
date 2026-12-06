@@ -1196,7 +1196,6 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             if side_row(ui, app, 0, None, here == Place::Page(Tab::Settings), Glyph::Font(icon::SETTINGS), "Settings", None, &Deco::default()).r.clicked() {
                 go(app, Place::Page(Tab::Settings));
             }
-            ui.add_space(4.0);
             app.scheduler_card(ui);
             for a in acts {
                 match explorer::apply(app, ctx, a) {

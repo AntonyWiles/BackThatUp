@@ -69,6 +69,12 @@ pub struct ExplorerPrefs {
     pub compact: bool,
     /// Sidebar folders expand on a double click instead of a single one.
     pub tree_double_click: bool,
+    /// Column widths: Name (0 fills the space left), Date modified, Type, Size.
+    pub col_w: [u16; 4],
+}
+
+impl ExplorerPrefs {
+    pub const COL_W: [u16; 4] = [0, 150, 170, 96];
 }
 
 impl Default for ExplorerPrefs {
@@ -79,6 +85,7 @@ impl Default for ExplorerPrefs {
             show_hidden: false,
             compact: false,
             tree_double_click: false,
+            col_w: ExplorerPrefs::COL_W,
         }
     }
 }

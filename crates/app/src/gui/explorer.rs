@@ -21,9 +21,6 @@ use super::style::{self, ACCENT, ACCENT_BG, BORDER, HOVER, MUTED, SURFACE, TEXT,
 use super::{App, Tab, chrome};
 
 const ICON: f32 = 16.0;
-const COL_MODIFIED: f32 = 150.0;
-const COL_TYPE: f32 = 170.0;
-const COL_SIZE: f32 = 96.0;
 
 const ATTR_HIDDEN: u32 = 0x2;
 const ATTR_SYSTEM: u32 = 0x4;
@@ -963,17 +960,40 @@ fn status_bar(v: &View, ui: &mut egui::Ui, salt: (usize, usize)) {
         });
 }
 
-fn header(ui: &mut egui::Ui, v: &View, prefs: Prefs, name_w: f32) -> Option<Col> {
-    let mut clicked = None;
+/// The list's column widths: Name, Date modified, Type, Size.
+fn col_widths(prefs: Prefs, width: f32) -> [f32; 4] {
+    let w = prefs.col_w.map(f32::from);
+    let name = if w[0] > 0.0 { w[0] } else { (width - w[1] - w[2] - w[3] - 16.0).max(200.0) };
+    [name, w[1], w[2], w[3]]
+}
+
+/// What the header was asked: sort by a column, or new column widths
+/// (`save` once a resize ends).
+struct Head {
+    sort: Option<Col>,
+    widths: Option<[u16; 4]>,
+    save: bool,
+}
+
+fn header(ui: &mut egui::Ui, prefs: Prefs, cw: [f32; 4], salt: (usize, usize)) -> Head {
+    let mut out = Head { sort: None, widths: None, save: false };
+    let mut edges = [0.0f32; 4];
+    let mut y = egui::Rangef::NOTHING;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        for (col, w, label, right) in [
-            (Col::Name, name_w, "Name", false),
-            (Col::Modified, COL_MODIFIED, "Date modified", false),
-            (Col::Type, COL_TYPE, "Type", false),
-            (Col::Size, COL_SIZE, "Size", true),
-        ] {
+        for (i, (col, label, right)) in [
+            (Col::Name, "Name", false),
+            (Col::Modified, "Date modified", false),
+            (Col::Type, "Type", false),
+            (Col::Size, "Size", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let w = cw[i];
             let (rect, r) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+            edges[i] = rect.right();
+            y = rect.y_range();
             if r.hovered() {
                 ui.painter().rect_filled(rect.shrink(2.0), 4, SURFACE);
             }
@@ -989,17 +1009,51 @@ fn header(ui: &mut egui::Ui, v: &View, prefs: Prefs, name_w: f32) -> Option<Col>
                 (rect.left_center() + vec2(if col == Col::Name { 34.0 } else { 8.0 }, 0.0), egui::Align2::LEFT_CENTER)
             };
             ui.painter().text(pos, align, text, egui::FontId::proportional(12.5), MUTED);
-            if col != Col::Size {
-                let x = rect.right() - 0.5;
-                ui.painter().line_segment([egui::pos2(x, rect.top() + 7.0), egui::pos2(x, rect.bottom() - 7.0)], Stroke::new(1.0, BORDER));
-            }
             if r.clicked() {
-                clicked = Some(col);
+                out.sort = Some(col);
+            }
+        }
+        // Drag a column's right edge to resize it; double-click resets it.
+        // The grips go after every cell so they sit on top of them.
+        for (i, x) in edges.into_iter().enumerate() {
+            let grip = Rect::from_x_y_ranges(x - 4.0..=x + 4.0, y);
+            let h = ui.interact(grip, egui::Id::unique(("ex_col_grip", i, salt)), Sense::click_and_drag());
+            let lit = h.hovered() || h.dragged();
+            if lit {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if lit || i < 3 {
+                ui.painter().line_segment(
+                    [egui::pos2(x - 0.5, y.min + 7.0), egui::pos2(x - 0.5, y.max - 7.0)],
+                    Stroke::new(1.0, if lit { ACCENT } else { BORDER }),
+                );
+            }
+            let mut w = prefs.col_w;
+            if h.double_clicked() {
+                w[i] = Prefs::COL_W[i];
+                out.widths = Some(w);
+                out.save = true;
+            } else if h.drag_started() {
+                // From here on Name keeps its width, so only the dragged edge moves.
+                if w[0] == 0 {
+                    w[0] = cw[0].round() as u16;
+                    out.widths = Some(w);
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(h.id, cw[i]));
+            } else if h.dragged()
+                && let Some(start) = ui.ctx().data(|d| d.get_temp::<f32>(h.id))
+                && let (Some(from), Some(at)) = ui.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()))
+            {
+                let min = if i == 0 { 120.0 } else { 40.0 };
+                w[i] = (start + at.x - from.x).clamp(min, 2000.0).round() as u16;
+                out.widths = Some(w);
+            }
+            if h.drag_stopped() {
+                out.save = true;
             }
         }
     });
-    let _ = v;
-    clicked
+    out
 }
 
 fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, salt: (usize, usize)) {
@@ -1014,10 +1068,17 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
         });
         return;
     }
-    let width = ui.available_width();
-    let name_w = (width - COL_MODIFIED - COL_TYPE - COL_SIZE - 16.0).max(200.0);
-    if let Some(c) = header(ui, v, prefs, name_w) {
-        let mut p = prefs;
+    let cw = col_widths(prefs, ui.available_width());
+    let [name_w, mod_w, type_w, size_w] = cw;
+    let head = header(ui, prefs, cw, salt);
+    if let Some(w) = head.widths {
+        app.settings.explorer.col_w = w;
+    }
+    if head.save {
+        app.save_settings();
+    }
+    if let Some(c) = head.sort {
+        let mut p = app.settings.explorer;
         if p.sort == c {
             p.ascending = !p.ascending;
         } else {
@@ -1112,16 +1173,16 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
                 p.with_clip_rect(Rect::from_min_size(egui::pos2(x, rect.top()), vec2(w, row_h)))
                     .text(pos, al, s, egui::FontId::proportional(12.5), MUTED);
             };
-            cell(x, short_date(e.modified, now), false, COL_MODIFIED);
-            x += COL_MODIFIED;
-            cell(x, app.icons.type_name(&e.name, e.dir).to_string(), false, COL_TYPE);
-            x += COL_TYPE;
+            cell(x, short_date(e.modified, now), false, mod_w);
+            x += mod_w;
+            cell(x, app.icons.type_name(&e.name, e.dir).to_string(), false, type_w);
+            x += type_w;
             if !e.dir {
-                cell(x, explorer_size(e.size), true, COL_SIZE);
+                cell(x, explorer_size(e.size), true, size_w);
             } else if let Some(s) = super::sizes::get(&e.path) {
                 // A scanned folder: its total, coloured by how big it is.
-                p.with_clip_rect(Rect::from_min_size(egui::pos2(x, rect.top()), vec2(COL_SIZE, row_h))).text(
-                    egui::pos2(x + COL_SIZE - 10.0, rect.center().y),
+                p.with_clip_rect(Rect::from_min_size(egui::pos2(x, rect.top()), vec2(size_w, row_h))).text(
+                    egui::pos2(x + size_w - 10.0, rect.center().y),
                     egui::Align2::RIGHT_CENTER,
                     explorer_size(s.bytes),
                     egui::FontId::proportional(12.5),

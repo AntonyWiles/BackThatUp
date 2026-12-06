@@ -891,53 +891,34 @@ impl App {
         }
     }
 
-    /// The scheduler's state and switch, at the foot of the sidebar.
+    /// The in-app scheduler's switch, at the foot of the sidebar. Nothing
+    /// is shown while the background service runs the schedule.
     fn scheduler_card(&mut self, ui: &mut egui::Ui) {
-        {
-            {
-                let service = matches!(self.prefs.service_state(), Ok(service::State::Running));
-                if service {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(24, 52, 36))
-                        .corner_radius(10)
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                style::dot(ui, GREEN, 5.0);
-                                ui.label(RichText::new("Service on").family(style::semibold()));
-                            });
-                            ui.label(
-                                RichText::new("Runs on schedule in the background")
-                                    .size(11.5)
-                                    .color(MUTED),
-                            );
-                        });
-                } else {
-                    let mut on = self.agent.is_some();
-                    egui::Frame::new()
-                        .fill(if on { Color32::from_rgb(24, 52, 36) } else { SURFACE })
-                        .corner_radius(10)
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                style::dot(ui, if on { GREEN } else { Color32::GRAY }, 5.0);
-                                ui.label(
-                                    RichText::new(if on { "Scheduler on" } else { "Scheduler off" })
-                                        .family(style::semibold()),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                if style::switch(ui, &mut on).changed() {
-                                    self.set_agent(on);
-                                }
-                                ui.label(RichText::new("Run on schedule").size(11.5).color(MUTED));
-                            });
-                        });
-                }
-            }
+        if matches!(self.prefs.service_state(), Ok(service::State::Running)) {
+            return;
         }
+        ui.add_space(4.0);
+        let mut on = self.agent.is_some();
+        egui::Frame::new()
+            .fill(if on { Color32::from_rgb(24, 52, 36) } else { SURFACE })
+            .corner_radius(10)
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    style::dot(ui, if on { GREEN } else { Color32::GRAY }, 5.0);
+                    ui.label(
+                        RichText::new(if on { "Scheduler on" } else { "Scheduler off" })
+                            .family(style::semibold()),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    if style::switch(ui, &mut on).changed() {
+                        self.set_agent(on);
+                    }
+                    ui.label(RichText::new("Run on schedule").size(11.5).color(MUTED));
+                });
+            });
     }
 
     fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
