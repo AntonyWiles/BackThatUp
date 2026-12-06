@@ -23,29 +23,29 @@ const MFT: u64 = 0;
 const MFT_MIRR: u64 = 1;
 const LOGFILE: u64 = 2;
 const BITMAP: u64 = 6;
-const ROOT: u64 = 5;
+pub(crate) const ROOT: u64 = 5;
 const BADCLUS: u64 = 8;
 /// Records below this are the system's own.
 const FIRST_USER: u64 = 24;
 const ATTR_LIST: u32 = 0x20;
-const FILE_NAME: u32 = 0x30;
-const DATA: u32 = 0x80;
+pub(crate) const FILE_NAME: u32 = 0x30;
+pub(crate) const DATA: u32 = 0x80;
 const END: u32 = 0xFFFF_FFFF;
 const STRIDE: usize = 512;
 /// Volume shadow copy storage files end with this name.
-const VSS_STORE: &str = "{3808876b-c176-4e48-b7ae-04046e6cc752}";
+pub(crate) const VSS_STORE: &str = "{3808876b-c176-4e48-b7ae-04046e6cc752}";
 
 fn no(why: impl std::fmt::Display) -> Error {
     Error::Invalid(format!("the NTFS volume can't be shrunk: {why}"))
 }
 
-fn le16(b: &[u8], a: usize) -> u16 {
+pub(crate) fn le16(b: &[u8], a: usize) -> u16 {
     u16::from_le_bytes([b[a], b[a + 1]])
 }
 fn le32(b: &[u8], a: usize) -> u32 {
     u32::from_le_bytes(b[a..a + 4].try_into().expect("4"))
 }
-fn le64(b: &[u8], a: usize) -> u64 {
+pub(crate) fn le64(b: &[u8], a: usize) -> u64 {
     u64::from_le_bytes(b[a..a + 8].try_into().expect("8"))
 }
 fn put32(b: &mut [u8], a: usize, v: u32) {
@@ -162,7 +162,7 @@ fn merge(runs: Vec<Run>) -> Vec<Run> {
 
 /// Undo a file record's update sequence (the last two bytes of every
 /// 512 were swapped for a check value when it was written).
-fn unfix(b: &mut [u8]) -> bool {
+pub(crate) fn unfix(b: &mut [u8]) -> bool {
     let off = usize::from(le16(b, 4));
     let cnt = usize::from(le16(b, 6));
     if cnt < 2 || (cnt - 1) * STRIDE != b.len() || off + 2 * cnt > b.len() {
@@ -194,15 +194,15 @@ fn refix(b: &mut [u8]) {
 }
 
 #[derive(Debug, Clone)]
-struct Attr {
-    off: usize,
-    len: usize,
-    ty: u32,
-    nonres: bool,
-    name: String,
+pub(crate) struct Attr {
+    pub off: usize,
+    pub len: usize,
+    pub ty: u32,
+    pub nonres: bool,
+    pub name: String,
 }
 
-fn attrs(b: &[u8]) -> Option<Vec<Attr>> {
+pub(crate) fn attrs(b: &[u8]) -> Option<Vec<Attr>> {
     let used = le32(b, 0x18) as usize;
     if used > b.len() {
         return None;
@@ -240,7 +240,7 @@ fn attrs(b: &[u8]) -> Option<Vec<Attr>> {
     Some(out)
 }
 
-fn runs_of(b: &[u8], a: &Attr) -> Result<Vec<Run>> {
+pub(crate) fn runs_of(b: &[u8], a: &Attr) -> Result<Vec<Run>> {
     let mpo = usize::from(le16(b, a.off + 32));
     if mpo >= a.len {
         return Err(no("a file record is damaged"));
@@ -406,17 +406,17 @@ fn attr_value<R: Read + Seek>(fs: &mut R, b: &[u8], a: &Attr, cs: u64) -> Result
 
 /// The NTFS boot sector's numbers.
 #[derive(Debug, Clone)]
-struct Boot {
+pub(crate) struct Boot {
     bytes: Vec<u8>,
     bps: u64,
     spc: u64,
-    cs: u64,
-    rs: u64,
+    pub cs: u64,
+    pub rs: u64,
     total_sectors: u64,
-    mft_lcn: u64,
+    pub mft_lcn: u64,
 }
 
-fn boot<R: Read + Seek>(fs: &mut R) -> Result<Boot> {
+pub(crate) fn boot<R: Read + Seek>(fs: &mut R) -> Result<Boot> {
     let b = read_at(fs, 0, 512)?;
     if &b[3..11] != b"NTFS    " {
         return Err(no("it is not NTFS"));
@@ -443,6 +443,51 @@ fn boot<R: Read + Seek>(fs: &mut R) -> Result<Boot> {
         mft_lcn: le64(&bytes, 0x30),
         bytes,
     })
+}
+
+/// `$MFT`'s own cluster list (with any extents kept in other records), the
+/// extension records holding those extents, and its size in bytes.
+#[allow(clippy::type_complexity)]
+pub(crate) fn mft_layout<R: Read + Seek>(fs: &mut R, bt: &Boot) -> Result<(Vec<Run>, BTreeMap<u64, Vec<u8>>, u64)> {
+    let (cs, rs) = (bt.cs, bt.rs);
+    let mut r0 = read_at(fs, bt.mft_lcn * cs, rs as usize)?;
+    if !unfix(&mut r0) {
+        return Err(no("its master file table starts damaged"));
+    }
+    let a0 = data_attr(&r0, "").ok_or_else(|| no("its master file table has no data"))?;
+    let mft_size = le64(&r0, a0.off + 48);
+    let mut mft_runs = runs_of(&r0, &a0)?;
+    let mut ext: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    if let Some(al) = attrs(&r0).unwrap_or_default().into_iter().find(|a| a.ty == ATTR_LIST) {
+        let list = attr_value(fs, &r0, &al, cs)?;
+        let mut p = 0;
+        while p + 26 <= list.len() {
+            let ty = le32(&list, p);
+            let elen = usize::from(le16(&list, p + 4));
+            if elen < 26 {
+                break;
+            }
+            let named = list[p + 6] != 0;
+            let rec = le64(&list, p + 16) & 0xFFFF_FFFF_FFFF;
+            let low = le64(&list, p + 8);
+            if ty == DATA && !named && rec != MFT {
+                let mut b = read_stream(fs, &mft_runs, cs, rec * rs, rs)?;
+                if !unfix(&mut b) {
+                    return Err(no(format!("file record {rec} is damaged")));
+                }
+                let a = attrs(&b)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|a| a.ty == DATA && a.name.is_empty() && a.nonres && le64(&b, a.off + 16) == low)
+                    .ok_or_else(|| no("its master file table's cluster list is damaged"))?;
+                mft_runs.extend(runs_of(&b, &a)?);
+                mft_runs.sort_by_key(|r| r.vcn);
+                ext.insert(rec, b);
+            }
+            p += elen;
+        }
+    }
+    Ok((mft_runs, ext, mft_size))
 }
 
 /// The smallest size the NTFS volume in `fs` can be shrunk to: what it
@@ -719,44 +764,7 @@ pub fn shrink<R: Read + Seek>(
         return Err(no("the new size is not smaller"));
     }
 
-    // $MFT's own cluster list (with any extents kept in other records).
-    let mut r0 = read_at(&mut fs, bt.mft_lcn * cs, rs as usize)?;
-    if !unfix(&mut r0) {
-        return Err(no("its master file table starts damaged"));
-    }
-    let a0 = data_attr(&r0, "").ok_or_else(|| no("its master file table has no data"))?;
-    let mft_size = le64(&r0, a0.off + 48);
-    let mut mft_runs = runs_of(&r0, &a0)?;
-    let mut ext: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
-    if let Some(al) = attrs(&r0).unwrap_or_default().into_iter().find(|a| a.ty == ATTR_LIST) {
-        let list = attr_value(&mut fs, &r0, &al, cs)?;
-        let mut p = 0;
-        while p + 26 <= list.len() {
-            let ty = le32(&list, p);
-            let elen = usize::from(le16(&list, p + 4));
-            if elen < 26 {
-                break;
-            }
-            let named = list[p + 6] != 0;
-            let rec = le64(&list, p + 16) & 0xFFFF_FFFF_FFFF;
-            let low = le64(&list, p + 8);
-            if ty == DATA && !named && rec != MFT {
-                let mut b = read_stream(&mut fs, &mft_runs, cs, rec * rs, rs)?;
-                if !unfix(&mut b) {
-                    return Err(no(format!("file record {rec} is damaged")));
-                }
-                let a = attrs(&b)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|a| a.ty == DATA && a.name.is_empty() && a.nonres && le64(&b, a.off + 16) == low)
-                    .ok_or_else(|| no("its master file table's cluster list is damaged"))?;
-                mft_runs.extend(runs_of(&b, &a)?);
-                mft_runs.sort_by_key(|r| r.vcn);
-                ext.insert(rec, b);
-            }
-            p += elen;
-        }
-    }
+    let (mft_runs, ext, mft_size) = mft_layout(&mut fs, &bt)?;
     let nrec = mft_size / rs;
 
     // The records to change: those naming clusters past the new end, and

@@ -19,7 +19,7 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, ERROR_MORE_DATA, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_NO_BUFFERING, GetFileInformationByHandle, FILE_FLAG_SEQUENTIAL_SCAN, FILE_READ_ATTRIBUTES,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, GetFileInformationByHandle, FILE_FLAG_SEQUENTIAL_SCAN, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -715,19 +715,35 @@ pub fn open_volume_source(
         }
     };
 
-    let (excluded, excluded_paths) = if ignore.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        // Never what Windows needs to start, whatever the rules say.
-        let protect = Protect::detect(root, &partition);
-        let (ranges, files, mut walk_errs) =
-            collect_excluded_ranges(root, ignore, &protect, cluster_size, file_area_offset);
-        errors.append(&mut walk_errs);
-        (merge_ranges(ranges), files)
-    };
-
     // SAFETY: `handle` is an open, owned Win32 HANDLE; `File::from_raw_handle` takes ownership and closes it on drop.
     let file = unsafe { File::from_raw_handle(handle as RawHandle) };
+
+    // What a shadow copy doesn't freeze (the hibernation and paging files,
+    // its own storage) is left out whatever the rules say: read through
+    // the copy, it is junk.
+    let unkept = match crate::unpreserved::find(&mut crate::unpreserved::Aligned::new(&file)) {
+        Ok(found) => found.unwrap_or_default(),
+        Err(e) => {
+            errors.push(format!(
+                "{}: could not look for the hibernation and paging files ({e}); they are backed up as read",
+                partition.mount
+            ));
+            Default::default()
+        }
+    };
+
+    let (mut excluded, mut excluded_paths) = (unkept.ranges, unkept.paths);
+    if !ignore.is_empty() {
+        // Never what Windows needs to start, whatever the rules say.
+        let protect = Protect::detect(root, &partition);
+        let skip: std::collections::HashSet<String> = excluded_paths.iter().map(|p| p.to_lowercase()).collect();
+        let (ranges, files, mut walk_errs) =
+            collect_excluded_ranges(root, ignore, &protect, &skip, cluster_size, file_area_offset);
+        errors.append(&mut walk_errs);
+        excluded.extend(ranges);
+        excluded_paths.extend(files);
+    }
+    let excluded = merge_ranges(excluded);
     let opts = ImageOptions {
         partition,
         total_bytes,
@@ -1327,10 +1343,15 @@ fn query_volume_bitmap(
 /// files whose data they hold (`/` between names) and walk errors. A file
 /// with more than one hard link is kept: its clusters are also another
 /// name's, maybe a kept one (WinSxS and System32 share files this way).
+/// Walk the volume at `shadow_root` for the files `ignore` leaves out
+/// (except what `protect` keeps and the paths in `skip`, lower case, left
+/// out already): their byte ranges, their paths, and what could not be
+/// looked at.
 fn collect_excluded_ranges(
     shadow_root: &Path,
     ignore: &Ignore,
     protect: &Protect,
+    skip: &std::collections::HashSet<String>,
     cluster_size: u64,
     file_area_offset: u64,
 ) -> (Vec<(u64, u64)>, Vec<String>, Vec<String>) {
@@ -1340,13 +1361,22 @@ fn collect_excluded_ranges(
     if protect.whole {
         return (ranges, zeroed, errors);
     }
+    // An administrator may look into what only SYSTEM may open (System
+    // Volume Information): directory listings and the opens below ask for
+    // backup access.
+    enable_privileges(&["SeBackupPrivilege"]);
     // (path, rel_path, already_inside_excluded_dir)
     let mut stack: Vec<(PathBuf, String, bool)> = vec![(shadow_root.to_path_buf(), String::new(), false)];
 
     while let Some((dir, rel_dir, parent_excluded)) = stack.pop() {
         let rd = match fs::read_dir(&dir) {
             Ok(rd) => rd,
-            Err(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                let what = if rel_dir.is_empty() { "the volume's top folder".to_string() } else { rel_dir.clone() };
+                errors.push(format!("{what}: could not be read ({e}); the skip rules were not applied in it"));
+                continue;
+            }
         };
         for ent in rd.flatten() {
             let Ok(md) = ent.metadata() else { continue };
@@ -1372,19 +1402,14 @@ fn collect_excluded_ranges(
             let excluded = parent_excluded || ignore.excluded(&rel, is_dir, md.len());
             if is_dir {
                 stack.push((path, rel, excluded));
-            } else if excluded && !protect.protects(&rel) {
+            } else if excluded && !protect.protects(&rel) && !skip.contains(&rel.to_lowercase()) {
                 match query_file_extents(&path, cluster_size, file_area_offset) {
                     Ok(ext) if !ext.is_empty() => {
                         ranges.extend(ext);
                         zeroed.push(rel);
                     }
                     Ok(_) => {}
-                    Err(e) => {
-                        // Inaccessible or resident file: skip silently unless unusual.
-                        if !e.is_empty() {
-                            errors.push(format!("{rel}: could not map extents ({e})"));
-                        }
-                    }
+                    Err(e) => errors.push(format!("{rel}: could not be left out ({e}); it is backed up")),
                 }
             }
         }
@@ -1486,16 +1511,24 @@ fn query_file_extents(
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             null(),
             OPEN_EXISTING,
-            0,
+            FILE_FLAG_BACKUP_SEMANTICS,
             null_mut(),
         )
     };
     if h == INVALID_HANDLE_VALUE {
-        return Ok(Vec::new());
+        let e = std::io::Error::last_os_error();
+        // Gone since it was listed: nothing to leave out.
+        return if e.kind() == std::io::ErrorKind::NotFound { Ok(Vec::new()) } else { Err(e.to_string()) };
     }
     // SAFETY: plain data; `h` is open.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 || info.nNumberOfLinks > 1 {
+    if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 {
+        let e = std::io::Error::last_os_error();
+        unsafe { CloseHandle(h) };
+        return Err(e.to_string());
+    }
+    // Hard-linked: its other names may be kept.
+    if info.nNumberOfLinks > 1 {
         unsafe { CloseHandle(h) };
         return Ok(Vec::new());
     }
@@ -1535,7 +1568,7 @@ fn query_file_extents(
         let more = ok == 0 && code == ERROR_MORE_DATA;
         if ok == 0 && !more {
             unsafe { CloseHandle(h) };
-            return Ok(Vec::new());
+            return Err(err.to_string());
         }
 
         let hdr = unsafe { &*(out_buf.as_ptr().cast::<RETRIEVAL_POINTERS_BUFFER>()) };
@@ -1605,7 +1638,7 @@ mod tests {
         }
         let root = Path::new("C:\\");
         let protect = Protect::detect(root, &PartitionInfo::default());
-        let (_, zeroed, _) = collect_excluded_ranges(root, &ig, &protect, 4096, 0);
+        let (_, zeroed, _) = collect_excluded_ranges(root, &ig, &protect, &Default::default(), 4096, 0);
         let lower: Vec<String> = zeroed.iter().map(|z| z.to_lowercase()).collect();
         let mut tops = std::collections::BTreeMap::<String, usize>::new();
         for z in &lower {
@@ -1641,14 +1674,19 @@ mod tests {
         ig.add_type("exe").unwrap();
         let protect = Protect::detect(r, &PartitionInfo::default());
         assert_eq!(protect.windows, ["windows"]);
-        let (ranges, mut zeroed, errors) = collect_excluded_ranges(r, &ig, &protect, 4096, 0);
+        let (ranges, mut zeroed, errors) = collect_excluded_ranges(r, &ig, &protect, &Default::default(), 4096, 0);
         assert!(errors.is_empty(), "{errors:?}");
         zeroed.sort();
         assert_eq!(zeroed, ["Users/bob/Downloads/setup.exe", "Windows/Temp/x.exe"]);
         assert!(!ranges.is_empty());
+        // Files left out already (found in the file table) aren't looked at again.
+        let skip = std::collections::HashSet::from(["users/bob/downloads/setup.exe".to_string()]);
+        let (_, zeroed, errors) = collect_excluded_ranges(r, &ig, &protect, &skip, 4096, 0);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(zeroed, ["Windows/Temp/x.exe"]);
         // Nothing on a boot partition.
         let whole = Protect { whole: true, windows: Vec::new() };
-        let (ranges, zeroed, _) = collect_excluded_ranges(r, &ig, &whole, 4096, 0);
+        let (ranges, zeroed, _) = collect_excluded_ranges(r, &ig, &whole, &Default::default(), 4096, 0);
         assert!(ranges.is_empty() && zeroed.is_empty());
     }
 

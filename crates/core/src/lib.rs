@@ -38,6 +38,7 @@ pub mod snapshot;
 pub mod split;
 pub mod testrestore;
 pub mod time;
+mod unpreserved;
 pub mod verify;
 
 pub use error::{Error, Result};
