@@ -226,6 +226,9 @@ pub struct App {
     tree_at: String,
     /// Scroll the sidebar to the current folder's row (once it shows).
     tree_scroll: Option<Instant>,
+    /// A folder just expanded in the sidebar: scroll its subfolders into
+    /// view once they are in.
+    tree_expand: Option<(String, Instant)>,
     /// When the open tabs were last saved (at most once a second).
     session_saved: Instant,
 }
@@ -318,6 +321,7 @@ impl App {
             drag_out: None,
             tree_at: String::new(),
             tree_scroll: None,
+            tree_expand: None,
             session_saved: Instant::now(),
         };
         app.reload();

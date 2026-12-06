@@ -182,6 +182,8 @@ pub struct View {
     cov: Option<(String, Arc<Coverage>)>,
     changes: Changes,
     scroll_tree: bool,
+    /// A tree folder just expanded: scroll its subfolders into view.
+    tree_expand: Option<String>,
     /// The folder tree is shown under Backup commander in the side rail.
     pub rail_open: bool,
     /// Start the list at the top next frame (a different folder is open).
@@ -313,6 +315,7 @@ impl Default for View {
             cov: None,
             changes: Changes::default(),
             scroll_tree: false,
+            tree_expand: None,
             rail_open: true,
             list_top: false,
             col_w: COL_W,
@@ -1606,11 +1609,28 @@ fn rail_rows(v: &mut View, app: &App, ui: &mut egui::Ui, row_h: f32, page_open: 
     let cov = v.cov.as_ref().map(|c| c.1.clone());
     let now = now_secs();
     let scroll = page_open && std::mem::take(&mut v.scroll_tree);
+    // A folder just expanded: its row, and the row after its subfolders
+    // (the end of the list when it is the last).
+    let opened = v.tree_expand.take().and_then(|e| {
+        let i = rows.iter().position(|r| !r.full.is_empty() && same(&r.full, &e))?;
+        let end = rows[i + 1..].iter().position(|r| r.depth <= rows[i].depth).map_or(rows.len() - 1, |n| i + 1 + n);
+        Some((i, end))
+    });
+    let mut opened_top = None;
     let mut toggle = None;
     let mut show = false;
-    for r in &rows {
+    for (i, r) in rows.iter().enumerate() {
         let pc = r.full.is_empty();
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), Sense::click());
+        match opened {
+            Some((at, _)) if at == i => opened_top = Some(rect),
+            Some((_, end)) if end == i => {
+                if let Some(top) = opened_top {
+                    super::chrome::show_opened(ui, top, rect.bottom());
+                }
+            }
+            _ => {}
+        }
         let here = page_open
             && match (&v.folder, pc) {
                 (None, true) => true,
@@ -1724,6 +1744,7 @@ fn rail_rows(v: &mut View, app: &App, ui: &mut egui::Ui, row_h: f32, page_open: 
         let k = key(&t);
         if !v.open.remove(&k) {
             v.open.insert(k);
+            v.tree_expand = Some(t);
         }
     }
     show
