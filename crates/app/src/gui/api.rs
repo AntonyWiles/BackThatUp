@@ -874,7 +874,8 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             let key = egui::Key::from_name(name).ok_or_else(|| format!("no key '{name}'"))?;
             let ev = if m.command && key == egui::Key::C {
                 vec![egui::Event::Copy]
-            } else if m.command && key == egui::Key::X {
+            } else if (m.command && key == egui::Key::X) || (m.shift && key == egui::Key::Delete) {
+                // Shift+Del arrives as Cut too, as winit sends it on Windows.
                 vec![egui::Event::Cut]
             } else if m.command && key == egui::Key::V {
                 app.paste_key = true;

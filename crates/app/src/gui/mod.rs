@@ -259,6 +259,10 @@ pub struct App {
     /// The sidebar root a new tab or pane opened from the tree is browsed
     /// under (taken when it is made).
     tree_pick: Option<String>,
+    /// The folder last clicked in the sidebar tree, which Del and Shift+Del
+    /// then delete while it is the folder shown. Cleared by a click outside
+    /// the sidebar; `None` for a pinned folder or drive itself.
+    tree_del: Option<String>,
     /// When the open tabs were last saved (at most once a second).
     session_saved: Instant,
     /// `btu open` requests from other copies of the program (None: Home).
@@ -357,6 +361,7 @@ impl App {
             drag_out: None,
             tree_at: String::new(),
             tree_pick: None,
+            tree_del: None,
             session_saved: Instant::now(),
             opens: None,
         };

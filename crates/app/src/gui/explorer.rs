@@ -658,6 +658,13 @@ fn count(n: usize, one: &str) -> String {
 /// Finished file operations: report failures, re-read the folders shown.
 pub fn poll_ops(app: &mut App) {
     while let Ok(d) = app.ops_rx.try_recv() {
+        // Folders deleted, moved or copied: the tree shows them as they are now.
+        for e in d.hist.iter().filter(|e| e.dir) {
+            app.tree.parent_changed(&e.path);
+            if let Some(to) = &e.to {
+                app.tree.parent_changed(to);
+            }
+        }
         match d.result {
             Ok(Outcome::Done) => {
                 for e in d.hist {
@@ -909,6 +916,9 @@ fn keys(v: &mut View, app: &mut App, ctx: &egui::Context, acts: &mut Vec<Act>) {
     for e in events {
         match e {
             egui::Event::Copy => acts.push(Act::Clip(v.selected(), false)),
+            // egui turns Shift+Del into Cut (and sends no Delete key): delete
+            // for good instead, as Explorer does.
+            egui::Event::Cut if m.shift && !m.command => acts.push(delete_act(v, app, false)),
             egui::Event::Cut => acts.push(Act::Clip(v.selected(), true)),
             egui::Event::Key { key, pressed: true, modifiers: m, .. } => {
                 let next = |d: isize| fi.map_or(0, |i| (i as isize + d).clamp(0, n.saturating_sub(1) as isize) as usize);
@@ -938,7 +948,7 @@ fn keys(v: &mut View, app: &mut App, ctx: &egui::Context, acts: &mut Vec<Act>) {
                     }
                     Key::F2 => v.start_rename(),
                     Key::F5 => acts.push(Act::Refresh),
-                    Key::Delete => acts.push(Act::Delete(v.selected(), !m.shift)),
+                    Key::Delete => acts.push(delete_act(v, app, !m.shift)),
                     Key::A if m.command => v.select_all(),
                     Key::N if m.command && m.shift => acts.push(Act::NewFolder(v.dir.clone())),
                     Key::V if m.command => {} // handled via `paste_key` / Event::Paste
@@ -957,6 +967,15 @@ fn keys(v: &mut View, app: &mut App, ctx: &egui::Context, acts: &mut Vec<Act>) {
     // Ctrl+V with only files on the clipboard gives egui no event.
     if paste_key && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) && btu_shell::clipboard::has_files() {
         acts.push(Act::Paste(v.dir.clone()));
+    }
+}
+
+/// What Del does: the folder picked in the sidebar tree when the keyboard
+/// is there (see `App::tree_del`), else the selected items.
+fn delete_act(v: &View, app: &App, recycle: bool) -> Act {
+    match &app.tree_del {
+        Some(t) if t.trim_end_matches('\\').eq_ignore_ascii_case(v.dir.trim_end_matches('\\')) => Act::Delete(vec![t.clone()], recycle),
+        _ => Act::Delete(v.selected(), recycle),
     }
 }
 
@@ -1010,8 +1029,8 @@ fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Ac
                 if bar_button(ui, sel.len() == 1, icon::RENAME, "", "Rename (F2)").clicked() {
                     acts.push(Act::StartRename);
                 }
-                if bar_button(ui, any, icon::DELETE, "", "Delete (Del); Shift+Del deletes for good").clicked() {
-                    acts.push(Act::Delete(sel.clone(), true));
+                if bar_button(ui, any, icon::DELETE, "", "Delete (Del); Shift+Del or Shift+click deletes for good").clicked() {
+                    acts.push(Act::Delete(sel.clone(), !ui.input(|i| i.modifiers.shift)));
                 }
                 ui.add(egui::Separator::default().vertical().spacing(10.0));
                 ui.menu_button(RichText::new(format!("{}  Sort", icon::SORT)), |ui| {
@@ -1376,9 +1395,19 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
     }
 }
 
-fn menu_item(ui: &mut egui::Ui, acts: &mut Vec<Act>, ic: &str, text: &str, a: Act) {
+pub(super) fn menu_item(ui: &mut egui::Ui, acts: &mut Vec<Act>, ic: &str, text: &str, a: Act) {
     if ui.button(format!("{ic}   {text}")).clicked() {
         acts.push(a);
+        ui.close();
+    }
+}
+
+/// "Delete" in a right-click menu: to the recycle bin, or gone for good
+/// when Shift is held as it is clicked.
+pub(super) fn delete_item(ui: &mut egui::Ui, acts: &mut Vec<Act>, paths: Vec<String>) {
+    let r = ui.button(format!("{}   Delete", icon::DELETE)).on_hover_text("Shift+click deletes for good, skipping the Recycle Bin");
+    if r.clicked() {
+        acts.push(Act::Delete(paths, !ui.input(|i| i.modifiers.shift)));
         ui.close();
     }
 }
@@ -1402,7 +1431,7 @@ fn item_menu(r: &egui::Response, e: &Entry, sel: Vec<String>, dir: &str, pins: &
         menu_item(ui, acts, icon::LINK, "Copy as path", Act::CopyPath(sel.clone()));
         ui.separator();
         menu_item(ui, acts, icon::RENAME, "Rename", Act::StartRename);
-        menu_item(ui, acts, icon::DELETE, "Delete", Act::Delete(sel.clone(), true));
+        delete_item(ui, acts, sel.clone());
         if e.dir {
             ui.separator();
             if pins.iter().any(|p| p.eq_ignore_ascii_case(&e.path)) {

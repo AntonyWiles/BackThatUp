@@ -103,6 +103,17 @@ impl Tree {
         }
     }
 
+    /// Read the folder `path` is in again as it is next shown (`path` was
+    /// deleted, moved or made by a file operation).
+    pub fn parent_changed(&mut self, path: &str) {
+        if let Some(parent) = std::path::Path::new(path.trim_end_matches('\\')).parent() {
+            let k = key(&parent.to_string_lossy());
+            if self.kids.contains_key(&k) {
+                self.stale.insert(k);
+            }
+        }
+    }
+
     /// Read every list again as it is next shown.
     pub fn refresh_all(&mut self) {
         self.stale = self.kids.keys().cloned().collect();
@@ -282,6 +293,37 @@ mod tests {
         assert!(t.is_open(r"C:\", r"C:\ab"));
         assert!(t.is_open(r"C:\", r"C:\"));
         assert!(t.is_open(r"C:\a", r"C:\a\b"));
+    }
+
+    #[test]
+    fn a_deleted_folder_reads_its_parent_again() {
+        let d = std::env::temp_dir().join(format!("btu-tree-del-{}", std::process::id()));
+        let sub = d.join("gone");
+        std::fs::create_dir_all(&sub).unwrap();
+        let ctx = egui::Context::default();
+        let mut t = Tree::new();
+        let dir = d.to_string_lossy().into_owned();
+        let wait = |t: &mut Tree| {
+            let start = Instant::now();
+            loop {
+                t.poll();
+                if let Some(k) = t.children(&dir, &ctx) {
+                    return k.clone();
+                }
+                assert!(start.elapsed().as_secs() < 10, "never read");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        assert_eq!(wait(&mut t).len(), 1);
+        std::fs::remove_dir(&sub).unwrap();
+        t.parent_changed(&format!("{}\\", sub.to_string_lossy()));
+        // Read again on the next look: empty once the new list is in.
+        let start = Instant::now();
+        while !wait(&mut t).is_empty() {
+            assert!(start.elapsed().as_secs() < 10, "parent never read again");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

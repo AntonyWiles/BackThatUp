@@ -1088,25 +1088,26 @@ pub(super) fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Opt
     Row { r, toggled, dropped, mark }
 }
 
-fn folder_menu(r: &egui::Response, path: &str, pinned: bool) -> Option<explorer::Act> {
-    let mut out = None;
+/// `deletable`: offer Delete (not for a drive or a pinned folder itself).
+fn folder_menu(r: &egui::Response, path: &str, pinned: bool, deletable: bool) -> Option<explorer::Act> {
+    let mut acts = Vec::new();
     r.context_menu(|ui| {
         ui.set_min_width(190.0);
-        let mut item = |ui: &mut egui::Ui, ic: &str, text: &str, a: explorer::Act| {
-            if ui.button(format!("{ic}   {text}")).clicked() {
-                out = Some(a);
-                ui.close();
-            }
-        };
-        item(ui, icon::ADD, "Open in new tab", explorer::Act::NewTab(path.to_string()));
-        item(ui, icon::SPLIT, "Open in other pane", explorer::Act::OtherPane(path.to_string()));
+        let p = || path.to_string();
+        explorer::menu_item(ui, &mut acts, icon::ADD, "Open in new tab", explorer::Act::NewTab(p()));
+        explorer::menu_item(ui, &mut acts, icon::SPLIT, "Open in other pane", explorer::Act::OtherPane(p()));
         if pinned {
-            item(ui, icon::UNPIN, "Unpin from sidebar", explorer::Act::Unpin(path.to_string()));
+            explorer::menu_item(ui, &mut acts, icon::UNPIN, "Unpin from sidebar", explorer::Act::Unpin(p()));
         }
-        item(ui, icon::TERMINAL, "Open in Terminal", explorer::Act::Terminal(path.to_string()));
-        item(ui, icon::INFO, "Properties", explorer::Act::Properties(path.to_string()));
+        explorer::menu_item(ui, &mut acts, icon::TERMINAL, "Open in Terminal", explorer::Act::Terminal(p()));
+        if deletable {
+            ui.separator();
+            explorer::delete_item(ui, &mut acts, vec![p()]);
+            ui.separator();
+        }
+        explorer::menu_item(ui, &mut acts, icon::INFO, "Properties", explorer::Act::Properties(p()));
     });
-    out
+    acts.pop()
 }
 
 /// A folder tree in the sidebar: which [`tree::Tree`] it is, and what its
@@ -1226,6 +1227,10 @@ impl Folders for Places<'_> {
             let bar = Rect::from_min_size(full.min, vec2(full.width() * used, 2.0));
             ui.painter().rect_filled(bar, 1, if used > 0.9 { style::RED() } else { ACCENT().gamma_multiply(0.8) });
         }
+        // Del now works on this folder (see `App::tree_del`).
+        if row.r.clicked() || row.r.secondary_clicked() {
+            app.tree_del = (!root).then(|| path.to_string());
+        }
         if !row.toggled && row.r.clicked() && !sel {
             // Picked in the tree: browse on under this root (not jump to
             // the same folder under another, e.g. Downloads under Pinned).
@@ -1244,7 +1249,7 @@ impl Folders for Places<'_> {
             self.acts.push(explorer::Act::DropInto(d, path.to_string()));
         }
         let r = row.r.on_hover_text(if root { self.hover.as_str() } else { path });
-        if let Some(a) = folder_menu(&r, path, root && self.pinned) {
+        if let Some(a) = folder_menu(&r, path, root && self.pinned, !root) {
             if matches!(a, explorer::Act::NewTab(_) | explorer::Act::OtherPane(_)) {
                 app.tree_pick = Some(self.root.clone());
             }
@@ -1373,6 +1378,11 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             }
         });
     app.sidebar_w = shown.response.rect.width();
+    // A click anywhere else takes the keyboard (Del) away from the tree.
+    let side = shown.response.rect;
+    if ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !side.contains(p))) {
+        app.tree_del = None;
+    }
 }
 
 fn card_click(ui: &mut egui::Ui, size: egui::Vec2, add: impl FnOnce(&mut egui::Ui, Rect)) -> egui::Response {
@@ -1413,7 +1423,7 @@ pub fn home(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     acts.push(explorer::Act::NewTab(path.clone()));
                 }
                 let r = r.on_hover_text(path);
-                if let Some(a) = folder_menu(&r, path, true) {
+                if let Some(a) = folder_menu(&r, path, true, false) {
                     acts.push(a);
                 }
             }
