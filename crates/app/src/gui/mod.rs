@@ -81,7 +81,12 @@ pub fn run(store: Store, api: bool, open: Option<String>) -> Result<(), String> 
             let mut app = App::new(store, ctx, api, false);
             app.perf.renderer = "software".into();
             let c = ctx.clone();
-            app.opens = crate::handoff::serve(&app.store.dir(), move || c.request_repaint());
+            // Come to the front from the listener itself: while minimized no
+            // frames are drawn, so the UI would never get to it.
+            app.opens = crate::handoff::serve(&app.store.dir(), move || {
+                bring_to_front();
+                c.request_repaint();
+            });
             if let Some(f) = open {
                 app.open_request(Some(f));
             }
@@ -1459,6 +1464,7 @@ fn nav_item(ui: &mut egui::Ui, selected: bool, ic: &str, text: &str) -> egui::Re
 }
 
 /// Show the main window (restored if minimized) in front of the others.
+/// Safe from any thread.
 fn bring_to_front() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
     let h = btu_shell::main_window() as windows_sys::Win32::Foundation::HWND;
