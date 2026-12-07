@@ -185,6 +185,9 @@ pub struct App {
     loaded: Instant,
     task: Option<Task>,
     toast: Option<(String, bool, Instant)>,
+    /// The right-most folder status bar drawn this frame; messages show
+    /// at its right end.
+    status_rect: Option<egui::Rect>,
     editor: Option<editor::Editor>,
     picker: Option<picker::Picker>,
     restore: restore::View,
@@ -320,6 +323,7 @@ impl App {
             loaded: Instant::now(),
             task: None,
             toast: None,
+            status_rect: None,
             editor: None,
             picker: None,
             restore: restore::View::default(),
@@ -712,7 +716,8 @@ impl App {
             });
     }
 
-    /// The last result, top right, for a minute.
+    /// The last result for a minute: at the right end of the folder
+    /// status bar, or bottom right of the window on pages without one.
     fn toast_area(&mut self, ctx: &egui::Context) {
         let Some((msg, ok, at)) = &self.toast else { return };
         if at.elapsed() > Duration::from_secs(60) {
@@ -721,27 +726,35 @@ impl App {
         }
         let color = if *ok { GREEN() } else { RED() };
         let (msg, mut close) = (msg.clone(), false);
-        egui::Area::new(egui::Id::unique("toast"))
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 14.0))
-            .show(ctx, |ui| {
+        let area = egui::Area::new(egui::Id::unique("toast"));
+        let (area, in_bar) = match self.status_rect {
+            Some(r) => (area.fixed_pos(r.right_center() - egui::vec2(6.0, 0.0)).pivot(egui::Align2::RIGHT_CENTER), true),
+            None => (area.anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -14.0)), false),
+        };
+        area.show(ctx, |ui| {
+            let frame = if in_bar {
+                // Cover the bar's own text if the pane is narrow.
+                egui::Frame::new().fill(style::BG()).inner_margin(Margin::symmetric(8, 0))
+            } else {
                 egui::Frame::new()
                     .fill(SURFACE())
                     .stroke(Stroke::new(1.0, color))
                     .corner_radius(8)
                     .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let first = msg.lines().next().unwrap_or_default().to_string();
-                            let r = ui.colored_label(color, first);
-                            if msg.lines().count() > 1 {
-                                r.on_hover_text(msg.clone());
-                            }
-                            if ui.small_button(icon::CLOSE).clicked() {
-                                close = true;
-                            }
-                        });
-                    });
+            };
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let first = msg.lines().next().unwrap_or_default().to_string();
+                    let r = ui.label(RichText::new(first).size(12.0).color(color));
+                    if msg.lines().count() > 1 {
+                        r.on_hover_text(msg.clone());
+                    }
+                    if ui.small_button(icon::CLOSE).clicked() {
+                        close = true;
+                    }
+                });
             });
+        });
         if close {
             self.toast = None;
         }
@@ -893,6 +906,7 @@ impl App {
 
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.status_rect = None;
         self.poll_task();
         api::poll(self, &ctx);
         self.take_opens();

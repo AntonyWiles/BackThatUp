@@ -904,7 +904,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let nav = app.pane().can_nav();
     let own = app.settings.folders.contains_key(&crate::settings::folder_key(&v.dir));
     command_bar(&v, ui, &mut new_prefs, &mut acts, salt, nav, own);
-    status_bar(&v, ui, salt);
+    let bar = status_bar(&v, ui, salt);
+    // Messages go at the right end of the right-most bar.
+    if app.status_rect.is_none_or(|r| bar.right() > r.right()) {
+        app.status_rect = Some(bar);
+    }
     egui::CentralPanel::default()
         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 0)))
         .show(ui, |ui| {
@@ -1099,7 +1103,8 @@ fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Ac
         });
 }
 
-fn status_bar(v: &View, ui: &mut egui::Ui, salt: (usize, usize)) {
+/// Returns where the bar was drawn, so messages can show at its right end.
+fn status_bar(v: &View, ui: &mut egui::Ui, salt: (usize, usize)) -> egui::Rect {
     egui::Panel::bottom(("ex_status", salt))
         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 4)))
         .show(ui, |ui| {
@@ -1119,7 +1124,9 @@ fn status_bar(v: &View, ui: &mut egui::Ui, salt: (usize, usize)) {
                     super::busy_marker(ui);
                 }
             });
-        });
+        })
+        .response
+        .rect
 }
 
 /// The list's column widths: Name, Date modified, Type, Size.
