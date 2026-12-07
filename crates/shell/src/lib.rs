@@ -32,6 +32,11 @@ pub fn set_owner(hwnd: isize) {
     OWNER.store(hwnd, Ordering::Relaxed);
 }
 
+/// The main window's handle (0 before it is made).
+pub fn main_window() -> isize {
+    OWNER.load(Ordering::Relaxed)
+}
+
 pub(crate) fn owner() -> *mut c_void {
     OWNER.load(Ordering::Relaxed) as *mut c_void
 }

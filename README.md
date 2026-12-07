@@ -601,10 +601,17 @@ Backspace or Alt+Up goes up a folder (selecting the one you came out of),
 Alt+Left goes back, Ctrl+A selects all, Escape clears the selection, and F5
 reads everything again.
 
+Win+E can open BackThatUp instead of File Explorer: turn it on in Settings,
+View. It only changes your own account's settings (no administrator rights),
+opens Home in a new tab of the window already open, and gives Win+E back to
+File Explorer when turned off.
+
 The window:
 
 ```
 btu                                     open the window (same as 'btu gui')
+btu open [folder]                       a folder (or Home) in a new tab of the open window,
+                                        or start the window when none is open
 btu gui --api                           ...and let scripts drive it with 'btu ctl'
 btu ctl help                            list the API commands
 btu ctl state                           tab, running task, jobs and health, restore and map state (JSON)

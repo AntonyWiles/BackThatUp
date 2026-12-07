@@ -60,14 +60,31 @@ pub const MIN_SIZE: [f32; 2] = [1100.0, 680.0];
 ///
 /// egui is drawn on the CPU by our own renderer (`soft.rs`, `raster.rs`);
 /// no GPU is used.
-pub fn run(store: Store, api: bool) -> Result<(), String> {
-    let place = crate::settings::Settings::load(&store).window;
+///
+/// `open`: a folder to open in a new tab once the last session's tabs are
+/// back (`btu open <folder>`).
+pub fn run(store: Store, api: bool, open: Option<String>) -> Result<(), String> {
+    let settings = crate::settings::Settings::load(&store);
+    let place = settings.window;
+    if settings.win_e {
+        // The program may have moved since Win+E was pointed at it.
+        match crate::winkey::refresh() {
+            Ok(true) => crate::applog::log("Win+E pointed at this copy of the program again"),
+            Ok(false) => {}
+            Err(e) => crate::applog::log(&format!("Win+E: {e}")),
+        }
+    }
     let keep = store.clone();
     soft::run(
         false,
         Box::new(move |ctx| {
             let mut app = App::new(store, ctx, api, false);
             app.perf.renderer = "software".into();
+            let c = ctx.clone();
+            app.opens = crate::handoff::serve(&app.store.dir(), move || c.request_repaint());
+            if let Some(f) = open {
+                app.open_request(Some(f));
+            }
             app
         }),
         place,
@@ -239,6 +256,8 @@ pub struct App {
     tree_pick: Option<String>,
     /// When the open tabs were last saved (at most once a second).
     session_saved: Instant,
+    /// `btu open` requests from other copies of the program (None: Home).
+    opens: Option<std::sync::mpsc::Receiver<Option<String>>>,
 }
 
 /// How expensive drawing is, for the control API.
@@ -334,6 +353,7 @@ impl App {
             tree_at: String::new(),
             tree_pick: None,
             session_saved: Instant::now(),
+            opens: None,
         };
         app.reload();
         sizes::init(&app.store.dir(), ctx);
@@ -420,6 +440,34 @@ impl App {
             self.toast(e, false);
         }
         self.settings = s;
+    }
+
+    /// Open what `btu open` asked for (None: Home) in a new tab.
+    fn open_request(&mut self, folder: Option<String>) {
+        match folder {
+            Some(f) if btu_shell::disk_path(&f).is_dir() => chrome::open_folder(self, &f, true),
+            Some(f) => {
+                chrome::new(self, chrome::Place::Page(Tab::Home), false);
+                self.toast(format!("{f} isn't a folder"), false);
+            }
+            None => chrome::new(self, chrome::Place::Page(Tab::Home), false),
+        }
+    }
+
+    /// Requests from `btu open` (Win+E): a tab each, and the window comes
+    /// to the front.
+    fn take_opens(&mut self) {
+        let got: Vec<Option<String>> = match &self.opens {
+            Some(rx) => rx.try_iter().collect(),
+            None => return,
+        };
+        if got.is_empty() {
+            return;
+        }
+        for f in got {
+            self.open_request(f);
+        }
+        bring_to_front();
     }
 
     /// Put `e` in the history (stamped now), if its kind is recorded.
@@ -812,6 +860,7 @@ impl App {
         let ctx = ui.ctx().clone();
         self.poll_task();
         api::poll(self, &ctx);
+        self.take_opens();
         if crate::elevate::drives_mapped() {
             self.drives = drives::list();
             self.commander.refresh();
@@ -1401,4 +1450,20 @@ fn nav_item(ui: &mut egui::Ui, selected: bool, ic: &str, text: &str) -> egui::Re
         fg,
     );
     r
+}
+
+/// Show the main window (restored if minimized) in front of the others.
+fn bring_to_front() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
+    let h = btu_shell::main_window() as windows_sys::Win32::Foundation::HWND;
+    if h.is_null() {
+        return;
+    }
+    // SAFETY: `h` is our own window, alive while the UI runs.
+    unsafe {
+        if IsIconic(h) != 0 {
+            ShowWindow(h, SW_RESTORE);
+        }
+        SetForegroundWindow(h);
+    }
 }

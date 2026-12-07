@@ -233,6 +233,21 @@ pub fn set_always_admin(app: &mut App, on: bool) -> Result<String, String> {
     })
 }
 
+/// Make Win+E open BackThatUp, or give it back to File Explorer.
+pub fn set_win_e(app: &mut App, on: bool) -> Result<String, String> {
+    if on { crate::winkey::take()? } else { crate::winkey::give_back()? }
+    // From the file: other tabs save their parts of it too.
+    let mut s = Settings::load(&app.store);
+    s.win_e = on;
+    s.save(&app.store)?;
+    app.prefs.settings = Some(s);
+    Ok(if on {
+        "Win+E now opens BackThatUp".into()
+    } else {
+        "Win+E opens File Explorer again".into()
+    })
+}
+
 /// Whether restores are read back and checked afterwards.
 pub fn verify_restore(app: &mut App) -> bool {
     if app.prefs.settings.is_none() {
@@ -269,6 +284,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut act: Option<&str> = None;
     let mut restart = false;
     let mut always_changed = false;
+    let mut win_e = app.prefs.settings.as_ref().is_some_and(|s| s.win_e);
+    let mut win_e_changed = false;
     let mut make_iso = false;
     let shares = if matches!(svc, Ok(State::NotInstalled)) { Vec::new() } else { app.prefs.shares(&app.store) };
     let mut share_act: Option<(ShareRow, bool)> = None;
@@ -361,6 +378,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         };
                         ui.label(RichText::new(text).color(MUTED()));
                     });
+                });
+                ui.add_space(10.0);
+                style::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    style::title(ui, icon::FOLDER, "Win+E");
+                    if style::switch_row(ui, &mut win_e, icon::FOLDER, "Open BackThatUp with Win+E instead of File Explorer")
+                        .changed()
+                    {
+                        win_e_changed = true;
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Win+E opens Home in a new tab, in the window already open if there is one.                              File Explorer's own taskbar icon still opens File Explorer. Turn this off to give Win+E back.",
+                        )
+                        .color(MUTED()),
+                    );
                 });
             }
 
@@ -607,6 +640,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
     if always_changed {
         match set_always_admin(app, always) {
+            Ok(m) => app.toast(m, true),
+            Err(e) => app.toast(e, false),
+        }
+    }
+    if win_e_changed {
+        match set_win_e(app, win_e) {
             Ok(m) => app.toast(m, true),
             Err(e) => app.toast(e, false),
         }

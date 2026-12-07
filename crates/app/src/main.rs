@@ -4,11 +4,13 @@
 mod applog;
 mod elevate;
 mod gui;
+mod handoff;
 mod history;
 mod mount;
 mod netsession;
 mod service;
 mod settings;
+mod winkey;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -243,6 +245,9 @@ CLEAN UP:
                                     on, it first asks Windows to restart it as
                                     administrator
     --no-elevate                    Never ask to restart as administrator
+    open [folder]                   Open a folder (or Home) in a new tab of the open
+                                    window, or start the window when none is open.
+                                    What Win+E runs once Settings has it open BackThatUp
     recovery-iso <out.iso> [--windows ISO] [--wim FILE] [--exe FILE] [--work DIR]
                                     Make a bootable recovery ISO (UEFI and BIOS): this
                                     PC's Windows RE with btu in it, opening on Restore.
@@ -306,7 +311,30 @@ fn main() -> ExitCode {
             }
             hide_own_console();
             applog::log(&format!("window starting: btu {}", env!("CARGO_PKG_VERSION")));
-            let r = gui::run(store.clone(), a.flag("--api"));
+            let r = gui::run(store.clone(), a.flag("--api"), None);
+            applog::log(&match &r {
+                Ok(()) => "window closed normally".to_string(),
+                Err(e) => format!("window stopped with an error: {e}"),
+            });
+            r
+        }),
+        "open" => Args::parse(rest, &[], &[]).and_then(|a| {
+            hide_own_console();
+            if a.pos.len() > 1 {
+                return Err("usage: btu open [folder]".into());
+            }
+            let folder = a.pos.first().map(|f| f.trim().trim_end_matches('"').to_string()).filter(|f| !f.is_empty());
+            // A window is open: it opens the tab and comes to the front.
+            match handoff::send(&store.dir(), folder.as_deref()) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => applog::log(&format!("open: couldn't reach the open window: {e}")),
+            }
+            if !no_elevate && relaunched_as_admin(&store, &given) {
+                return Ok(());
+            }
+            applog::log(&format!("window starting: btu {} (open)", env!("CARGO_PKG_VERSION")));
+            let r = gui::run(store.clone(), false, folder);
             applog::log(&match &r {
                 Ok(()) => "window closed normally".to_string(),
                 Err(e) => format!("window stopped with an error: {e}"),

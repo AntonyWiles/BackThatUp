@@ -205,9 +205,9 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
     match cmd {
         "help" => Ok(json!([
             "state", "tab tab=dashboard|jobs|skip|schedule|restore|destinations|map|clean|log|settings", "reload",
-            "settings_set always_admin=", "service action=install|uninstall|start|stop",
+            "settings_set always_admin=|win_e=", "service action=install|uninstall|start|stop",
             "run_job name=", "run_all", "job_toggle name=",
-            "editor_open [name=] [section=]", "editor_set <field>=... (name kind sources skip skip_types destination exclude max_size schedule watch catch_up skip_on_battery shared_skip section keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly keep_deleted undo_days conflict check_copies test_restore verify full_verify_days compression full_every image_all_sectors split_files piece_mb vss enabled folder picked show_hidden only_backed_up filter)", "files_pane",
+            "editor_open [name=] [section=]", "editor_set <field>=... (name kind sources skip skip_types destination exclude max_size schedule watch catch_up skip_on_battery shared_skip section keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly keep_deleted undo_days conflict check_copies test_restore verify full_verify_days compression full_every image_all_sectors split_files piece_mb vss enabled folder picked show_hidden only_backed_up filter)", "files_pane", "files_close index=",
             "type_scan", "shared_scan", "shared_set [types=] [exclude=] [paths=] [max_size=]",
             "drop_files paths=",
             "editor_save", "editor_cancel", "editor_delete",
@@ -289,6 +289,17 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
                 .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
             super::chrome::open_folder(app, &path, tab);
             Ok(json!(path))
+        }
+        "files_close" => {
+            let i = arg(body, "index")?
+                .as_u64()
+                .or_else(|| body.get("index").and_then(Value::as_str).and_then(|t| t.parse().ok()))
+                .ok_or("'index' must be a tab number")? as usize;
+            if i >= app.tabs.len() {
+                return Err(format!("there are {} tabs", app.tabs.len()));
+            }
+            super::chrome::close(app, i);
+            Ok(json!(app.tabs.len()))
         }
         "files_tabs" => Ok(json!({
             "current": app.cur,
@@ -463,6 +474,10 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             Ok(json!("dropped"))
         }
         "settings_set" => {
+            if let Some(v) = body.get("win_e") {
+                let on = v.as_bool().ok_or("'win_e' must be true or false")?;
+                return super::prefs::set_win_e(app, on).map(|m| json!(m));
+            }
             let on = arg(body, "always_admin")?
                 .as_bool()
                 .ok_or("'always_admin' must be true or false")?;
@@ -1086,6 +1101,8 @@ fn state(app: &App) -> Value {
         "agent": app.agent.is_some(),
         "elevated": app.prefs.elevated,
         "always_admin": crate::settings::Settings::load(&app.store).always_admin,
+        "win_e": crate::settings::Settings::load(&app.store).win_e,
+        "win_e_runs": crate::winkey::current(),
         "verify_restore": app.prefs.settings.as_ref().map_or_else(|| crate::settings::Settings::load(&app.store).verify_restore, |s| s.verify_restore),
         "service": crate::service::status().map(|s| s.describe()),
         "restore": restore,

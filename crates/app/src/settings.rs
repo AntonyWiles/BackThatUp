@@ -13,6 +13,8 @@ pub struct Settings {
     /// Start the window as administrator (asking Windows first), so backups
     /// can use shadow copies.
     pub always_admin: bool,
+    /// Win+E opens BackThatUp instead of File Explorer (see `winkey.rs`).
+    pub win_e: bool,
     /// Where the window was when it was last closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowPlace>,
@@ -200,6 +202,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             always_admin: false,
+            win_e: false,
             window: None,
             verify_restore: true,
             clean: CleanPrefs::default(),
@@ -319,6 +322,7 @@ mod tests {
         assert_eq!(Settings::load(&st), Settings::default());
         let s = Settings {
             always_admin: true,
+            win_e: true,
             window: Some(WindowPlace { x: 10, y: 20, width: 1600, height: 900, maximized: true }),
             verify_restore: false,
             clean: CleanPrefs {
