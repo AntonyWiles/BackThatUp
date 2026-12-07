@@ -15,6 +15,8 @@ pub struct Settings {
     pub always_admin: bool,
     /// Win+E opens BackThatUp instead of File Explorer (see `winkey.rs`).
     pub win_e: bool,
+    /// Where a tab opened by Win+E (`btu open`) goes.
+    pub win_e_tab: NewTabPlace,
     /// Where the window was when it was last closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowPlace>,
@@ -42,6 +44,17 @@ pub struct Settings {
     pub layout: Layout,
     /// What the Home page's history records, and for how long.
     pub history: crate::history::Prefs,
+}
+
+/// Where a new tab goes in the tab strip.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewTabPlace {
+    /// Just right of the tab in use.
+    #[default]
+    NextToCurrent,
+    /// After all the others.
+    End,
 }
 
 /// How one folder is shown: its sort, hidden items and column widths.
@@ -203,6 +216,7 @@ impl Default for Settings {
         Settings {
             always_admin: false,
             win_e: false,
+            win_e_tab: NewTabPlace::default(),
             window: None,
             verify_restore: true,
             clean: CleanPrefs::default(),
@@ -323,6 +337,7 @@ mod tests {
         let s = Settings {
             always_admin: true,
             win_e: true,
+            win_e_tab: NewTabPlace::End,
             window: Some(WindowPlace { x: 10, y: 20, width: 1600, height: 900, maximized: true }),
             verify_restore: false,
             clean: CleanPrefs {

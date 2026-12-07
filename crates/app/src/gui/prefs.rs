@@ -10,7 +10,7 @@ use super::{App, Done};
 use super::style::{self, AMBER, GREEN, MUTED, icon};
 use crate::netsession;
 use crate::service::{self, State};
-use crate::settings::Settings;
+use crate::settings::{NewTabPlace, Settings};
 use btu_jobs::netshares;
 
 /// A network share the jobs use, and whether the service can sign in to it.
@@ -248,6 +248,22 @@ pub fn set_win_e(app: &mut App, on: bool) -> Result<String, String> {
     })
 }
 
+fn tab_place_name(p: NewTabPlace) -> &'static str {
+    match p {
+        NewTabPlace::NextToCurrent => "Next to the current tab",
+        NewTabPlace::End => "At the far right",
+    }
+}
+
+/// Where tabs opened by Win+E go.
+pub fn set_win_e_tab(app: &mut App, p: NewTabPlace) -> Result<(), String> {
+    let mut s = Settings::load(&app.store);
+    s.win_e_tab = p;
+    s.save(&app.store)?;
+    app.prefs.settings = Some(s);
+    Ok(())
+}
+
 /// Whether restores are read back and checked afterwards.
 pub fn verify_restore(app: &mut App) -> bool {
     if app.prefs.settings.is_none() {
@@ -286,6 +302,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut always_changed = false;
     let mut win_e = app.prefs.settings.as_ref().is_some_and(|s| s.win_e);
     let mut win_e_changed = false;
+    let was_tab = app.prefs.settings.as_ref().map_or_else(NewTabPlace::default, |s| s.win_e_tab);
+    let mut win_e_tab = was_tab;
     let mut make_iso = false;
     let shares = if matches!(svc, Ok(State::NotInstalled)) { Vec::new() } else { app.prefs.shares(&app.store) };
     let mut share_act: Option<(ShareRow, bool)> = None;
@@ -388,9 +406,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     {
                         win_e_changed = true;
                     }
+                    ui.horizontal(|ui| {
+                        ui.label("New tabs open");
+                        egui::ComboBox::from_id_salt("win_e_tab")
+                            .width(200.0)
+                            .selected_text(tab_place_name(win_e_tab))
+                            .show_ui(ui, |ui| {
+                                for p in [NewTabPlace::NextToCurrent, NewTabPlace::End] {
+                                    ui.selectable_value(&mut win_e_tab, p, tab_place_name(p));
+                                }
+                            });
+                    });
                     ui.label(
                         RichText::new(
-                            "Win+E opens Home in a new tab, in the window already open if there is one.                              File Explorer's own taskbar icon still opens File Explorer. Turn this off to give Win+E back.",
+                            "Win+E opens Home in a new tab, in the window already open if there is one. File Explorer's own taskbar icon still opens File Explorer. Turn this off to give Win+E back.",
                         )
                         .color(MUTED()),
                     );
@@ -643,6 +672,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             Ok(m) => app.toast(m, true),
             Err(e) => app.toast(e, false),
         }
+    }
+    if win_e_tab != was_tab
+        && let Err(e) = set_win_e_tab(app, win_e_tab)
+    {
+        app.toast(e, false);
     }
     if win_e_changed {
         match set_win_e(app, win_e) {

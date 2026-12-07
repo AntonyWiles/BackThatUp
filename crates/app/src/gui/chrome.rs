@@ -365,11 +365,22 @@ pub fn open_folder(app: &mut App, dir: &str, new_tab: bool) {
 
 /// Open a page (or folder) in a new tab, switching to it unless `behind`.
 pub(super) fn new(app: &mut App, p: Place, behind: bool) {
+    new_at(app, p, app.cur + 1, behind);
+}
+
+/// Open a page (or folder) in a new tab at `at` (clamped to the end),
+/// switching to it unless `behind`.
+pub(super) fn new_at(app: &mut App, p: Place, at: usize, behind: bool) {
     let mut t = BTab::new(p);
     t.panes[0].tree_root = root_for_new(app);
-    app.tabs.insert(app.cur + 1, t);
+    let at = at.min(app.tabs.len());
+    app.tabs.insert(at, t);
+    if at <= app.cur {
+        // The tab in use moved one along.
+        app.cur += 1;
+    }
     if !behind {
-        switch(app, app.cur + 1);
+        switch(app, at);
     }
 }
 

@@ -603,8 +603,9 @@ reads everything again.
 
 Win+E can open BackThatUp instead of File Explorer: turn it on in Settings,
 View. It only changes your own account's settings (no administrator rights),
-opens Home in a new tab of the window already open, and gives Win+E back to
-File Explorer when turned off.
+opens Home in a new tab of the window already open (next to the current tab
+or at the far right, as Settings says), and gives Win+E back to File Explorer
+when turned off.
 
 The window:
 

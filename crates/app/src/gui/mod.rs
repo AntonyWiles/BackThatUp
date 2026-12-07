@@ -443,15 +443,21 @@ impl App {
     }
 
     /// Open what `btu open` asked for (None: Home) in a new tab.
+    /// The new tab goes where Settings says (`win_e_tab`).
     fn open_request(&mut self, folder: Option<String>) {
-        match folder {
-            Some(f) if btu_shell::disk_path(&f).is_dir() => chrome::open_folder(self, &f, true),
+        let at = match crate::settings::Settings::load(&self.store).win_e_tab {
+            crate::settings::NewTabPlace::NextToCurrent => self.cur + 1,
+            crate::settings::NewTabPlace::End => self.tabs.len(),
+        };
+        let place = match folder {
+            Some(f) if btu_shell::disk_path(&f).is_dir() => chrome::Place::Folder(f),
             Some(f) => {
-                chrome::new(self, chrome::Place::Page(Tab::Home), false);
                 self.toast(format!("{f} isn't a folder"), false);
+                chrome::Place::Page(Tab::Home)
             }
-            None => chrome::new(self, chrome::Place::Page(Tab::Home), false),
-        }
+            None => chrome::Place::Page(Tab::Home),
+        };
+        chrome::new_at(self, place, at, false);
     }
 
     /// Requests from `btu open` (Win+E): a tab each, and the window comes
