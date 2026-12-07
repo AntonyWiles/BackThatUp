@@ -1090,6 +1090,9 @@ pub(super) fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Opt
 
 /// `deletable`: offer Delete (not for a drive or a pinned folder itself).
 fn folder_menu(r: &egui::Response, path: &str, pinned: bool, deletable: bool) -> Option<explorer::Act> {
+    if explorer::shift_right_click(r) {
+        return Some(explorer::Act::ShellMenu(vec![path.to_string()]));
+    }
     let mut acts = Vec::new();
     r.context_menu(|ui| {
         ui.set_min_width(190.0);

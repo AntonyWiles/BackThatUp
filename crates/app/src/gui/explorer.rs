@@ -1432,7 +1432,17 @@ pub(super) fn delete_item(ui: &mut egui::Ui, acts: &mut Vec<Act>, paths: Vec<Str
     }
 }
 
+/// Shift+right-click: Windows' own menu straight away, as in Explorer,
+/// instead of ours.
+pub(super) fn shift_right_click(r: &egui::Response) -> bool {
+    r.secondary_clicked() && r.ctx.input(|i| i.modifiers.shift)
+}
+
 fn item_menu(r: &egui::Response, e: &Entry, sel: Vec<String>, dir: &str, pins: &[String], acts: &mut Vec<Act>) {
+    if shift_right_click(r) {
+        acts.push(Act::ShellMenu(sel));
+        return;
+    }
     r.context_menu(|ui| {
         ui.set_min_width(220.0);
         menu_item(ui, acts, icon::OPEN_FOLDER, "Open", Act::Open(sel.clone()));
@@ -1478,6 +1488,10 @@ fn item_menu(r: &egui::Response, e: &Entry, sel: Vec<String>, dir: &str, pins: &
 }
 
 fn background_menu(r: &egui::Response, dir: &str, acts: &mut Vec<Act>) {
+    if shift_right_click(r) {
+        acts.push(Act::ShellBackground(dir.to_string()));
+        return;
+    }
     r.context_menu(|ui| {
         ui.set_min_width(200.0);
         menu_item(ui, acts, icon::ADD, "New folder", Act::NewFolder(dir.to_string()));

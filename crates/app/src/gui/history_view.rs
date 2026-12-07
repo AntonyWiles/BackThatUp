@@ -398,13 +398,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 r.dnd_set_drag_payload(DragFiles(paths));
             }
             let r = r.on_hover_text_at_pointer(hover);
+            let paths: Vec<String> = {
+                let mut seen = HashSet::new();
+                picked.iter().filter(|x| x.kept()).map(|x| x.target().to_string()).filter(|p| seen.insert(p.to_lowercase())).collect()
+            };
+            let all_there = !paths.is_empty() && paths.iter().all(|p| btu_shell::disk_path(p).exists());
+            // Shift+right-click: Windows' own menu, when there is something
+            // on disk for it; otherwise ours.
+            if all_there && explorer::shift_right_click(&r) {
+                todo.push(Do::Ex(Act::ShellMenu(paths)));
+                continue;
+            }
             r.context_menu(|ui| {
                 ui.set_min_width(230.0);
-                let paths: Vec<String> = {
-                    let mut seen = HashSet::new();
-                    picked.iter().filter(|x| x.kept()).map(|x| x.target().to_string()).filter(|p| seen.insert(p.to_lowercase())).collect()
-                };
-                let all_there = !paths.is_empty() && paths.iter().all(|p| btu_shell::disk_path(p).exists());
                 let one = picked.len() == 1;
                 let mut item = |ui: &mut egui::Ui, on: bool, ic: &str, text: &str, d: Do| {
                     if ui.add_enabled(on, egui::Button::new(format!("{ic}   {text}"))).clicked() {
