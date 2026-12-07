@@ -43,6 +43,10 @@ pub struct Pane {
     back: Vec<Place>,
     fwd: Vec<Place>,
     last: Option<Place>,
+    /// The sidebar root (pinned folder or drive) this pane is browsed
+    /// under: its folder is opened, highlighted and scrolled to there, not
+    /// in another copy (Downloads shows under Pinned and under its drive).
+    tree_root: String,
 }
 
 pub struct BTab {
@@ -90,6 +94,7 @@ impl Pane {
                 back: Vec::new(),
                 fwd: Vec::new(),
                 last: None,
+                tree_root: String::new(),
             },
             Place::Folder(d) => Pane {
                 page: Tab::Files,
@@ -97,9 +102,21 @@ impl Pane {
                 back: Vec::new(),
                 fwd: Vec::new(),
                 last: None,
+                tree_root: String::new(),
             },
         }
     }
+
+    /// The same, browsed under `root` (see [`Pane::tree_root`]).
+    fn under(place: Place, root: String) -> Pane {
+        Pane { tree_root: root, ..Pane::new(place) }
+    }
+}
+
+/// The root a pane or tab opened from here is browsed under: the sidebar
+/// root it was opened from, else the one this pane is browsed under.
+fn root_for_new(app: &mut App) -> String {
+    app.tree_pick.take().unwrap_or_else(|| app.pane().tree_root.clone())
 }
 
 /// Pages that live in the sidebar, by section.
@@ -181,6 +198,7 @@ pub fn session(app: &App) -> Session {
                 .collect(),
             active: t.active,
             split: t.split,
+            roots: t.panes.iter().map(|p| p.tree_root.clone()).collect(),
         })
         .collect();
     Session { tabs, current: app.cur }
@@ -193,7 +211,13 @@ pub fn restore_session(app: &mut App, s: &Session) {
         .iter()
         .filter(|t| !t.panes.is_empty())
         .map(|t| {
-            let panes: Vec<Pane> = t.panes.iter().take(2).map(|p| Pane::new(place_from(p))).collect();
+            let panes: Vec<Pane> = t
+                .panes
+                .iter()
+                .take(2)
+                .enumerate()
+                .map(|(k, p)| Pane::under(place_from(p), t.roots.get(k).cloned().unwrap_or_default()))
+                .collect();
             BTab {
                 active: t.active.min(panes.len() - 1),
                 panes,
@@ -323,7 +347,8 @@ pub fn open_folder(app: &mut App, dir: &str, new_tab: bool) {
 
 /// Open a page (or folder) in a new tab, switching to it unless `behind`.
 pub(super) fn new(app: &mut App, p: Place, behind: bool) {
-    let t = BTab::new(p);
+    let mut t = BTab::new(p);
+    t.panes[0].tree_root = root_for_new(app);
     app.tabs.insert(app.cur + 1, t);
     if !behind {
         switch(app, app.cur + 1);
@@ -365,7 +390,8 @@ pub fn toggle_split(app: &mut App) {
         return;
     }
     let here = current(app);
-    app.tabs[app.cur].panes.push(Pane::new(here));
+    let root = app.pane().tree_root.clone();
+    app.tabs[app.cur].panes.push(Pane::under(here, root));
     app.tabs[app.cur].split = app.settings.layout.split;
     activate(app, 1);
 }
@@ -383,14 +409,16 @@ pub fn close_pane(app: &mut App) {
 
 /// Show `dir` in the other pane, splitting the tab first if needed.
 pub fn show_in_other_pane(app: &mut App, dir: &str) {
+    let root = root_for_new(app);
     let t = &mut app.tabs[app.cur];
     if t.panes.len() < 2 {
-        t.panes.push(Pane::new(Place::Folder(dir.to_string())));
+        t.panes.push(Pane::under(Place::Folder(dir.to_string()), root));
         t.split = app.settings.layout.split;
     } else {
         let other = 1 - t.active;
         t.panes[other].page = Tab::Files;
         t.panes[other].ex.navigate(dir);
+        t.panes[other].tree_root = root;
     }
 }
 
@@ -1044,6 +1072,11 @@ fn folder_menu(r: &egui::Response, path: &str, pinned: bool) -> Option<explorer:
 /// rows add and do. [`folder_tree`] draws it.
 pub(super) trait Folders {
     fn tree<'a>(&self, app: &'a mut App) -> &'a mut tree::Tree;
+    /// The root being drawn, when each keeps its own open folders (see
+    /// [`tree::Tree::is_open`]).
+    fn root(&self) -> &str {
+        ""
+    }
     /// The folder shown, highlighted.
     fn selected(&self, app: &App, path: &str) -> bool;
     /// Before the row is drawn: what it shows besides its name.
@@ -1062,7 +1095,8 @@ pub(super) trait Folders {
 /// already shown it folds and unfolds it. With double click set, a click
 /// only opens the folder and a double click folds and unfolds it.
 pub(super) fn folder_tree(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, f: &mut impl Folders, depth: usize, name: &str, path: &str) {
-    let open = f.tree(app).is_open(path);
+    let root = f.root().to_string();
+    let open = f.tree(app).is_open(&root, path);
     let sel = f.selected(app, path);
     // A folder known to have no subfolders gets no arrow.
     let arrow = (!f.tree(app).known_empty(path)).then_some(open);
@@ -1079,7 +1113,7 @@ pub(super) fn folder_tree(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context,
         row.r.clicked() && (sel || !open)
     };
     if row.toggled || (expand && arrow.is_some()) {
-        f.tree(app).toggle(path, ctx);
+        f.tree(app).toggle(&root, path, ctx);
     }
     f.row(app, ui, depth, path, sel, row);
     // Subfolders still being read show nothing (no placeholder row to jump
@@ -1105,12 +1139,9 @@ struct Places<'a> {
     root: String,
 }
 
-impl Places<'_> {
-    /// Whether this root is the one being browsed under: the folder shown
-    /// is highlighted and scrolled to only there, not in a pinned copy.
-    fn browsing(&self, app: &App) -> bool {
-        app.tree_root.is_empty() || app.tree_root.eq_ignore_ascii_case(&self.root)
-    }
+/// A folder path to compare: any case, with or without a trailing `\`.
+fn same_dir(a: &str, b: &str) -> bool {
+    a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'))
 }
 
 impl Folders for Places<'_> {
@@ -1118,8 +1149,13 @@ impl Folders for Places<'_> {
         &mut app.tree
     }
 
+    fn root(&self) -> &str {
+        &self.root
+    }
+
+    /// Only under the root the pane is browsed under, not in another copy.
     fn selected(&self, app: &App, path: &str) -> bool {
-        *self.here == Place::Folder(path.to_string()) && self.browsing(app)
+        matches!(self.here, Place::Folder(d) if same_dir(d, path)) && same_dir(&app.pane().tree_root, &self.root)
     }
 
     fn deco(&mut self, _: &mut App, _: &egui::Ui, _: usize, _: &str, _: &str) -> Deco {
@@ -1140,17 +1176,17 @@ impl Folders for Places<'_> {
             ui.painter().rect_filled(bar, 1, if used > 0.9 { style::RED() } else { ACCENT().gamma_multiply(0.8) });
         }
         if !row.toggled && row.r.clicked() && !sel {
-            // Picked in the tree: its row is where the user is looking, so
-            // don't reveal it again, and browse on under this root (not
-            // jump to the same folder under a pinned one, e.g. Downloads).
-            app.tree_at = path.to_string();
-            app.tree_root = self.root.clone();
-            let place = Place::Folder(path.to_string());
-            if *self.here != place {
-                go(app, place);
+            // Picked in the tree: browse on under this root (not jump to
+            // the same folder under another, e.g. Downloads under Pinned).
+            // Its row is where the user is looking: no scrolling to it.
+            if !matches!(self.here, Place::Folder(d) if same_dir(d, path)) {
+                go(app, Place::Folder(path.to_string()));
             }
+            app.pane_mut().tree_root = self.root.clone();
+            app.tree_at = tree_at(path, &self.root);
         }
         if row.r.middle_clicked() {
+            app.tree_pick = Some(self.root.clone());
             self.acts.push(explorer::Act::NewTab(path.to_string()));
         }
         if let Some(d) = row.dropped {
@@ -1158,9 +1194,17 @@ impl Folders for Places<'_> {
         }
         let r = row.r.on_hover_text(if root { self.hover.as_str() } else { path });
         if let Some(a) = folder_menu(&r, path, root && self.pinned) {
+            if matches!(a, explorer::Act::NewTab(_) | explorer::Act::OtherPane(_)) {
+                app.tree_pick = Some(self.root.clone());
+            }
             self.acts.push(a);
         }
     }
+}
+
+/// What the tree was last opened down to: the folder and its root.
+fn tree_at(dir: &str, root: &str) -> String {
+    format!("{}|{}", dir.trim_end_matches('\\'), root).to_lowercase()
 }
 
 /// When the folder shown changes, open the sidebar tree down to it and
@@ -1170,10 +1214,6 @@ fn reveal(app: &mut App, here: &Place, ctx: &egui::Context) {
         app.tree_at.clear();
         return;
     };
-    if dir.eq_ignore_ascii_case(&app.tree_at) {
-        return;
-    }
-    app.tree_at = dir.clone();
     let roots: Vec<String> = app
         .known
         .iter()
@@ -1181,9 +1221,19 @@ fn reveal(app: &mut App, here: &Place, ctx: &egui::Context) {
         .chain(app.settings.pins.iter().cloned())
         .chain(app.drives.iter().filter(|d| d.total.is_some()).map(|d| d.root.clone()))
         .collect();
-    if let Some(root) = app.tree.reveal(dir, &app.tree_root, &roots, ctx) {
-        app.tree_root = root;
+    // Folders saved open before each root kept its own, once the drives
+    // are known (else those under a drive would be lost).
+    if !app.drives.is_empty() {
+        app.tree.adopt(&roots);
     }
+    // Moved to another folder, or to the other pane (its own root).
+    let prefer = app.pane().tree_root.clone();
+    if tree_at(dir, &prefer) == app.tree_at {
+        return;
+    }
+    let root = app.tree.reveal(dir, &prefer, &roots, true, ctx).unwrap_or(prefer);
+    app.tree_at = tree_at(dir, &root);
+    app.pane_mut().tree_root = root;
 }
 
 /// The sidebar: Home, pinned folders and drives (each a folder tree), the

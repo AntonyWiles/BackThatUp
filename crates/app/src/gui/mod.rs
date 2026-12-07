@@ -228,11 +228,12 @@ pub struct App {
     /// Files dragged out of the window, for the shell's drag loop to take
     /// once this frame is shown.
     drag_out: Option<Vec<String>>,
-    /// The folder the sidebar tree was last opened down to.
+    /// The folder the sidebar tree was last opened down to, and under which
+    /// root.
     tree_at: String,
-    /// The sidebar root (pinned folder or drive) being browsed under: the
-    /// folder shown is revealed and highlighted there.
-    tree_root: String,
+    /// The sidebar root a new tab or pane opened from the tree is browsed
+    /// under (taken when it is made).
+    tree_pick: Option<String>,
     /// When the open tabs were last saved (at most once a second).
     session_saved: Instant,
 }
@@ -327,7 +328,7 @@ impl App {
             pane_focus: true,
             drag_out: None,
             tree_at: String::new(),
-            tree_root: String::new(),
+            tree_pick: None,
             session_saved: Instant::now(),
         };
         app.reload();

@@ -101,6 +101,8 @@ pub struct SavedTab {
     pub active: usize,
     /// How much of the width the left pane takes.
     pub split: f32,
+    /// The sidebar root each pane is browsed under ("" for none yet).
+    pub roots: Vec<String>,
 }
 
 /// Which column folder views are sorted by.
@@ -307,7 +309,7 @@ mod tests {
             folders: [(folder_key("D:\\Projects"), FolderView { show_hidden: true, ..FolderView::default() })].into(),
             layout: Layout { sidebar_w: 300.0, split: 0.3, tree_open: vec!["C:\\".into()], closed: vec!["tools".into()] },
             session: Some(Session {
-                tabs: vec![SavedTab { panes: vec!["page:home".into(), "C:\\Users".into()], active: 1, split: 0.4 }],
+                tabs: vec![SavedTab { panes: vec!["page:home".into(), "C:\\Users".into()], active: 1, split: 0.4, roots: vec![String::new(), "C:\\".into()] }],
                 current: 0,
             }),
             ..Settings::default()

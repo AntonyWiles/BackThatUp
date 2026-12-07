@@ -9,8 +9,8 @@ use std::time::Instant;
 type Kids = Vec<(String, String)>;
 
 pub struct Tree {
-    /// Opened folders: lowercased key, and the path as shown.
-    open: HashMap<String, String>,
+    /// Opened folders: [`open_key`], and (root, path) as shown.
+    open: HashMap<String, (String, String)>,
     /// Subfolders as (name, path); `None` while first being read. A folder
     /// read again keeps its old list until the new one is in.
     kids: HashMap<String, Option<Kids>>,
@@ -26,6 +26,11 @@ pub struct Tree {
 
 fn key(p: &str) -> String {
     p.trim_end_matches('\\').to_lowercase()
+}
+
+/// `path` as opened under `root` (`|` can't be in a path).
+fn open_key(root: &str, path: &str) -> String {
+    format!("{}|{}", key(root), key(path))
 }
 
 /// Subfolders of `dir` in Explorer's order, hidden and system ones only
@@ -103,38 +108,60 @@ impl Tree {
         self.stale = self.kids.keys().cloned().collect();
     }
 
-    pub fn is_open(&self, path: &str) -> bool {
-        self.open.contains_key(&key(path))
+    /// Whether `path` is open in the copy of it under `root` (a folder can
+    /// show under more than one root, e.g. a pinned folder and its drive,
+    /// and each copy opens on its own). The Backup tree's roots never
+    /// overlap and pass "".
+    pub fn is_open(&self, root: &str, path: &str) -> bool {
+        self.open.contains_key(&open_key(root, path))
     }
 
-    /// The opened folders, as shown, to save. Those known to be empty (or
-    /// gone) are left out.
+    /// The opened folders to save, as `root|path` (just `path` with no
+    /// root). Those known to be empty (or gone) are left out.
     pub fn open_paths(&self) -> Vec<String> {
         let mut v: Vec<String> = self
             .open
-            .iter()
-            .filter(|(k, _)| !matches!(self.kids.get(*k), Some(Some(v)) if v.is_empty()))
-            .map(|(_, p)| p.clone())
+            .values()
+            .filter(|(_, p)| !matches!(self.kids.get(&key(p)), Some(Some(v)) if v.is_empty()))
+            .map(|(r, p)| if r.is_empty() { p.clone() } else { format!("{r}|{p}") })
             .collect();
-        v.sort_by_key(|p| key(p));
+        v.sort_by_key(|p| p.to_lowercase());
         v
     }
 
-    /// Open these folders again (as saved). Each is read when it first
-    /// shows, so folders under closed ones cost nothing.
-    pub fn set_open(&mut self, paths: &[String]) {
-        self.open = paths.iter().map(|p| (key(p), p.clone())).collect();
+    /// Open these folders again (as saved by [`Tree::open_paths`]). Each is
+    /// read when it first shows, so folders under closed ones cost nothing.
+    pub fn set_open(&mut self, saved: &[String]) {
+        self.open = saved
+            .iter()
+            .map(|s| {
+                let (r, p) = s.split_once('|').unwrap_or(("", s));
+                (open_key(r, p), (r.to_string(), p.to_string()))
+            })
+            .collect();
     }
 
-    /// Open or close a folder. Opening reads it again, so it is current.
-    pub fn toggle(&mut self, path: &str, ctx: &egui::Context) {
-        if self.open.remove(&key(path)).is_none() {
-            self.expand(path, ctx);
+    /// Folders saved before each root kept its own: put each under the
+    /// deepest of `roots` that holds it, as it showed opened there.
+    pub fn adopt(&mut self, roots: &[String]) {
+        let loose: Vec<String> = self.open.iter().filter(|(_, (r, _))| r.is_empty()).map(|(k, _)| k.clone()).collect();
+        for k in loose {
+            let (_, p) = self.open.remove(&k).unwrap_or_default();
+            if let Some(r) = deepest_root(&p, roots) {
+                self.open.insert(open_key(&r, &p), (r, p));
+            }
         }
     }
 
-    fn expand(&mut self, path: &str, ctx: &egui::Context) {
-        self.open.insert(key(path), path.to_string());
+    /// Open or close a folder. Opening reads it again, so it is current.
+    pub fn toggle(&mut self, root: &str, path: &str, ctx: &egui::Context) {
+        if self.open.remove(&open_key(root, path)).is_none() {
+            self.expand(root, path, ctx);
+        }
+    }
+
+    fn expand(&mut self, root: &str, path: &str, ctx: &egui::Context) {
+        self.open.insert(open_key(root, path), (root.to_string(), path.to_string()));
         self.read(path, ctx);
     }
 
@@ -156,11 +183,14 @@ impl Tree {
     /// deepest of `roots` (pinned folders and drives) that does. Folders
     /// already open are left as they are, and its row is scrolled into view
     /// once it shows (see [`Tree::take_scroll`]). Returns the root used.
-    pub fn reveal(&mut self, dir: &str, prefer: &str, roots: &[String], ctx: &egui::Context) -> Option<String> {
+    /// `scoped`: each root keeps its own open folders (the sidebar); else
+    /// they are shared (the Backup tree).
+    pub fn reveal(&mut self, dir: &str, prefer: &str, roots: &[String], scoped: bool, ctx: &egui::Context) -> Option<String> {
         let root = pick_root(dir, prefer, roots)?;
+        let scope = if scoped { root.as_str() } else { "" };
         for p in path_down(&root, dir) {
-            if !self.is_open(&p) {
-                self.expand(&p, ctx);
+            if !self.is_open(scope, &p) {
+                self.expand(scope, &p, ctx);
             }
         }
         self.scroll = Some(Instant::now());
@@ -241,11 +271,34 @@ mod tests {
     fn open_folders_are_kept_as_shown() {
         let mut t = Tree::new();
         t.set_open(&[r"D:\Work".to_string(), r"C:\".to_string()]);
-        assert!(t.is_open(r"d:\work\"));
+        assert!(t.is_open("", r"d:\work\"));
         assert_eq!(t.open_paths(), [r"C:\", r"D:\Work"]);
         // A folder read and found empty (or gone) is not kept.
         t.kids.insert(key(r"D:\Work"), Some(Vec::new()));
         assert_eq!(t.open_paths(), [r"C:\"]);
+    }
+
+    #[test]
+    fn each_root_opens_its_own_copy() {
+        let dl = r"C:\Users\me\Downloads";
+        let mut t = Tree::new();
+        t.set_open(&[format!(r"C:\|{dl}"), r"C:\|C:\".to_string()]);
+        assert!(t.is_open(r"C:\", dl));
+        // The pinned copy stays closed.
+        assert!(!t.is_open(dl, dl));
+        assert_eq!(t.open_paths(), [r"C:\|C:\".to_string(), format!(r"C:\|{dl}")]);
+    }
+
+    #[test]
+    fn saved_folders_go_under_their_deepest_root() {
+        let dl = r"C:\Users\me\Downloads";
+        let mut t = Tree::new();
+        t.set_open(&[dl.to_string(), r"C:\Users".to_string(), r"Z:\gone".to_string()]);
+        t.adopt(&[r"C:\".to_string(), dl.to_string()]);
+        assert!(t.is_open(dl, dl));
+        assert!(!t.is_open(r"C:\", dl));
+        assert!(t.is_open(r"C:\", r"C:\Users"));
+        assert_eq!(t.open.len(), 2);
     }
 
     #[test]
