@@ -1130,6 +1130,10 @@ impl Folders for Places<'_> {
             ui.painter().rect_filled(bar, 1, if used > 0.9 { style::RED() } else { ACCENT().gamma_multiply(0.8) });
         }
         if !row.toggled && row.r.clicked() && !sel {
+            // Picked in the tree: its row is where the user is looking, so
+            // don't reveal it again (that would jump to the same folder
+            // under a pinned root, e.g. Downloads under Pinned).
+            app.tree_at = path.to_string();
             go(app, Place::Folder(path.to_string()));
         }
         if row.r.middle_clicked() {
