@@ -17,7 +17,7 @@ use egui::{self, Color32, Key, Rect, RichText, Sense, Stroke, vec2};
 use super::explorer::{self, folder_title};
 use super::style::{self, ACCENT, ACCENT_BG, BG, BORDER, FIELD, HOVER, MUTED, NAV, SURFACE, TEXT, icon};
 use super::{App, Tab, commander, job_health, now_secs, tree};
-use crate::settings::{SavedTab, Session};
+use crate::settings::{Layout, SavedTab, Session};
 
 /// Where a tab is.
 #[derive(Clone, Debug)]
@@ -209,6 +209,40 @@ pub fn restore_session(app: &mut App, s: &Session) {
     app.tab = app.pane().page;
 }
 
+/// Where things sit now, to save: the sidebar's width, the split for new
+/// panes, the sidebar tree and its folded sections.
+pub fn layout(app: &App) -> Layout {
+    let mut closed: Vec<String> = app.collapsed.iter().cloned().collect();
+    closed.sort();
+    Layout {
+        sidebar_w: app.sidebar_w.round(),
+        split: app.settings.layout.split,
+        tree_open: app.tree.open_paths(),
+        closed,
+    }
+}
+
+/// Put things back where the saved layout has them.
+pub fn restore_layout(app: &mut App) {
+    let l = app.settings.layout.clone();
+    app.sidebar_w = l.sidebar_w;
+    app.tree.set_open(&l.tree_open);
+    app.collapsed = l.closed.into_iter().collect();
+}
+
+/// Every folder view and the layout back to how they start.
+pub fn reset_layout(app: &mut App) {
+    app.settings.reset_views();
+    app.layout_gen += 1;
+    for t in &mut app.tabs {
+        t.split = app.settings.layout.split;
+    }
+    // Opened down to the folder shown again, from scratch.
+    app.tree_at.clear();
+    restore_layout(app);
+    app.save_settings();
+}
+
 pub(super) fn current(app: &App) -> Place {
     if app.tab == Tab::Files {
         Place::Folder(app.pane().ex.dir.clone())
@@ -332,6 +366,7 @@ pub fn toggle_split(app: &mut App) {
     }
     let here = current(app);
     app.tabs[app.cur].panes.push(Pane::new(here));
+    app.tabs[app.cur].split = app.settings.layout.split;
     activate(app, 1);
 }
 
@@ -351,6 +386,7 @@ pub fn show_in_other_pane(app: &mut App, dir: &str) {
     let t = &mut app.tabs[app.cur];
     if t.panes.len() < 2 {
         t.panes.push(Pane::new(Place::Folder(dir.to_string())));
+        t.split = app.settings.layout.split;
     } else {
         let other = 1 - t.active;
         t.panes[other].page = Tab::Files;
@@ -383,6 +419,8 @@ pub fn split_view(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         && let Some(p) = r.interact_pointer_pos()
     {
         app.tabs[cur].split = ((p.x - full.left()) / full.width()).clamp(0.2, 0.8);
+        // New splits start where this one was left.
+        app.settings.layout.split = (app.tabs[cur].split * 1000.0).round() / 1000.0;
     }
     ui.painter().vline(x, full.y_range(), Stroke::new(1.0, if r.hovered() { ACCENT() } else { BORDER() }));
 
@@ -877,7 +915,7 @@ fn section_head(ui: &mut egui::Ui, app: &mut App, key: &'static str, title: &str
     }
     if r.clicked() {
         if open {
-            app.collapsed.insert(key);
+            app.collapsed.insert(key.to_string());
         } else {
             app.collapsed.remove(key);
         }
@@ -1131,9 +1169,10 @@ fn reveal(app: &mut App, here: &Place, ctx: &egui::Context) {
 /// The sidebar: Home, pinned folders and drives (each a folder tree), the
 /// backup pages, tools and settings.
 pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
-    egui::Panel::left("sidebar")
+    let w = if app.sidebar_w > 0.0 { app.sidebar_w } else { Layout::SIDEBAR_W };
+    let shown = egui::Panel::left(("sidebar", app.layout_gen))
         .resizable(true)
-        .default_size(240.0)
+        .default_size(w)
         .size_range(180.0..=420.0)
         .frame(egui::Frame::new().fill(NAV()).inner_margin(egui::Margin { left: 8, right: 8, top: 4, bottom: 10 }))
         .show(ui, |ui| {
@@ -1218,6 +1257,7 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 }
             }
         });
+    app.sidebar_w = shown.response.rect.width();
 }
 
 fn card_click(ui: &mut egui::Ui, size: egui::Vec2, add: impl FnOnce(&mut egui::Ui, Rect)) -> egui::Response {

@@ -39,7 +39,7 @@ pub struct Entry {
     key: String,
 }
 
-pub use crate::settings::{ExplorerPrefs as Prefs, SortCol as Col};
+pub use crate::settings::{ExplorerPrefs as Prefs, FolderView, SortCol as Col};
 
 /// `C:` is the current directory on C:; the drive itself is `C:\`.
 pub fn norm_dir(d: &str) -> String {
@@ -538,6 +538,10 @@ pub enum Act {
     Back,
     Forward,
     Up,
+    /// Make this folder's view the default for every folder without its own.
+    DefaultView(String),
+    /// Show this folder the default way again.
+    ResetView(String),
 }
 
 /// Files being dragged inside the window.
@@ -776,14 +780,27 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
             chrome::up(app);
             Ok(None)
         }
+        Act::DefaultView(dir) => {
+            app.settings.make_default(&dir);
+            app.save_settings();
+            Ok(Some("Folders without their own view now show this one".into()))
+        }
+        Act::ResetView(dir) => {
+            app.settings.folders.remove(&crate::settings::folder_key(&dir));
+            app.save_settings();
+            Ok(None)
+        }
     }
 }
 
 /// The folder view for the current tab.
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
-    let prefs = app.settings.explorer;
+    let prefs = app.settings.prefs_for(&app.pane().ex.dir);
     let salt = (app.cur, app.tabs[app.cur].active);
     let mut v = std::mem::take(&mut app.pane_mut().ex);
+    if !v.dir.is_empty() {
+        app.last_folder = v.dir.clone();
+    }
     v.poll(ctx, prefs);
     if let Some(d) = v.changed.take() {
         app.tree.refresh(&d, ctx);
@@ -797,7 +814,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         acts.push(Act::DropInto(std::mem::take(&mut app.drops), v.dir.clone()));
     }
     let nav = app.pane().can_nav();
-    command_bar(&v, ui, &mut new_prefs, &mut acts, salt, nav);
+    let own = app.settings.folders.contains_key(&crate::settings::folder_key(&v.dir));
+    command_bar(&v, ui, &mut new_prefs, &mut acts, salt, nav, own);
     status_bar(&v, ui, salt);
     egui::CentralPanel::default()
         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 0)))
@@ -807,11 +825,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if app.pane_focus && !ctx.egui_wants_keyboard_input() && v.rename.is_none() && !was_renaming {
         keys(&mut v, app, ctx, &mut acts);
     }
-    app.pane_mut().ex = v;
     if new_prefs != prefs {
-        app.settings.explorer = new_prefs;
+        app.settings.set_view(&v.dir, new_prefs.view());
         app.save_settings();
     }
+    app.pane_mut().ex = v;
     for a in acts {
         match apply(app, ctx, a) {
             Ok(Some(m)) => app.toast(m, true),
@@ -891,8 +909,9 @@ fn bar_button(ui: &mut egui::Ui, enabled: bool, ic: &str, text: &str, hover: &st
     ui.add_enabled(enabled, b).on_hover_text(hover)
 }
 
-/// `nav`: whether this pane can go back and forward.
-fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Act>, salt: (usize, usize), nav: (bool, bool)) {
+/// `nav`: whether this pane can go back and forward; `own`: the folder has
+/// a view of its own.
+fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Act>, salt: (usize, usize), nav: (bool, bool), own: bool) {
     egui::Panel::top(("ex_commands", salt))
         .frame(
             egui::Frame::new()
@@ -950,6 +969,22 @@ fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Ac
                 });
                 ui.menu_button(RichText::new(format!("{}  View", icon::EYE)), |ui| {
                     ui.checkbox(&mut prefs.show_hidden, "Hidden items");
+                    ui.separator();
+                    let here = !v.dir.is_empty();
+                    if ui
+                        .add_enabled(here, egui::Button::new("Use this view for all folders"))
+                        .on_hover_text("Sort, hidden items and column widths, for every folder not set differently")
+                        .clicked()
+                    {
+                        acts.push(Act::DefaultView(v.dir.clone()));
+                    }
+                    if ui
+                        .add_enabled(here && own, egui::Button::new("Reset this folder's view"))
+                        .on_hover_text("Show this folder like every other one")
+                        .clicked()
+                    {
+                        acts.push(Act::ResetView(v.dir.clone()));
+                    }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let target = sel.first().cloned().unwrap_or_else(|| v.dir.clone());
@@ -1084,7 +1119,7 @@ fn header(ui: &mut egui::Ui, prefs: Prefs, cw: [f32; 4], salt: (usize, usize)) -
 }
 
 fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, salt: (usize, usize)) {
-    let prefs = app.settings.explorer;
+    let prefs = app.settings.prefs_for(&v.dir);
     let row_h = prefs.row_height();
     if let Some(e) = &v.error {
         ui.add_space(30.0);
@@ -1099,20 +1134,20 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
     let [name_w, mod_w, type_w, size_w] = cw;
     let head = header(ui, prefs, cw, salt);
     if let Some(w) = head.widths {
-        app.settings.explorer.col_w = w;
+        app.settings.set_view(&v.dir, FolderView { col_w: w, ..prefs.view() });
     }
     if head.save {
         app.save_settings();
     }
     if let Some(c) = head.sort {
-        let mut p = app.settings.explorer;
+        let mut p = app.settings.prefs_for(&v.dir).view();
         if p.sort == c {
             p.ascending = !p.ascending;
         } else {
             p.sort = c;
             p.ascending = c == Col::Name || c == Col::Type;
         }
-        app.settings.explorer = p;
+        app.settings.set_view(&v.dir, p);
         app.save_settings();
     }
     ui.painter().hline(ui.min_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, BORDER()));

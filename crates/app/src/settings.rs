@@ -29,6 +29,59 @@ pub struct Settings {
     pub session: Option<Session>,
     /// Light colours instead of dark.
     pub light: bool,
+    /// Folders shown differently from the default view (`explorer`), by
+    /// [`folder_key`].
+    pub folders: std::collections::BTreeMap<String, FolderView>,
+    /// The sidebar's width, the panes' split and the sidebar tree.
+    pub layout: Layout,
+}
+
+/// How one folder is shown: its sort, hidden items and column widths.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FolderView {
+    pub sort: SortCol,
+    pub ascending: bool,
+    pub show_hidden: bool,
+    /// Column widths: Name (0 fills the space left), Date modified, Type, Size.
+    pub col_w: [u16; 4],
+}
+
+impl Default for FolderView {
+    fn default() -> FolderView {
+        ExplorerPrefs::default().view()
+    }
+}
+
+/// Where things sit in the window, kept between runs.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct Layout {
+    /// The sidebar's width; 0 for the starting width.
+    pub sidebar_w: f32,
+    /// How much of the width the left pane takes in a newly split tab.
+    pub split: f32,
+    /// Sidebar folders opened (as shown, not lowercased).
+    pub tree_open: Vec<String>,
+    /// Sidebar sections folded away (`pinned`, `drives`, `backup`, `tools`).
+    pub closed: Vec<String>,
+}
+
+impl Default for Layout {
+    fn default() -> Layout {
+        Layout { sidebar_w: 0.0, split: 0.5, tree_open: Vec::new(), closed: Vec::new() }
+    }
+}
+
+impl Layout {
+    pub const SIDEBAR_W: f32 = 240.0;
+}
+
+/// A folder's key in [`Settings::folders`]: lowercased, without a trailing
+/// backslash but for a drive's (`c:` alone is another place).
+pub fn folder_key(dir: &str) -> String {
+    let t = dir.trim_end_matches('\\').to_lowercase();
+    if t.len() == 2 && t.ends_with(':') { t + "\\" } else { t }
 }
 
 /// Open tabs, to reopen them next time.
@@ -77,6 +130,15 @@ pub struct ExplorerPrefs {
 
 impl ExplorerPrefs {
     pub const COL_W: [u16; 4] = [0, 150, 170, 96];
+
+    /// The view part (what can differ per folder).
+    pub fn view(&self) -> FolderView {
+        FolderView { sort: self.sort, ascending: self.ascending, show_hidden: self.show_hidden, col_w: self.col_w }
+    }
+
+    pub fn with_view(self, v: FolderView) -> ExplorerPrefs {
+        ExplorerPrefs { sort: v.sort, ascending: v.ascending, show_hidden: v.show_hidden, col_w: v.col_w, ..self }
+    }
 }
 
 impl Default for ExplorerPrefs {
@@ -137,6 +199,8 @@ impl Default for Settings {
             explorer: ExplorerPrefs::default(),
             session: None,
             light: false,
+            folders: Default::default(),
+            layout: Layout::default(),
         }
     }
 }
@@ -157,6 +221,43 @@ pub fn path(store: &Store) -> PathBuf {
 }
 
 impl Settings {
+    /// How `dir` is shown: its own view, else the default one.
+    pub fn prefs_for(&self, dir: &str) -> ExplorerPrefs {
+        match self.folders.get(&folder_key(dir)) {
+            Some(v) => self.explorer.with_view(*v),
+            None => self.explorer,
+        }
+    }
+
+    /// Show `dir` this way from now on. A view like the default one is not
+    /// kept, so the folder follows the default when that changes.
+    pub fn set_view(&mut self, dir: &str, v: FolderView) {
+        if dir.is_empty() {
+            return;
+        }
+        if v == self.explorer.view() {
+            self.folders.remove(&folder_key(dir));
+        } else {
+            self.folders.insert(folder_key(dir), v);
+        }
+    }
+
+    /// Make `dir`'s view the default for every folder without its own.
+    pub fn make_default(&mut self, dir: &str) {
+        let v = self.prefs_for(dir).view();
+        self.explorer = self.explorer.with_view(v);
+        // Folders now set the same way as the default need no entry.
+        self.folders.retain(|_, f| *f != v);
+    }
+
+    /// Every folder view and the layout back to how they start. The
+    /// options set on the Settings page (compact rows, double click) stay.
+    pub fn reset_views(&mut self) {
+        self.explorer = self.explorer.with_view(FolderView::default());
+        self.folders.clear();
+        self.layout = Layout::default();
+    }
+
     /// The saved settings; defaults if the file is missing or unreadable.
     pub fn load(store: &Store) -> Settings {
         fs::read(path(store))
@@ -203,6 +304,8 @@ mod tests {
                 ..CleanPrefs::default()
             },
             pins: vec!["D:\\Projects".into()],
+            folders: [(folder_key("D:\\Projects"), FolderView { show_hidden: true, ..FolderView::default() })].into(),
+            layout: Layout { sidebar_w: 300.0, split: 0.3, tree_open: vec!["C:\\".into()], closed: vec!["tools".into()] },
             session: Some(Session {
                 tabs: vec![SavedTab { panes: vec!["page:home".into(), "C:\\Users".into()], active: 1, split: 0.4 }],
                 current: 0,
@@ -215,6 +318,35 @@ mod tests {
         Settings::default().save(&st).unwrap();
         assert!(!Settings::load(&st).always_admin);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_views() {
+        let mut s = Settings::default();
+        let d = r"C:\Users\me\Documents";
+        assert_eq!(s.prefs_for(d), s.explorer);
+        let by_size = FolderView { sort: SortCol::Size, ascending: false, ..FolderView::default() };
+        s.set_view(d, by_size);
+        assert_eq!(s.prefs_for(r"c:\users\me\documents\").view(), by_size);
+        assert_eq!(s.prefs_for(r"C:\Users").view(), FolderView::default());
+        // The same as the default: nothing kept.
+        s.set_view(r"C:\Users", FolderView::default());
+        assert_eq!(s.folders.len(), 1);
+        // Made the default: every folder shows it, and no entry is needed.
+        s.make_default(d);
+        assert!(s.folders.is_empty());
+        assert_eq!(s.prefs_for(r"D:\").view(), by_size);
+        s.set_view(r"D:\", FolderView::default());
+        assert_eq!(s.folders.len(), 1);
+        s.explorer.compact = true;
+        s.layout.sidebar_w = 300.0;
+        s.reset_views();
+        assert!(s.folders.is_empty());
+        assert_eq!(s.explorer.view(), FolderView::default());
+        assert!(s.explorer.compact, "Settings-page options stay");
+        assert_eq!(s.layout, Layout::default());
+        assert_eq!(folder_key("C:"), folder_key(r"c:\"));
+        assert_eq!(folder_key(r"C:\X\"), "c:\\x");
     }
 
     #[test]

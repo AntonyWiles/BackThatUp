@@ -249,6 +249,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut compact = app.settings.explorer.compact;
     let mut double = app.settings.explorer.tree_double_click;
     let mut light = app.settings.light;
+    // Some(false): make the last folder's view the default; Some(true): reset.
+    let mut view_act: Option<bool> = None;
 
     style::page_header(ui, icon::SETTINGS, "Settings", |_| {});
     egui::ScrollArea::vertical().id_salt("settings_scroll").show(ui, |ui| {
@@ -287,6 +289,42 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         ui.selectable_value(&mut double, false, "Single click");
                         ui.selectable_value(&mut double, true, "Double click");
                     });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Each folder keeps its own sort, hidden items and column widths. The sidebar's width,                      its open folders and the split between panes are kept too.",
+                )
+                .color(MUTED()),
+            );
+            let last = app.last_folder.clone();
+            let own = app.settings.folders.len();
+            ui.horizontal(|ui| {
+                let r = ui
+                    .add_enabled(!last.is_empty(), egui::Button::new("Use the current folder's view as the default"))
+                    .on_hover_text("Every folder without a view of its own is shown like this one")
+                    .on_disabled_hover_text("Open a folder first");
+                if r.clicked() {
+                    view_act = Some(false);
+                }
+                if !last.is_empty() {
+                    ui.label(RichText::new(super::explorer::folder_title(&last)).color(MUTED()));
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Reset all views and layout")
+                    .on_hover_text("Every folder's view, the default view, the sidebar's width and open folders, and the pane split")
+                    .clicked()
+                {
+                    view_act = Some(true);
+                }
+                let text = match own {
+                    0 => "No folder has a view of its own".to_string(),
+                    1 => "1 folder has a view of its own".to_string(),
+                    n => format!("{n} folders have a view of their own"),
+                };
+                ui.label(RichText::new(text).color(MUTED()));
             });
         });
         ui.add_space(10.0);
@@ -468,6 +506,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         app.settings.explorer.compact = compact;
         app.settings.explorer.tree_double_click = double;
         app.save_settings();
+    }
+    match view_act {
+        Some(true) => {
+            super::chrome::reset_layout(app);
+            app.toast("Views and layout are back to how they start", true);
+        }
+        Some(false) => {
+            let dir = app.last_folder.clone();
+            app.settings.make_default(&dir);
+            app.save_settings();
+            app.toast("Folders without their own view now show this one", true);
+        }
+        None => {}
     }
     if light != app.settings.light {
         app.settings.light = light;

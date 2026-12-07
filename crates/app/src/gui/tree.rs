@@ -9,7 +9,8 @@ use std::time::Instant;
 type Kids = Vec<(String, String)>;
 
 pub struct Tree {
-    open: HashSet<String>,
+    /// Opened folders: lowercased key, and the path as shown.
+    open: HashMap<String, String>,
     /// Subfolders as (name, path); `None` while first being read. A folder
     /// read again keeps its old list until the new one is in.
     kids: HashMap<String, Option<Kids>>,
@@ -67,7 +68,7 @@ impl Tree {
     fn build(hidden: bool) -> Tree {
         let (tx, rx) = mpsc::channel();
         Tree {
-            open: HashSet::new(),
+            open: HashMap::new(),
             kids: HashMap::new(),
             stale: HashSet::new(),
             hidden,
@@ -103,18 +104,37 @@ impl Tree {
     }
 
     pub fn is_open(&self, path: &str) -> bool {
-        self.open.contains(&key(path))
+        self.open.contains_key(&key(path))
+    }
+
+    /// The opened folders, as shown, to save. Those known to be empty (or
+    /// gone) are left out.
+    pub fn open_paths(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .open
+            .iter()
+            .filter(|(k, _)| !matches!(self.kids.get(*k), Some(Some(v)) if v.is_empty()))
+            .map(|(_, p)| p.clone())
+            .collect();
+        v.sort_by_key(|p| key(p));
+        v
+    }
+
+    /// Open these folders again (as saved). Each is read when it first
+    /// shows, so folders under closed ones cost nothing.
+    pub fn set_open(&mut self, paths: &[String]) {
+        self.open = paths.iter().map(|p| (key(p), p.clone())).collect();
     }
 
     /// Open or close a folder. Opening reads it again, so it is current.
     pub fn toggle(&mut self, path: &str, ctx: &egui::Context) {
-        if !self.open.remove(&key(path)) {
+        if self.open.remove(&key(path)).is_none() {
             self.expand(path, ctx);
         }
     }
 
     fn expand(&mut self, path: &str, ctx: &egui::Context) {
-        self.open.insert(key(path));
+        self.open.insert(key(path), path.to_string());
         self.read(path, ctx);
     }
 
@@ -155,7 +175,8 @@ impl Tree {
 
     /// The subfolders of an opened folder; `None` while they are read.
     pub fn children(&mut self, path: &str, ctx: &egui::Context) -> Option<&Kids> {
-        if self.stale.remove(&key(path)) {
+        // Read when stale, or opened from the saved layout and not read yet.
+        if self.stale.remove(&key(path)) || !self.kids.contains_key(&key(path)) {
             self.read(path, ctx);
         }
         self.kids.get(&key(path)).and_then(|o| o.as_ref())
@@ -207,6 +228,17 @@ mod tests {
         let names: Vec<_> = subfolders(&d.to_string_lossy(), false).into_iter().map(|x| x.0).collect();
         assert_eq!(names, ["a", "b9", "b10"]);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn open_folders_are_kept_as_shown() {
+        let mut t = Tree::new();
+        t.set_open(&[r"D:\Work".to_string(), r"C:\".to_string()]);
+        assert!(t.is_open(r"d:\work\"));
+        assert_eq!(t.open_paths(), [r"C:\", r"D:\Work"]);
+        // A folder read and found empty (or gone) is not kept.
+        t.kids.insert(key(r"D:\Work"), Some(Vec::new()));
+        assert_eq!(t.open_paths(), [r"C:\"]);
     }
 
     #[test]

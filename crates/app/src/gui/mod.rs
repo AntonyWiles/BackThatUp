@@ -214,7 +214,13 @@ pub struct App {
     address_edit: Option<String>,
     search_focus: bool,
     /// Sidebar sections folded away.
-    collapsed: std::collections::HashSet<&'static str>,
+    collapsed: std::collections::HashSet<String>,
+    /// The sidebar's width as last drawn.
+    sidebar_w: f32,
+    /// Bumped when the layout is reset, so the sidebar forgets its width.
+    layout_gen: u32,
+    /// The folder last shown in a folder view (for the Settings page).
+    last_folder: String,
     /// The sidebar's folder tree.
     tree: tree::Tree,
     /// The pane being drawn is the one the keyboard works in.
@@ -311,6 +317,9 @@ impl App {
             address_edit: None,
             search_focus: false,
             collapsed: Default::default(),
+            sidebar_w: 0.0,
+            layout_gen: 0,
+            last_folder: String::new(),
             tree: tree::Tree::new(),
             pane_focus: true,
             drag_out: None,
@@ -326,6 +335,7 @@ impl App {
             if let Some(s) = app.settings.session.clone() {
                 chrome::restore_session(&mut app, &s);
             }
+            chrome::restore_layout(&mut app);
         }
         if api {
             match api::start(&app.store.dir(), ctx) {
@@ -388,6 +398,8 @@ impl App {
         s.explorer = self.settings.explorer;
         s.session = self.settings.session.clone();
         s.light = self.settings.light;
+        s.folders = self.settings.folders.clone();
+        s.layout = self.settings.layout.clone();
         if let Err(e) = s.save(&self.store) {
             self.toast(e, false);
         }
@@ -856,8 +868,10 @@ impl App {
             return;
         }
         let s = chrome::session(self);
-        if self.settings.session.as_ref() != Some(&s) {
+        let l = chrome::layout(self);
+        if self.settings.session.as_ref() != Some(&s) || self.settings.layout != l {
             self.settings.session = Some(s);
+            self.settings.layout = l;
             self.save_settings();
             self.session_saved = Instant::now();
         }
