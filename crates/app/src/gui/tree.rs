@@ -154,10 +154,20 @@ impl Tree {
     }
 
     /// Open or close a folder. Opening reads it again, so it is current.
+    /// Closing also closes every folder opened below it (in the same root),
+    /// so it opens again with only its own subfolders showing.
     pub fn toggle(&mut self, root: &str, path: &str, ctx: &egui::Context) {
         if self.open.remove(&open_key(root, path)).is_none() {
             self.expand(root, path, ctx);
+        } else {
+            self.close_below(root, path);
         }
+    }
+
+    /// Forget the folders opened below `path` under `root`.
+    fn close_below(&mut self, root: &str, path: &str) {
+        let (r, under) = (key(root), format!("{}\\", key(path)));
+        self.open.retain(|_, (or, op)| key(or) != r || !key(op).starts_with(&under));
     }
 
     fn expand(&mut self, root: &str, path: &str, ctx: &egui::Context) {
@@ -254,6 +264,25 @@ fn path_down(root: &str, dir: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_forgets_folders_opened_below() {
+        let mut t = Tree::new();
+        t.set_open(&[
+            r"C:\|C:\".into(),
+            r"C:\|C:\a".into(),
+            r"C:\|C:\a\b".into(),
+            r"C:\|C:\ab".into(),
+            r"C:\a|C:\a\b".into(),
+        ]);
+        t.toggle(r"C:\", r"C:\a", &egui::Context::default());
+        assert!(!t.is_open(r"C:\", r"C:\a"));
+        assert!(!t.is_open(r"C:\", r"C:\a\b"));
+        // A sibling sharing the prefix, the parent and another root's copy stay.
+        assert!(t.is_open(r"C:\", r"C:\ab"));
+        assert!(t.is_open(r"C:\", r"C:\"));
+        assert!(t.is_open(r"C:\a", r"C:\a\b"));
+    }
 
     #[test]
     fn subfolders_only_in_order() {

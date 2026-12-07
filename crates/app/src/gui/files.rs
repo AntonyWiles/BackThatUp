@@ -196,8 +196,15 @@ impl Tree {
         if open {
             self.open.insert(k);
         } else {
-            self.open.remove(&k);
+            self.close(&k);
         }
+    }
+
+    /// Close an open folder (lowercase key) and every folder opened below
+    /// it, so it opens again with only its own contents showing.
+    fn close(&mut self, k: &str) {
+        let under = format!("{}\\", k.trim_end_matches('\\'));
+        self.open.retain(|o| o != k && !o.starts_with(&under));
     }
 
     /// Read every open folder reachable from `roots` (the drives when None).
@@ -433,7 +440,9 @@ impl Tree {
         }
         if let Some(p) = toggle_open {
             let k = p.to_lowercase();
-            if !self.open.remove(&k) {
+            if self.open.contains(&k) {
+                self.close(&k);
+            } else {
                 self.open.insert(k);
             }
         }
