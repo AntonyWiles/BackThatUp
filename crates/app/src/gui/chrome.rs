@@ -77,6 +77,11 @@ impl App {
 }
 
 impl Pane {
+    /// Whether this pane can go back and forward.
+    pub fn can_nav(&self) -> (bool, bool) {
+        (!self.back.is_empty(), !self.fwd.is_empty())
+    }
+
     pub(super) fn new(place: Place) -> Pane {
         match place {
             Place::Page(t) => Pane {
@@ -654,18 +659,6 @@ pub fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let t = app.pane();
-                let (can_back, can_fwd) = (!t.back.is_empty(), !t.fwd.is_empty());
-                if nav_button(ui, can_back, icon::BACK, "Back (Alt+Left)").clicked() {
-                    back(app);
-                }
-                if nav_button(ui, can_fwd, icon::FORWARD, "Forward (Alt+Right)").clicked() {
-                    forward(app);
-                }
-                let can_up = app.tab != Tab::Home;
-                if nav_button(ui, can_up, icon::UP, "Up (Alt+Up)").clicked() {
-                    up(app);
-                }
                 if nav_button(ui, app.tab == Tab::Files, icon::REFRESH, "Refresh (F5)").clicked() {
                     app.pane_mut().ex.reload();
                 }

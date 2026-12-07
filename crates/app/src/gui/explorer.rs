@@ -535,6 +535,9 @@ pub enum Act {
     OtherPane(String),
     StartRename,
     Refresh,
+    Back,
+    Forward,
+    Up,
 }
 
 /// Files being dragged inside the window.
@@ -761,6 +764,18 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
             app.pane_mut().ex.reload();
             Ok(None)
         }
+        Act::Back => {
+            chrome::back(app);
+            Ok(None)
+        }
+        Act::Forward => {
+            chrome::forward(app);
+            Ok(None)
+        }
+        Act::Up => {
+            chrome::up(app);
+            Ok(None)
+        }
     }
 }
 
@@ -781,7 +796,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if app.pane_focus && !app.drops.is_empty() && !v.dir.is_empty() {
         acts.push(Act::DropInto(std::mem::take(&mut app.drops), v.dir.clone()));
     }
-    command_bar(&v, ui, &mut new_prefs, &mut acts, salt);
+    let nav = app.pane().can_nav();
+    command_bar(&v, ui, &mut new_prefs, &mut acts, salt, nav);
     status_bar(&v, ui, salt);
     egui::CentralPanel::default()
         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 0)))
@@ -875,7 +891,8 @@ fn bar_button(ui: &mut egui::Ui, enabled: bool, ic: &str, text: &str, hover: &st
     ui.add_enabled(enabled, b).on_hover_text(hover)
 }
 
-fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Act>, salt: (usize, usize)) {
+/// `nav`: whether this pane can go back and forward.
+fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Act>, salt: (usize, usize), nav: (bool, bool)) {
     egui::Panel::top(("ex_commands", salt))
         .frame(
             egui::Frame::new()
@@ -887,6 +904,16 @@ fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Ac
                 let sel = v.selected();
                 let any = !sel.is_empty();
                 let here = !v.dir.is_empty() && v.error.is_none();
+                if bar_button(ui, nav.0, icon::BACK, "", "Back (Alt+Left)").clicked() {
+                    acts.push(Act::Back);
+                }
+                if bar_button(ui, nav.1, icon::FORWARD, "", "Forward (Alt+Right)").clicked() {
+                    acts.push(Act::Forward);
+                }
+                if bar_button(ui, true, icon::UP, "", "Up (Alt+Up)").clicked() {
+                    acts.push(Act::Up);
+                }
+                ui.add(egui::Separator::default().vertical().spacing(10.0));
                 if bar_button(ui, here, icon::ADD, "New folder", "New folder (Ctrl+Shift+N)").clicked() {
                     acts.push(Act::NewFolder(v.dir.clone()));
                 }
