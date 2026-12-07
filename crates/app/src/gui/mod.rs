@@ -230,6 +230,9 @@ pub struct App {
     drag_out: Option<Vec<String>>,
     /// The folder the sidebar tree was last opened down to.
     tree_at: String,
+    /// The sidebar root (pinned folder or drive) being browsed under: the
+    /// folder shown is revealed and highlighted there.
+    tree_root: String,
     /// When the open tabs were last saved (at most once a second).
     session_saved: Instant,
 }
@@ -324,6 +327,7 @@ impl App {
             pane_focus: true,
             drag_out: None,
             tree_at: String::new(),
+            tree_root: String::new(),
             session_saved: Instant::now(),
         };
         app.reload();

@@ -1101,6 +1101,16 @@ struct Places<'a> {
     pinned: bool,
     hover: String,
     usage: Option<f32>,
+    /// The root's own path.
+    root: String,
+}
+
+impl Places<'_> {
+    /// Whether this root is the one being browsed under: the folder shown
+    /// is highlighted and scrolled to only there, not in a pinned copy.
+    fn browsing(&self, app: &App) -> bool {
+        app.tree_root.is_empty() || app.tree_root.eq_ignore_ascii_case(&self.root)
+    }
 }
 
 impl Folders for Places<'_> {
@@ -1108,8 +1118,8 @@ impl Folders for Places<'_> {
         &mut app.tree
     }
 
-    fn selected(&self, _: &App, path: &str) -> bool {
-        *self.here == Place::Folder(path.to_string())
+    fn selected(&self, app: &App, path: &str) -> bool {
+        *self.here == Place::Folder(path.to_string()) && self.browsing(app)
     }
 
     fn deco(&mut self, _: &mut App, _: &egui::Ui, _: usize, _: &str, _: &str) -> Deco {
@@ -1131,10 +1141,14 @@ impl Folders for Places<'_> {
         }
         if !row.toggled && row.r.clicked() && !sel {
             // Picked in the tree: its row is where the user is looking, so
-            // don't reveal it again (that would jump to the same folder
-            // under a pinned root, e.g. Downloads under Pinned).
+            // don't reveal it again, and browse on under this root (not
+            // jump to the same folder under a pinned one, e.g. Downloads).
             app.tree_at = path.to_string();
-            go(app, Place::Folder(path.to_string()));
+            app.tree_root = self.root.clone();
+            let place = Place::Folder(path.to_string());
+            if *self.here != place {
+                go(app, place);
+            }
         }
         if row.r.middle_clicked() {
             self.acts.push(explorer::Act::NewTab(path.to_string()));
@@ -1167,7 +1181,9 @@ fn reveal(app: &mut App, here: &Place, ctx: &egui::Context) {
         .chain(app.settings.pins.iter().cloned())
         .chain(app.drives.iter().filter(|d| d.total.is_some()).map(|d| d.root.clone()))
         .collect();
-    app.tree.reveal(dir, &roots, ctx);
+    if let Some(root) = app.tree.reveal(dir, &app.tree_root, &roots, ctx) {
+        app.tree_root = root;
+    }
 }
 
 /// The sidebar: Home, pinned folders and drives (each a folder tree), the
@@ -1202,7 +1218,7 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             .map(|(n, p)| (n, p, false))
                             .chain(pins.into_iter().map(|p| (folder_title(&p), p, true)))
                         {
-                            let mut f = Places { here: &here, acts: &mut acts, pinned, hover: path.clone(), usage: None };
+                            let mut f = Places { here: &here, acts: &mut acts, pinned, hover: path.clone(), usage: None, root: path.clone() };
                             folder_tree(ui, app, ctx, &mut f, 0, &name, &path);
                         }
                     }
@@ -1213,7 +1229,7 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 (Some(f), Some(t)) if t > 0 => (format!("{} free of {}", human_bytes(f), human_bytes(t)), Some(1.0 - f as f32 / t as f32)),
                                 _ => (String::new(), None),
                             };
-                            let mut f = Places { here: &here, acts: &mut acts, pinned: false, hover, usage };
+                            let mut f = Places { here: &here, acts: &mut acts, pinned: false, hover, usage, root: d.root.clone() };
                             folder_tree(ui, app, ctx, &mut f, 0, &folder_title(&d.root), &d.root);
                         }
                     }

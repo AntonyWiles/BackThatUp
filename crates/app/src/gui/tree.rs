@@ -151,20 +151,20 @@ impl Tree {
         });
     }
 
-    /// Open the tree down to `dir`, under the deepest of `roots` (pinned
-    /// folders and drives) that holds it, so its row shows. Folders
+    /// Open the tree down to `dir` so its row shows: under `prefer` (the
+    /// root the user is browsing under) when it holds `dir`, else under the
+    /// deepest of `roots` (pinned folders and drives) that does. Folders
     /// already open are left as they are, and its row is scrolled into view
-    /// once it shows (see [`Tree::take_scroll`]).
-    pub fn reveal(&mut self, dir: &str, roots: &[String], ctx: &egui::Context) {
-        let Some(root) = deepest_root(dir, roots) else {
-            return;
-        };
+    /// once it shows (see [`Tree::take_scroll`]). Returns the root used.
+    pub fn reveal(&mut self, dir: &str, prefer: &str, roots: &[String], ctx: &egui::Context) -> Option<String> {
+        let root = pick_root(dir, prefer, roots)?;
         for p in path_down(&root, dir) {
             if !self.is_open(&p) {
                 self.expand(&p, ctx);
             }
         }
         self.scroll = Some(Instant::now());
+        Some(root)
     }
 
     /// The row of the folder revealed last is drawn: whether to scroll it
@@ -194,6 +194,13 @@ fn deepest_root(dir: &str, roots: &[String]) -> Option<String> {
         })
         .max_by_key(|r| key(r).len())
         .cloned()
+}
+
+/// The root to show `dir` under: `prefer` if it is still one of `roots`
+/// and holds `dir`, else the deepest that does.
+fn pick_root(dir: &str, prefer: &str, roots: &[String]) -> Option<String> {
+    let mine = roots.iter().find(|r| key(r) == key(prefer));
+    mine.and_then(|r| deepest_root(dir, std::slice::from_ref(r))).or_else(|| deepest_root(dir, roots))
 }
 
 /// The folders to open to show `dir` under `root`: `root` and every folder
@@ -248,6 +255,10 @@ mod tests {
         assert_eq!(deepest_root(r"C:\Windows", &roots).as_deref(), Some(r"C:\"));
         assert_eq!(deepest_root(r"C:\Users\me\Documents2", &roots).as_deref(), Some(r"C:\"));
         assert_eq!(deepest_root(r"E:\x", &roots), None);
+        // Browsing under C:\ stays under it, even into a pinned folder.
+        assert_eq!(pick_root(r"C:\Users\me\Documents\a", r"C:\", &roots).as_deref(), Some(r"C:\"));
+        assert_eq!(pick_root(r"D:\x", r"C:\", &roots).as_deref(), Some(r"D:\"));
+        assert_eq!(pick_root(r"C:\Users\me\Documents\a", "", &roots).as_deref(), Some(r"C:\Users\me\Documents"));
         assert_eq!(path_down(r"C:\Users\me\Documents", r"C:\Users\me\Documents\a\b"), [r"C:\Users\me\Documents", r"C:\Users\me\Documents\a"]);
         assert_eq!(path_down(r"C:\", r"C:\Windows\System32"), [r"C:\", r"C:\Windows"]);
         assert!(path_down(r"C:\", r"C:\").is_empty());

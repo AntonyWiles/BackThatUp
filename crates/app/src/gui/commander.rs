@@ -1516,7 +1516,7 @@ pub fn rail(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context, page_open: bo
         && let Some(f) = app.commander.folder.clone()
     {
         let paths: Vec<String> = roots.iter().map(|r| r.1.clone()).collect();
-        app.commander.tree.reveal(&f, &paths, ctx);
+        app.commander.tree.reveal(&f, "", &paths, ctx);
     }
     let mut f = Rail { page_open, acts: Vec::new(), show: false, look: None, now: now_secs() };
     let pc_sel = page_open && app.commander.folder.is_none();
