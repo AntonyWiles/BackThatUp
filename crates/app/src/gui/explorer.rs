@@ -125,6 +125,14 @@ struct Rename {
 
 type Loaded = (u64, String, Result<Vec<Entry>, String>);
 
+/// A selection rectangle being dragged out over the list.
+struct Marquee {
+    /// Where it started: screen x, and y measured from the top of the rows.
+    start: egui::Pos2,
+    /// What was selected before (kept when Ctrl or Shift is held).
+    base: HashSet<String>,
+}
+
 /// One tab's folder view.
 pub struct View {
     pub dir: String,
@@ -151,6 +159,9 @@ pub struct View {
     scroll_to_focus: bool,
     /// The list's scroll position last frame.
     scroll_y: f32,
+    /// The rows' visible area last frame.
+    list_rect: Rect,
+    marquee: Option<Marquee>,
     typed: (String, Option<Instant>),
     /// Select (and maybe rename) this name once the folder is read again.
     select_after: Option<(String, bool)>,
@@ -181,6 +192,8 @@ impl Default for View {
             rename: None,
             scroll_to_focus: false,
             scroll_y: 0.0,
+            list_rect: Rect::NOTHING,
+            marquee: None,
             typed: (String::new(), None),
             select_after: None,
             read_once: false,
@@ -453,6 +466,42 @@ impl View {
             self.set_focus(i, false, false);
         }
         self.scroll_to_focus = false;
+    }
+
+    /// Begin a selection rectangle at `start` (y from the top of the rows).
+    fn marquee_start(&mut self, start: egui::Pos2, m: egui::Modifiers) {
+        let base = if m.command || m.shift { self.sel.clone() } else { HashSet::new() };
+        self.sel = base.clone();
+        self.marquee = Some(Marquee { start, base });
+        self.rename = None;
+    }
+
+    /// The rectangle now spans rows-space y from its start to `y`: select
+    /// the rows it touches, plus what was kept from before.
+    fn marquee_to(&mut self, y: f32, row_h: f32) {
+        let Some(m) = &self.marquee else { return };
+        let (lo, hi) = (m.start.y.min(y), m.start.y.max(y));
+        let mut sel = m.base.clone();
+        let n = self.order.len();
+        let first = (lo / row_h).floor().max(0.0) as usize;
+        let mut touched = None;
+        if hi > lo {
+            for i in first..n {
+                if i as f32 * row_h >= hi {
+                    break;
+                }
+                sel.insert(self.row(i).key.clone());
+                touched = Some(i);
+            }
+        }
+        // Focus follows the pointer's end of the rectangle.
+        let end = if y < m.start.y { (first < n && hi > lo).then_some(first) } else { touched };
+        self.sel = sel;
+        if let Some(i) = end {
+            let key = self.row(i).key.clone();
+            self.anchor = Some(key.clone());
+            self.focus = Some(key);
+        }
     }
 
     fn select_all(&mut self) {
@@ -1263,6 +1312,20 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
     let scroll_to = v.scroll_to_focus.then(|| v.focus_index()).flatten();
     v.scroll_to_focus = false;
     let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+    let pointer = ui.input(|i| i.pointer.latest_pos());
+    if v.marquee.is_some()
+        && let Some(p) = pointer
+        && v.list_rect.is_positive()
+    {
+        // Dragged past the top or bottom: scroll, faster the further out.
+        let lr = v.list_rect;
+        let past = if p.y < lr.top() { p.y - lr.top() } else if p.y > lr.bottom() { p.y - lr.bottom() } else { 0.0 };
+        if past != 0.0 {
+            let max = (n as f32 * row_h - lr.height()).max(0.0);
+            area = area.vertical_scroll_offset((v.scroll_y + past.clamp(-60.0, 60.0) * 0.4).clamp(0.0, max));
+            ui.ctx().request_repaint();
+        }
+    }
     if let Some(i) = scroll_to {
         // Keep the focused row on screen, as Explorer does when keys move it.
         let top = i as f32 * row_h;
@@ -1278,13 +1341,14 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
         for i in range {
             let e = v.row(i).clone();
             let selected = v.sel.contains(&e.key);
+            let marquee = v.marquee.is_some();
             let focused = v.focus.as_deref() == Some(e.key.as_str());
             let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click_and_drag());
             let p = ui.painter();
             let bg = rect.shrink2(vec2(0.0, 1.0));
             if selected {
                 p.rect_filled(bg, 4, ACCENT_BG());
-            } else if r.hovered() {
+            } else if r.hovered() && !marquee {
                 p.rect_filled(bg, 4, HOVER().gamma_multiply(0.6));
             }
             if focused && v.sel.len() > 1 {
@@ -1362,11 +1426,19 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
             if r.clicked() {
                 v.click(i, ui.input(|inp| inp.modifiers));
             }
-            if r.drag_started() && !selected {
+            // Dragged from past the names (the other columns), as in
+            // Explorer: a selection rectangle instead of moving files.
+            let origin = ui.input(|inp| inp.pointer.press_origin());
+            if r.drag_started()
+                && let Some(o) = origin
+                && o.x >= rect.left() + name_w
+            {
+                v.marquee_start(egui::pos2(o.x, o.y - rect.top() + i as f32 * row_h), ui.input(|inp| inp.modifiers));
+            } else if r.drag_started() && !selected && v.marquee.is_none() {
                 v.set_focus(i, false, false);
                 v.scroll_to_focus = false;
             }
-            if r.dragged() {
+            if r.dragged() && v.marquee.is_none() {
                 let paths = if v.sel.contains(&e.key) { v.selected() } else { vec![e.path.clone()] };
                 r.dnd_set_drag_payload(DragFiles(paths));
             }
@@ -1396,6 +1468,7 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
         }
     });
     v.scroll_y = out.state.clamped_offset().y;
+    v.list_rect = out.inner_rect;
     // Dropped anywhere else in the list: into this folder.
     let released_here = ui.input(|i| i.pointer.any_released() && i.pointer.interact_pos().is_some_and(|p| out.inner_rect.contains(p)));
     if released_here
@@ -1408,11 +1481,34 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
     // folder's own menu.
     let rest = Rect::from_min_max(egui::pos2(out.inner_rect.left(), out.inner_rect.top() + (n as f32 * row_h - out.state.clamped_offset().y).max(0.0)), out.inner_rect.max);
     if rest.height() > 4.0 {
-        let r = ui.interact(rest, egui::Id::unique(("ex_background", salt)), Sense::click());
-        if r.clicked() {
+        let r = ui.interact(rest, egui::Id::unique(("ex_background", salt)), Sense::click_and_drag());
+        if r.clicked() && !ui.input(|i| i.modifiers.command) {
             v.sel.clear();
         }
+        if r.drag_started()
+            && let Some(o) = ui.input(|i| i.pointer.press_origin())
+        {
+            let y = o.y - out.inner_rect.top() + v.scroll_y;
+            v.marquee_start(egui::pos2(o.x, y), ui.input(|i| i.modifiers));
+        }
         background_menu(&r, &v.dir, acts);
+    }
+    if v.marquee.is_some() {
+        if !ui.input(|i| i.pointer.primary_down()) {
+            v.marquee = None;
+        } else if let Some(p) = pointer {
+            let inner = out.inner_rect;
+            let y = p.y.clamp(inner.top(), inner.bottom()) - inner.top() + v.scroll_y;
+            v.marquee_to(y.clamp(0.0, (n as f32 * row_h).max(0.0) + row_h), row_h);
+            let m = v.marquee.as_ref().expect("marquee");
+            let a = egui::pos2(m.start.x, m.start.y + inner.top() - v.scroll_y);
+            let b = egui::pos2(p.x.clamp(inner.left(), inner.right()), p.y);
+            let shown = Rect::from_two_pos(a, b);
+            let paint = ui.painter().with_clip_rect(inner);
+            paint.rect_filled(shown, 0, ACCENT().gamma_multiply(0.15));
+            paint.rect_stroke(shown, 0, Stroke::new(1.0, ACCENT()), egui::StrokeKind::Inside);
+            ui.ctx().request_repaint();
+        }
     }
     if n == 0 && v.loading.is_none() {
         ui.put(
@@ -1600,6 +1696,20 @@ mod tests {
         assert_eq!(v.focus.as_deref(), Some("c9.txt"));
         v.type_ahead("1");
         assert_eq!(v.focus.as_deref(), Some("c10.txt"));
+
+        // A selection rectangle from the middle of row 1 up into row 0,
+        // then down into row 3; Ctrl keeps what was selected.
+        v.marquee_start(egui::pos2(500.0, 30.0), egui::Modifiers::NONE);
+        v.marquee_to(5.0, 20.0);
+        assert_eq!(v.selected().len(), 2);
+        assert_eq!(v.focus.as_deref(), Some("sub"));
+        v.marquee_to(61.0, 20.0);
+        assert_eq!(v.selected().len(), 3);
+        assert_eq!(v.focus.as_deref(), Some("c9.txt"));
+        v.marquee = None;
+        v.marquee_start(egui::pos2(500.0, 90.0), egui::Modifiers::COMMAND);
+        v.marquee_to(85.0, 20.0);
+        assert_eq!(v.selected().len(), 4);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
