@@ -11,6 +11,7 @@ pub mod drag;
 pub mod fileop;
 pub use fileop::{disk_path, verbatim};
 pub mod icons;
+pub mod menu;
 pub mod watch;
 
 use std::ffi::c_void;

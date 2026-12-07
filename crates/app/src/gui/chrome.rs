@@ -1106,6 +1106,8 @@ fn folder_menu(r: &egui::Response, path: &str, pinned: bool, deletable: bool) ->
             ui.separator();
         }
         explorer::menu_item(ui, &mut acts, icon::INFO, "Properties", explorer::Act::Properties(p()));
+        ui.separator();
+        explorer::menu_item(ui, &mut acts, icon::MORE, "More options", explorer::Act::ShellMenu(vec![p()]));
     });
     acts.pop()
 }

@@ -320,6 +320,7 @@ impl Soft {
         // After the frame is shown: a drag out of the window runs the
         // shell's drag loop, which blocks until the drop.
         app.run_drag_out(&self.ctx);
+        app.run_shell_menu(&self.ctx);
 
         let mut close = false;
         for (id, vo) in out.viewport_output {

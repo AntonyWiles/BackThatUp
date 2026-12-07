@@ -253,6 +253,8 @@ pub struct App {
     /// Files dragged out of the window, for the shell's drag loop to take
     /// once this frame is shown.
     drag_out: Option<Vec<String>>,
+    /// Windows' right-click menu, to show once this frame is drawn.
+    shell_menu: Option<explorer::ShellMenu>,
     /// The folder the sidebar tree was last opened down to, and under which
     /// root.
     tree_at: String,
@@ -359,6 +361,7 @@ impl App {
             tree: tree::Tree::new(),
             pane_focus: true,
             drag_out: None,
+            shell_menu: None,
             tree_at: String::new(),
             tree_pick: None,
             tree_del: None,
@@ -831,6 +834,22 @@ impl App {
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::default() },
             egui::Event::PointerGone,
         ]);
+        ctx.request_repaint();
+    }
+
+    /// Show Windows' right-click menu ("More options"). It runs its own
+    /// message loop until something is picked or it is dismissed, which
+    /// egui never sees, so it is told the pointer left afterwards.
+    pub fn run_shell_menu(&mut self, ctx: &egui::Context) {
+        let Some(m) = self.shell_menu.take() else { return };
+        let r = match &m {
+            explorer::ShellMenu::Items(paths) => btu_shell::menu::show_for_items(paths),
+            explorer::ShellMenu::Background(dir) => btu_shell::menu::show_for_background(dir),
+        };
+        if let Err(e) = r {
+            self.toast(e, false);
+        }
+        self.injected.push_back(vec![egui::Event::PointerGone]);
         ctx.request_repaint();
     }
 

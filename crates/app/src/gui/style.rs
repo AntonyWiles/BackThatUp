@@ -120,6 +120,7 @@ pub mod icon {
     pub const RENAME: &str = "\u{E8AC}";
     pub const SORT: &str = "\u{E8CB}";
     pub const OPEN_WITH: &str = "\u{E7AC}";
+    pub const MORE: &str = "\u{E712}";
     pub const LINK: &str = "\u{E71B}";
     pub const PIN: &str = "\u{E718}";
     pub const MONITOR: &str = "\u{E7F4}";

@@ -448,6 +448,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 }
                 ui.separator();
                 item(ui, one && there, icon::INFO, "Properties", Do::Ex(Act::Properties(target.clone())));
+                ui.separator();
+                item(ui, all_there, icon::MORE, "More options", Do::Ex(Act::ShellMenu(paths.clone())));
             });
         }
     });

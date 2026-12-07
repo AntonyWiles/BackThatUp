@@ -523,6 +523,10 @@ pub enum Act {
     Rename(String, String),
     NewFolder(String),
     Properties(String),
+    /// Windows' own right-click menu for these items (all in one folder).
+    ShellMenu(Vec<String>),
+    /// Windows' own right-click menu for this folder's empty space.
+    ShellBackground(String),
     Terminal(String),
     CopyPath(Vec<String>),
     Pin(String),
@@ -545,6 +549,13 @@ pub enum Act {
     DefaultView(String),
     /// Show this folder the default way again.
     ResetView(String),
+}
+
+/// Windows' own right-click menu, to show once the frame is drawn.
+#[derive(Clone, Debug)]
+pub enum ShellMenu {
+    Items(Vec<String>),
+    Background(String),
 }
 
 /// Files being dragged inside the window.
@@ -804,6 +815,15 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
             Ok(None)
         }
         Act::Properties(p) => btu_shell::properties(&p).map(|_| None),
+        // Shown once the frame is drawn: the menu runs its own message loop.
+        Act::ShellMenu(paths) => {
+            app.shell_menu = Some(ShellMenu::Items(paths));
+            Ok(None)
+        }
+        Act::ShellBackground(dir) => {
+            app.shell_menu = Some(ShellMenu::Background(dir));
+            Ok(None)
+        }
         Act::Terminal(d) => btu_shell::open_terminal(&d).map(|_| None),
         Act::CopyPath(paths) => {
             let text = paths.iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join("\r\n");
@@ -1452,6 +1472,8 @@ fn item_menu(r: &egui::Response, e: &Entry, sel: Vec<String>, dir: &str, pins: &
             menu_item(ui, acts, icon::BLOCK, "Leave out of every backup", Act::Path(e.path.clone(), PathAct::Skip));
         });
         menu_item(ui, acts, icon::INFO, "Properties", Act::Properties(e.path.clone()));
+        ui.separator();
+        menu_item(ui, acts, icon::MORE, "More options", Act::ShellMenu(sel.clone()));
     });
 }
 
@@ -1465,6 +1487,8 @@ fn background_menu(r: &egui::Response, dir: &str, acts: &mut Vec<Act>) {
         menu_item(ui, acts, icon::TERMINAL, "Open in Terminal", Act::Terminal(dir.to_string()));
         menu_item(ui, acts, icon::LINK, "Copy as path", Act::CopyPath(vec![dir.to_string()]));
         menu_item(ui, acts, icon::INFO, "Properties", Act::Properties(dir.to_string()));
+        ui.separator();
+        menu_item(ui, acts, icon::MORE, "More options", Act::ShellBackground(dir.to_string()));
     });
 }
 
