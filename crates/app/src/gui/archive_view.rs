@@ -179,7 +179,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 style::title(ui, icon::LIBRARY, "Backups");
-                style::badge(ui, &av.versions.len().to_string(), MUTED, style::SURFACE2);
+                style::badge(ui, &av.versions.len().to_string(), MUTED(), style::SURFACE2());
             });
             ui.horizontal(|ui| {
                 if ui
@@ -199,7 +199,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 egui::Label::new(
                     RichText::new(format!("{}  ·  {}", av.path.display(), human_bytes(av.file_bytes)))
                         .size(11.5)
-                        .color(MUTED),
+                        .color(MUTED()),
                 )
                 .truncate(),
             );
@@ -216,7 +216,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                         .family(style::semibold())
                                         .size(13.0),
                                 );
-                                ui.label(RichText::new(time::ago(v.time, now)).size(11.5).color(MUTED));
+                                ui.label(RichText::new(time::ago(v.time, now)).size(11.5).color(MUTED()));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -224,7 +224,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                             RichText::new(format!("#{}", v.id))
                                                 .monospace()
                                                 .size(11.0)
-                                                .color(MUTED),
+                                                .color(MUTED()),
                                         );
                                     },
                                 );
@@ -238,26 +238,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                         contents(v)
                                     ))
                                     .size(11.5)
-                                    .color(MUTED),
+                                    .color(MUTED()),
                                 )
                                 .truncate(),
                             );
                             ui.horizontal(|ui| {
                                 if v.full {
-                                    style::badge(ui, "Full", ACCENT, style::SURFACE2);
+                                    style::badge(ui, "Full", ACCENT(), style::SURFACE2());
                                 } else {
-                                    style::badge(ui, "Incremental", MUTED, style::SURFACE2);
+                                    style::badge(ui, "Incremental", MUTED(), style::SURFACE2());
                                 }
                                 if !v.errors.is_empty() {
                                     style::badge(
                                         ui,
                                         &format!("{} notes", v.errors.len()),
-                                        AMBER,
-                                        style::SURFACE2,
+                                        AMBER(),
+                                        style::SURFACE2(),
                                     );
                                 }
                                 if let Some(m) = av.mounted(v.id, None) {
-                                    style::badge(ui, &style::label(icon::DRIVE, &m.letter), GREEN, style::SURFACE2);
+                                    style::badge(ui, &style::label(icon::DRIVE, &m.letter), GREEN(), style::SURFACE2());
                                 }
                             });
                         });
@@ -266,7 +266,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         }
                     }
                     if av.versions.is_empty() {
-                        ui.label(RichText::new("No backups").color(MUTED));
+                        ui.label(RichText::new("No backups").color(MUTED()));
                     }
                 });
         });
@@ -471,7 +471,7 @@ fn partition_line(ui: &mut egui::Ui, v: &Part) {
             None => format!("Disk {d}"),
         });
     }
-    ui.label(RichText::new(style::label(icon::DISC, &meta.join(" · "))).size(11.5).color(MUTED));
+    ui.label(RichText::new(style::label(icon::DISC, &meta.join(" · "))).size(11.5).color(MUTED()));
 }
 
 /// The file list. Returns an item to restore now (right-click Restore).
@@ -496,7 +496,7 @@ fn files(av: &mut ArchiveView, v: &Version, ui: &mut egui::Ui) -> Option<String>
         }
         let mut acc = String::new();
         for part in av.cwd.split('\\').filter(|p| !p.is_empty()) {
-            ui.label(RichText::new("›").color(MUTED));
+            ui.label(RichText::new("›").color(MUTED()));
             if !acc.is_empty() {
                 acc.push('\\');
             }
@@ -511,7 +511,7 @@ fn files(av: &mut ArchiveView, v: &Version, ui: &mut egui::Ui) -> Option<String>
     let entries = match &av.entries {
         Ok(e) => e.clone(),
         Err(e) => {
-            ui.colored_label(AMBER, style::label(icon::WARNING, e));
+            ui.colored_label(AMBER(), style::label(icon::WARNING, e));
             if let Some(g) = go {
                 av.go(&g);
             }
@@ -529,7 +529,7 @@ fn files(av: &mut ArchiveView, v: &Version, ui: &mut egui::Ui) -> Option<String>
     });
     ui.separator();
     if entries.is_empty() {
-        ui.label(RichText::new("Empty").color(MUTED));
+        ui.label(RichText::new("Empty").color(MUTED()));
     }
     let mut pick = None;
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -542,18 +542,18 @@ fn files(av: &mut ArchiveView, v: &Version, ui: &mut egui::Ui) -> Option<String>
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), Sense::click());
                 let p = ui.painter();
                 if av.pick == path {
-                    p.rect_filled(r, 4, ACCENT_BG);
+                    p.rect_filled(r, 4, ACCENT_BG());
                 } else if resp.hovered() {
-                    p.rect_filled(r, 4, style::HOVER);
+                    p.rect_filled(r, 4, style::HOVER());
                 } else if (range.start + n) % 2 == 1 {
-                    p.rect_filled(r, 0, style::SURFACE);
+                    p.rect_filled(r, 0, style::SURFACE());
                 }
                 let y = r.center().y;
                 let x = r.left() + 6.0;
-                let (ic, c) = if e.dir { (icon::FOLDER, AMBER) } else { (icon::FILE, MUTED) };
+                let (ic, c) = if e.dir { (icon::FOLDER, AMBER()) } else { (icon::FILE, MUTED()) };
                 p.text(egui::pos2(x, y), Align2::LEFT_CENTER, ic, FontId::proportional(13.0), c);
                 let name_r = egui::Rect::from_x_y_ranges((x + 22.0)..=(r.left() + name_w - 6.0), r.y_range());
-                let name_c = if e.hidden || e.system { MUTED } else { style::TEXT };
+                let name_c = if e.hidden || e.system { MUTED() } else { style::TEXT() };
                 p.with_clip_rect(name_r).text(
                     name_r.left_center(),
                     Align2::LEFT_CENTER,
@@ -567,7 +567,7 @@ fn files(av: &mut ArchiveView, v: &Version, ui: &mut egui::Ui) -> Option<String>
                         Align2::RIGHT_CENTER,
                         human_bytes(e.size),
                         FontId::proportional(12.5),
-                        MUTED,
+                        MUTED(),
                     );
                 }
                 if e.modified > 0 {
@@ -576,7 +576,7 @@ fn files(av: &mut ArchiveView, v: &Version, ui: &mut egui::Ui) -> Option<String>
                         Align2::LEFT_CENTER,
                         time::format(e.modified as u64),
                         FontId::proportional(12.5),
-                        MUTED,
+                        MUTED(),
                     );
                 }
                 if resp.clicked() {
@@ -845,17 +845,17 @@ fn target_row_as(
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let color = if warn {
-                    AMBER
+                    AMBER()
                 } else if selected {
-                    style::TEXT
+                    style::TEXT()
                 } else {
-                    MUTED
+                    MUTED()
                 };
                 ui.label(RichText::new(text).size(11.5).color(color));
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(ic).color(if usable { ACCENT } else { MUTED }));
+                    ui.label(RichText::new(ic).color(if usable { ACCENT() } else { MUTED() }));
                     ui.label(RichText::new(name).family(style::semibold()).size(13.0));
-                    ui.add(egui::Label::new(RichText::new(meta).size(11.5).color(MUTED)).truncate());
+                    ui.add(egui::Label::new(RichText::new(meta).size(11.5).color(MUTED())).truncate());
                 });
             });
         });
@@ -989,7 +989,7 @@ fn whole_panel(
                             String::new()
                         };
                         if !how.is_empty() {
-                            ui.label(RichText::new(how).color(MUTED));
+                            ui.label(RichText::new(how).color(MUTED()));
                             ui.add_space(4.0);
                         }
                     }
@@ -1025,7 +1025,7 @@ fn whole_panel(
                                     .fixed_decimals(2),
                             );
                             ui.label(
-                                RichText::new(format!("GiB  ({} – {})", human_bytes(min), human_bytes(max))).color(MUTED),
+                                RichText::new(format!("GiB  ({} – {})", human_bytes(min), human_bytes(max))).color(MUTED()),
                             );
                             if ui.button("Smallest").clicked() {
                                 w.size_gib = gib(min);
@@ -1133,11 +1133,11 @@ fn whole_panel(
                 None => {
                     ui.horizontal(|ui| {
                         super::busy_marker(ui);
-                        ui.label(RichText::new("Reading disks").color(MUTED));
+                        ui.label(RichText::new("Reading disks").color(MUTED()));
                     });
                 }
                 Some(Err(e)) => {
-                    ui.colored_label(AMBER, style::label(icon::WARNING, e));
+                    ui.colored_label(AMBER(), style::label(icon::WARNING, e));
                 }
                 Some(Ok(disks)) => {
                     for d in disks {
@@ -1259,7 +1259,7 @@ fn whole_panel(
                         ui.add_space(6.0);
                     }
                     if disks.is_empty() {
-                        ui.label(RichText::new("No disks found. Load a storage driver on the Drives page.").color(MUTED));
+                        ui.label(RichText::new("No disks found. Load a storage driver on the Drives page.").color(MUTED()));
                     }
                 }
             }
@@ -1314,7 +1314,7 @@ fn layout_editor(
         }
     });
     if !fits_as_is && let Err(e) = &fitted {
-        ui.colored_label(AMBER, style::label(icon::WARNING, &format!("Fit to disk can't be used: {e}")));
+        ui.colored_label(AMBER(), style::label(icon::WARNING, &format!("Fit to disk can't be used: {e}")));
     }
     ui.add_space(4.0);
 
@@ -1322,14 +1322,14 @@ fn layout_editor(
     let width = ui.available_width().min(720.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 26.0), Sense::hover());
     let paint = ui.painter_at(rect);
-    paint.rect_filled(rect, 3.0, style::SURFACE);
+    paint.rect_filled(rect, 3.0, style::SURFACE());
     let scale = rect.width() / d.size.max(1) as f32;
     for pl in &w.layout {
         let p = &ver.parts[pl.part];
         let x0 = rect.left() + pl.offset as f32 * scale;
         let x1 = (rect.left() + (pl.offset + pl.size) as f32 * scale).max(x0 + 3.0).min(rect.right());
         let r = egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom()));
-        let fill = if can_resize(p) { ACCENT_BG } else { style::SURFACE2 };
+        let fill = if can_resize(p) { ACCENT_BG() } else { style::SURFACE2() };
         paint.rect_filled(r.shrink2(egui::vec2(0.5, 0.0)), 2.0, fill);
         if r.width() > 60.0 {
             paint.text(
@@ -1337,7 +1337,7 @@ fn layout_editor(
                 Align2::CENTER_CENTER,
                 format!("{} {}", p.name(), human_bytes(pl.size)),
                 FontId::proportional(11.0),
-                style::TEXT,
+                style::TEXT(),
             );
         }
     }
@@ -1351,7 +1351,7 @@ fn layout_editor(
             let p = &ver.parts[pl.part];
             ui.label(RichText::new(p.name()).family(style::semibold()));
             let fs = if p.partition.filesystem.is_empty() { "no filesystem" } else { &p.partition.filesystem };
-            ui.label(RichText::new(format!("{fs} · was {}", human_bytes(p.total_bytes))).color(MUTED));
+            ui.label(RichText::new(format!("{fs} · was {}", human_bytes(p.total_bytes))).color(MUTED()));
             if can_resize(p) {
                 let min = min_part_size(p).div_ceil(MIB) * MIB;
                 let mut g = gib(pl.size);
@@ -1360,10 +1360,10 @@ fn layout_editor(
                     sizes[k] = if g == gib(p.total_bytes) { p.total_bytes } else { ((g * GIB) as u64 / MIB * MIB).max(min) };
                     changed = true;
                 }
-                ui.label(RichText::new(format!("at least {}", human_bytes(min))).size(11.5).color(MUTED));
+                ui.label(RichText::new(format!("at least {}", human_bytes(min))).size(11.5).color(MUTED()));
             } else {
                 ui.label(human_bytes(pl.size));
-                ui.label(RichText::new("kept at its size").size(11.5).color(MUTED));
+                ui.label(RichText::new("kept at its size").size(11.5).color(MUTED()));
             }
             ui.end_row();
         }
@@ -1377,13 +1377,13 @@ fn layout_editor(
     ui.add_space(2.0);
     match &why {
         Some(e) => {
-            ui.colored_label(AMBER, style::label(icon::WARNING, e));
+            ui.colored_label(AMBER(), style::label(icon::WARNING, e));
         }
         None => {
             ui.label(
                 RichText::new(format!("{} left unallocated at the end", human_bytes(d.size.saturating_sub(end))))
                     .size(11.5)
-                    .color(MUTED),
+                    .color(MUTED()),
             );
         }
     }

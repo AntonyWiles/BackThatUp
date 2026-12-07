@@ -395,7 +395,7 @@ fn tree_card(
                 (Check::On, "Backed up"),
             ] {
                 files::excl_box(ui, c, false);
-                ui.label(RichText::new(t).color(MUTED).size(12.0));
+                ui.label(RichText::new(t).color(MUTED()).size(12.0));
                 ui.add_space(6.0);
             }
         });
@@ -441,22 +441,22 @@ fn skipped(
                     style::title(ui, icon::BLOCK, "Excluded");
                     let n = e.count() + paths.len();
                     if n > 0 {
-                        style::badge(ui, &n.to_string(), Color32::WHITE, style::RED_BG);
+                        style::badge(ui, &n.to_string(), style::ON_TINT(), style::RED_BG());
                     } else {
-                        style::badge(ui, "0", MUTED, style::SURFACE2);
+                        style::badge(ui, "0", MUTED(), style::SURFACE2());
                     }
                 });
 
                 if let Some((on, n)) = shared {
                     egui::Frame::new()
-                        .fill(style::FIELD)
+                        .fill(style::FIELD())
                         .corner_radius(8)
                         .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 style::switch_row(ui, on, icon::COPY, "Shared exclusions");
-                                style::badge(ui, &n.to_string(), MUTED, style::SURFACE2);
+                                style::badge(ui, &n.to_string(), MUTED(), style::SURFACE2());
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -478,7 +478,7 @@ fn skipped(
                 ui.horizontal_wrapped(|ui| {
                     for t in &e.types {
                         let item = Item::Type(t.clone());
-                        let c = drag_chip(ui, &item, &format!(".{t}"), true, RED, true);
+                        let c = drag_chip(ui, &item, &format!(".{t}"), true, RED(), true);
                         if c.removed || c.clicked {
                             remove = Some(item);
                         }
@@ -508,7 +508,7 @@ fn skipped(
                 // Folders and files.
                 group(ui, icon::FOLDER, "Folders and files");
                 if paths.is_empty() && has_tree {
-                    ui.label(RichText::new("None. Tick them in the tree.").color(MUTED));
+                    ui.label(RichText::new("None. Tick them in the tree.").color(MUTED()));
                 }
                 for p in paths {
                     ui.horizontal(|ui| {
@@ -517,7 +517,7 @@ fn skipped(
                             .is_some_and(|n| n.to_string_lossy().contains('.'));
                         ui.label(
                             RichText::new(if is_file { icon::FILE } else { icon::FOLDER })
-                                .color(RED),
+                                .color(RED()),
                         );
                         let text = RichText::new(p).monospace();
                         if has_tree {
@@ -541,8 +541,8 @@ fn skipped(
                     style::badge(
                         ui,
                         &style::label(icon::DOWN, "Drop folders here"),
-                        MUTED,
-                        style::FIELD,
+                        MUTED(),
+                        style::FIELD(),
                     );
                 });
                 if let Some(p) = picker::inline(pick, ui, target) {
@@ -563,7 +563,7 @@ fn skipped(
                                 .font(egui::TextStyle::Monospace),
                         );
                         if let Some(p) = &problem {
-                            ui.label(RichText::new(icon::WARNING).color(RED))
+                            ui.label(RichText::new(icon::WARNING).color(RED()))
                                 .on_hover_text(p);
                         }
                         if style::icon_button(ui, icon::CLOSE, "Remove").clicked() {
@@ -629,8 +629,8 @@ fn skipped(
         p.rect(
             r,
             10,
-            ACCENT.gamma_multiply(0.18),
-            Stroke::new(2.0, ACCENT),
+            ACCENT().gamma_multiply(0.18),
+            Stroke::new(2.0, ACCENT()),
             egui::StrokeKind::Inside,
         );
         p.text(
@@ -701,7 +701,7 @@ fn ready_made(
                                 for x in *exts {
                                     let on = e.has_type(x);
                                     let item = Item::Type(x.to_string());
-                                    let c = drag_chip(ui, &item, &format!(".{x}"), on, RED, false);
+                                    let c = drag_chip(ui, &item, &format!(".{x}"), on, RED(), false);
                                     if c.clicked {
                                         toggle = Some((item, !on));
                                     }
@@ -723,7 +723,7 @@ fn ready_made(
                         for (shown, rule) in list {
                             let on = e.has_rule(rule);
                             let item = Item::Rule(rule.to_string());
-                            let c = drag_chip(ui, &item, shown, on, RED, false);
+                            let c = drag_chip(ui, &item, shown, on, RED(), false);
                             if c.clicked {
                                 toggle = Some((item, !on));
                             }
@@ -768,7 +768,7 @@ fn found_types(
     });
     let Some(found) = found else { return };
     if found.is_empty() {
-        ui.label(RichText::new("No files").color(MUTED));
+        ui.label(RichText::new("No files").color(MUTED()));
         return;
     }
     let top = found.first().map_or(1, |t| t.bytes.max(1));
@@ -784,10 +784,10 @@ fn found_types(
                 };
                 let on = !t.ext.is_empty() && e.has_type(&t.ext);
                 if t.ext.is_empty() {
-                    ui.label(RichText::new(name).color(MUTED));
+                    ui.label(RichText::new(name).color(MUTED()));
                 } else {
                     let item = Item::Type(t.ext.clone());
-                    let c = drag_chip(ui, &item, &name, on, RED, false);
+                    let c = drag_chip(ui, &item, &name, on, RED(), false);
                     if c.clicked {
                         *toggle = Some((item, !on));
                     }
@@ -796,7 +796,7 @@ fn found_types(
                     ui,
                     160.0,
                     t.bytes as f32 / top as f32,
-                    if on { RED } else { ACCENT },
+                    if on { RED() } else { ACCENT() },
                 );
                 ui.label(human_bytes(t.bytes));
                 ui.label(
@@ -805,7 +805,7 @@ fn found_types(
                         t.files,
                         if t.files == 1 { "file" } else { "files" }
                     ))
-                    .color(MUTED),
+                    .color(MUTED()),
                 );
                 ui.end_row();
             }
@@ -816,7 +816,7 @@ fn found_types(
 fn group(ui: &mut egui::Ui, ic: &str, text: &str) {
     ui.label(
         RichText::new(style::label(ic, text))
-            .color(MUTED)
+            .color(MUTED())
             .size(12.0),
     );
 }
@@ -849,7 +849,7 @@ fn drag_chip(
                 rect,
                 text,
                 true,
-                if skipped { MUTED } else { RED },
+                if skipped { MUTED() } else { RED() },
                 false,
                 false,
                 false,

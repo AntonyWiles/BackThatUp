@@ -266,13 +266,13 @@ fn start(app: &mut App, ctx: &egui::Context, op: Op) {
 /// A partition's colour on the map.
 fn colour(p: &PartView) -> Color32 {
     if p.entry.container {
-        return style::SURFACE2;
+        return style::SURFACE2();
     }
     match p.kind.as_str() {
         "EFI System" => Color32::from_rgb(150, 110, 220),
         "MS Reserved" => Color32::from_rgb(110, 116, 128),
         "Recovery" | "System Reserved" => Color32::from_rgb(196, 140, 52),
-        "Basic data" | "Data" | "NTFS/exFAT" | "FAT" | "FAT32" => style::ACCENT,
+        "Basic data" | "Data" | "NTFS/exFAT" | "FAT" | "FAT32" => style::ACCENT(),
         _ => Color32::from_rgb(60, 160, 150),
     }
 }
@@ -339,7 +339,7 @@ fn disk_card(v: &mut View, ui: &mut egui::Ui, d: &DiskView, busy: bool, op: &mut
     let n = d.number;
     let can = !busy && !d.system;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(icon::DRIVE).size(15.0).color(style::ACCENT));
+        ui.label(RichText::new(icon::DRIVE).size(15.0).color(style::ACCENT()));
         ui.label(RichText::new(format!("Disk {n}")).family(style::semibold()).size(14.5));
         let mut words = vec![];
         if !d.model.is_empty() {
@@ -353,21 +353,21 @@ fn disk_card(v: &mut View, ui: &mut egui::Ui, d: &DiskView, busy: bool, op: &mut
         if l.sector_size != 0 && l.sector_size != 512 {
             words.push(format!("{} B sectors", l.sector_size));
         }
-        let r = ui.label(RichText::new(words.join(" · ")).color(MUTED));
+        let r = ui.label(RichText::new(words.join(" · ")).color(MUTED()));
         if !l.id.is_empty() {
             r.on_hover_text(short_id(&l.id));
         }
         if d.system {
-            style::badge(ui, "Windows", Color32::WHITE, style::SURFACE2);
+            style::badge(ui, "Windows", style::ON_TINT(), style::SURFACE2());
         }
         if l.offline {
-            style::badge(ui, "Offline", Color32::BLACK, AMBER);
+            style::badge(ui, "Offline", Color32::BLACK, AMBER());
         }
         if !l.writable {
-            style::badge(ui, "Read-only", Color32::BLACK, AMBER);
+            style::badge(ui, "Read-only", Color32::BLACK, AMBER());
         }
         if d.removable {
-            style::badge(ui, "Removable", Color32::WHITE, style::SURFACE2);
+            style::badge(ui, "Removable", style::ON_TINT(), style::SURFACE2());
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             erasing(v, ui, can, icon::BROOM, "Clean", Op::Clean(n), op);
@@ -421,7 +421,7 @@ fn map(v: &mut View, ui: &mut egui::Ui, d: &DiskView) {
         .collect();
     items.sort_by_key(|i| i.0);
     if items.is_empty() {
-        ui.painter().rect_filled(rect, 6, style::FIELD);
+        ui.painter().rect_filled(rect, 6, style::FIELD());
         return;
     }
     // Widths: proportional, but at least 36 px each, scaled to fit.
@@ -440,14 +440,14 @@ fn map(v: &mut View, ui: &mut egui::Ui, d: &DiskView) {
             Sel::Part(n) => {
                 let p = d.parts.iter().find(|p| p.entry.number == *n);
                 let name = p.map(|p| if p.letter.is_empty() { p.kind.clone() } else { p.letter.trim_end_matches('\\').to_string() }).unwrap_or_default();
-                (p.map(colour).unwrap_or(style::ACCENT), format!("{name}  {}", human_bytes(*len)))
+                (p.map(colour).unwrap_or(style::ACCENT()), format!("{name}  {}", human_bytes(*len)))
             }
-            Sel::Free(_) => (style::FIELD, human_bytes(*len)),
+            Sel::Free(_) => (style::FIELD(), human_bytes(*len)),
         };
         let p = ui.painter();
         p.rect_filled(r, 5, if resp.hovered() { fill.gamma_multiply(1.15) } else { fill });
         if selected || matches!(s, Sel::Free(_)) {
-            let stroke = if selected { Stroke::new(2.0, Color32::WHITE) } else { Stroke::new(1.0, style::BORDER) };
+            let stroke = if selected { Stroke::new(2.0, style::STRONG()) } else { Stroke::new(1.0, style::BORDER()) };
             p.rect_stroke(r, 5, stroke, egui::StrokeKind::Inside);
         }
         let galley = p.layout_no_wrap(text, egui::FontId::proportional(12.0), Color32::WHITE);
@@ -473,7 +473,7 @@ fn table(v: &mut View, ui: &mut egui::Ui, d: &DiskView) {
         .striped(true)
         .show(ui, |ui| {
             for h in ["#", "Type", "Drive", "Label", "File system", "Start", "Size", "Used"] {
-                ui.label(RichText::new(h).color(MUTED));
+                ui.label(RichText::new(h).color(MUTED()));
             }
             ui.end_row();
             for (_, s) in rows {
@@ -505,12 +505,12 @@ fn table(v: &mut View, ui: &mut egui::Ui, d: &DiskView) {
                         if ui.selectable_label(selected, RichText::new(icon::ADD).size(11.0)).clicked() {
                             v.pick(d.number, s, d);
                         }
-                        ui.label(RichText::new("Unallocated").color(MUTED));
+                        ui.label(RichText::new("Unallocated").color(MUTED()));
                         for _ in 0..3 {
                             ui.label("");
                         }
-                        ui.label(RichText::new(human_bytes(o)).color(MUTED));
-                        ui.label(RichText::new(human_bytes(len)).color(MUTED));
+                        ui.label(RichText::new(human_bytes(o)).color(MUTED()));
+                        ui.label(RichText::new(human_bytes(len)).color(MUTED()));
                         ui.label("");
                     }
                 }
@@ -535,9 +535,9 @@ fn part_actions(v: &mut View, ui: &mut egui::Ui, d: &DiskView, p: &PartView, can
     ui.horizontal(|ui| {
         ui.label(RichText::new(diskmgmt::part_name(n, p)).family(style::semibold()));
         if !p.entry.id.is_empty() {
-            ui.label(RichText::new(short_id(&p.entry.id)).color(MUTED).size(11.0).monospace());
+            ui.label(RichText::new(short_id(&p.entry.id)).color(MUTED()).size(11.0).monospace());
         }
-        ui.label(RichText::new(&p.entry.kind).color(MUTED).size(11.0).monospace());
+        ui.label(RichText::new(&p.entry.kind).color(MUTED()).size(11.0).monospace());
     });
     ui.add_space(4.0);
     // No file system goes on an MS Reserved partition.
@@ -621,7 +621,7 @@ fn free_actions(v: &mut View, ui: &mut egui::Ui, d: &DiskView, off: u64, len: u6
     let gpt = d.layout.style == "GPT";
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("Disk {} · Unallocated", d.number)).family(style::semibold()));
-        ui.label(RichText::new(format!("{} at {}", human_bytes(len), human_bytes(off))).color(MUTED));
+        ui.label(RichText::new(format!("{} at {}", human_bytes(len), human_bytes(off))).color(MUTED()));
     });
     ui.add_space(4.0);
     egui::Grid::new(("fact", d.number, off)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {

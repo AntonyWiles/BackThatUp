@@ -16,7 +16,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, _ctx: &egui::Context) {
         style::card(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(icon::INFO).size(17.0).color(MUTED));
+                ui.label(RichText::new(icon::INFO).size(17.0).color(MUTED()));
                 ui.label("No jobs yet");
                 if style::primary(ui, true, icon::ADD, "New job").clicked() {
                     editor::open(app, None);
@@ -70,7 +70,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, _ctx: &egui::Context) {
                                 }
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(words).size(11.5).color(MUTED),
+                                        RichText::new(words).size(11.5).color(MUTED()),
                                     )
                                     .truncate(),
                                 );
@@ -90,7 +90,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, _ctx: &egui::Context) {
                         |ui| {
                             ui.set_min_width(next_w);
                             let text = if !job.enabled {
-                                RichText::new(style::label(icon::POWER, "Off")).color(MUTED)
+                                RichText::new(style::label(icon::POWER, "Off")).color(MUTED())
                             } else if let Some(t) = btu_jobs::next_run(job, &app.state, now) {
                                 RichText::new(style::label(
                                     icon::CLOCK,
@@ -98,7 +98,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, _ctx: &egui::Context) {
                                 ))
                             } else {
                                 RichText::new(style::label(icon::HAND, "When you click Run"))
-                                    .color(MUTED)
+                                    .color(MUTED())
                             };
                             ui.label(text);
                         },
@@ -132,7 +132,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, _ctx: &egui::Context) {
                 egui::Align2::CENTER_CENTER,
                 name,
                 egui::FontId::proportional(12.5),
-                if k == 0 { ACCENT } else { MUTED },
+                if k == 0 { ACCENT() } else { MUTED() },
             );
         }
     }

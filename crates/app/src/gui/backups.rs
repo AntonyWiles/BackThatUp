@@ -107,22 +107,22 @@ impl View {
 /// Health of a destination: colour and a few words.
 pub fn health(look: Option<&Inspect>, checks: &btu_jobs::Checks, reading: bool) -> (Color32, String) {
     let Some(l) = look else {
-        return (MUTED, if reading { "Reading".into() } else { String::new() });
+        return (MUTED(), if reading { "Reading".into() } else { String::new() });
     };
     if !l.reachable {
-        return (RED, "Not reachable".into());
+        return (RED(), "Not reachable".into());
     }
     let all = [&checks.quick, &checks.full, &checks.source];
     if all.iter().any(|c| c.as_ref().is_some_and(|c| !c.ok)) {
-        return (RED, "Check failed".into());
+        return (RED(), "Check failed".into());
     }
     let newest_ok = all.into_iter().flatten().map(|c| c.time).max();
     if let Some(p) = &l.problem {
-        return (AMBER, capital(p));
+        return (AMBER(), capital(p));
     }
     match newest_ok {
-        None => (AMBER, "Never checked".into()),
-        Some(t) => (GREEN, format!("Checked {}", time::ago(t, now_secs()))),
+        None => (AMBER(), "Never checked".into()),
+        Some(t) => (GREEN(), format!("Checked {}", time::ago(t, now_secs()))),
     }
 }
 
@@ -153,7 +153,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         }
     });
     if jobs.is_empty() {
-        ui.label(RichText::new("No jobs").color(MUTED));
+        ui.label(RichText::new("No jobs").color(MUTED()));
         return;
     }
     if app.backups.selected.as_ref().is_none_or(|s| !jobs.iter().any(|j| &j.name == s)) {
@@ -181,13 +181,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 style::dot(ui, color, 5.0);
                                 ui.label(RichText::new(&j.name).family(style::semibold()).size(14.0));
                                 let (kic, kword) = editor::kind_word(j.kind);
-                                style::badge(ui, &style::label(kic, kword), MUTED, style::SURFACE2);
+                                style::badge(ui, &style::label(kic, kword), MUTED(), style::SURFACE2());
                                 if look.as_ref().is_some_and(|l| l.network) {
-                                    style::badge(ui, "Network", MUTED, style::SURFACE2);
+                                    style::badge(ui, "Network", MUTED(), style::SURFACE2());
                                 }
                             });
                             ui.add(
-                                egui::Label::new(RichText::new(shown_path(j)).size(11.5).color(MUTED)).truncate(),
+                                egui::Label::new(RichText::new(shown_path(j)).size(11.5).color(MUTED())).truncate(),
                             );
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&words).size(12.0).color(color));
@@ -200,7 +200,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                         bits.push(human_bytes(s));
                                     }
                                     if !bits.is_empty() {
-                                        ui.label(RichText::new(format!("·  {}", bits.join("  ·  "))).size(12.0).color(MUTED));
+                                        ui.label(RichText::new(format!("·  {}", bits.join("  ·  "))).size(12.0).color(MUTED()));
                                     }
                                 }
                             });
@@ -235,9 +235,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         style::title(ui, icon::DRIVE, &job.name);
                         let (color, words) = health(look.as_ref(), &checks, reading);
-                        style::badge(ui, &words, color, style::SURFACE2);
+                        style::badge(ui, &words, color, style::SURFACE2());
                         if running {
-                            style::badge(ui, &style::label(icon::PLAY, "Running"), ACCENT, style::SURFACE2);
+                            style::badge(ui, &style::label(icon::PLAY, "Running"), ACCENT(), style::SURFACE2());
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if reading {
@@ -259,16 +259,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         };
                         style::caption(ui, "Reachable");
                         if l.reachable {
-                            ui.label(RichText::new(style::label(icon::DONE, if l.network { "Yes · network" } else { "Yes" })).color(GREEN));
+                            ui.label(RichText::new(style::label(icon::DONE, if l.network { "Yes · network" } else { "Yes" })).color(GREEN()));
                         } else {
-                            ui.label(RichText::new(style::label(icon::ERROR, &format!("No · {}", dest::root_of(&job.destination)))).color(RED));
+                            ui.label(RichText::new(style::label(icon::ERROR, &format!("No · {}", dest::root_of(&job.destination)))).color(RED()));
                         }
                         ui.end_row();
                         if let Some((free, total)) = l.space {
                             style::caption(ui, "Free space");
                             ui.horizontal(|ui| {
                                 let used = 1.0 - free as f32 / total.max(1) as f32;
-                                style::bar(ui, 160.0, used, if used > 0.9 { RED } else { ACCENT });
+                                style::bar(ui, 160.0, used, if used > 0.9 { RED() } else { ACCENT() });
                                 ui.label(format!("{} free of {}", human_bytes(free), human_bytes(total)));
                             });
                             ui.end_row();
@@ -277,16 +277,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             style::caption(ui, if f.dir { "Folder" } else { "Backup file" });
                             ui.horizontal(|ui| {
                                 if f.exists {
-                                    ui.label(RichText::new(icon::DONE).color(GREEN));
+                                    ui.label(RichText::new(icon::DONE).color(GREEN()));
                                 } else {
-                                    ui.label(RichText::new(style::label(icon::ERROR, "Missing")).color(RED));
+                                    ui.label(RichText::new(style::label(icon::ERROR, "Missing")).color(RED()));
                                 }
                                 ui.label(f.path.display().to_string());
                                 if let Some(b) = f.bytes {
-                                    ui.label(RichText::new(human_bytes(b)).color(MUTED));
+                                    ui.label(RichText::new(human_bytes(b)).color(MUTED()));
                                 }
                                 if let Some(t) = f.modified {
-                                    ui.label(RichText::new(format!("modified {}", time::format(t))).color(MUTED));
+                                    ui.label(RichText::new(format!("modified {}", time::format(t))).color(MUTED()));
                                 }
                             });
                             ui.end_row();
@@ -314,12 +314,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         }
                         if let Some(p) = &l.problem {
                             style::caption(ui, "Problem");
-                            ui.label(RichText::new(capital(p)).color(if l.reachable { AMBER } else { RED }));
+                            ui.label(RichText::new(capital(p)).color(if l.reachable { AMBER() } else { RED() }));
                             ui.end_row();
                         }
                         style::caption(ui, "Looked");
                         ui.label(
-                            RichText::new(format!("{} · {} ms", time::ago(l.at, now), l.took_ms)).color(MUTED),
+                            RichText::new(format!("{} · {} ms", time::ago(l.at, now), l.took_ms)).color(MUTED()),
                         );
                         ui.end_row();
                     });
@@ -364,17 +364,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     let items = look.as_ref().map(|l| l.items.clone()).unwrap_or_default();
                     ui.horizontal(|ui| {
                         style::title(ui, icon::HISTORY, version_title(job.kind));
-                        style::badge(ui, &items.len().to_string(), MUTED, style::SURFACE2);
+                        style::badge(ui, &items.len().to_string(), MUTED(), style::SURFACE2());
                         if !job.retention.is_empty() {
                             style::badge(
                                 ui,
                                 &style::label(icon::TIMER, &format!("Keep {}", job.retention.policy().describe())),
-                                MUTED,
-                                style::SURFACE2,
+                                MUTED(),
+                                style::SURFACE2(),
                             );
                         }
                         if let Some(o) = look.as_ref().map(|l| l.others).filter(|&o| o > 0) {
-                            style::badge(ui, &format!("{o} of other jobs"), MUTED, style::SURFACE2);
+                            style::badge(ui, &format!("{o} of other jobs"), MUTED(), style::SURFACE2());
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let n = app.backups.picked.len();
@@ -406,7 +406,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     });
                     ui.add_space(4.0);
                     if items.is_empty() {
-                        ui.label(RichText::new(if reading && look.is_none() { "Reading" } else { "None" }).color(MUTED));
+                        ui.label(RichText::new(if reading && look.is_none() { "Reading" } else { "None" }).color(MUTED()));
                         return;
                     }
                     let newest = items.last().map(|i| i.id.clone());
@@ -416,7 +416,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         .spacing([14.0, 4.0])
                         .show(ui, |ui| {
                             for h in ["", "", "Date", "", "Type", "Data", "Added", "Holds", ""] {
-                                ui.label(RichText::new(h).size(11.5).family(style::semibold()).color(MUTED));
+                                ui.label(RichText::new(h).size(11.5).family(style::semibold()).color(MUTED()));
                             }
                             ui.end_row();
                             for it in items.iter().rev() {
@@ -429,21 +429,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                     }
                                     app.backups.confirm = false;
                                 }
-                                ui.label(RichText::new(short_id(it)).monospace().size(11.5).color(MUTED));
+                                ui.label(RichText::new(short_id(it)).monospace().size(11.5).color(MUTED()));
                                 ui.label(time::format(it.time));
-                                ui.label(RichText::new(time::ago(it.time, now)).color(MUTED));
+                                ui.label(RichText::new(time::ago(it.time, now)).color(MUTED()));
                                 ui.horizontal(|ui| {
-                                    let fg = if it.kind == ItemKind::Full { ACCENT } else { MUTED };
-                                    style::badge(ui, it.kind.word(), fg, style::SURFACE2);
+                                    let fg = if it.kind == ItemKind::Full { ACCENT() } else { MUTED() };
+                                    style::badge(ui, it.kind.word(), fg, style::SURFACE2());
                                     if newest.as_ref() == Some(&it.id) {
-                                        style::badge(ui, "Newest", GREEN, style::SURFACE2);
+                                        style::badge(ui, "Newest", GREEN(), style::SURFACE2());
                                     }
                                 });
                                 ui.label(it.data.map(human_bytes).unwrap_or_default());
                                 ui.label(it.added.map(|b| format!("+{}", human_bytes(b))).unwrap_or_default());
-                                ui.label(RichText::new(&it.holds).color(MUTED));
+                                ui.label(RichText::new(&it.holds).color(MUTED()));
                                 if it.errors > 0 {
-                                    style::badge(ui, &format!("{} unreadable", it.errors), AMBER, style::SURFACE2);
+                                    style::badge(ui, &format!("{} unreadable", it.errors), AMBER(), style::SURFACE2());
                                 } else {
                                     ui.label("");
                                 }
@@ -466,18 +466,18 @@ fn check_row(ui: &mut egui::Ui, word: &str, rec: Option<&CheckRecord>, now: u64)
     style::caption(ui, word);
     match rec {
         None => {
-            ui.label(RichText::new("Never").color(AMBER));
+            ui.label(RichText::new("Never").color(AMBER()));
             ui.label("");
             ui.label("");
         }
         Some(r) => {
             if r.ok {
-                ui.label(RichText::new(style::label(icon::DONE, "OK")).color(GREEN));
+                ui.label(RichText::new(style::label(icon::DONE, "OK")).color(GREEN()));
             } else {
-                ui.label(RichText::new(style::label(icon::ERROR, "Failed")).color(RED));
+                ui.label(RichText::new(style::label(icon::ERROR, "Failed")).color(RED()));
             }
             ui.label(format!("{} · {}", time::format(r.time), time::ago(r.time, now)));
-            ui.add(egui::Label::new(RichText::new(&r.summary).color(MUTED)).truncate());
+            ui.add(egui::Label::new(RichText::new(&r.summary).color(MUTED())).truncate());
         }
     }
     ui.end_row();

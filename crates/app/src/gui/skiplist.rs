@@ -67,11 +67,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 icon::LIBRARY,
                 &format!("Used by {users} of {} jobs", app.cfg.jobs.len()),
             ),
-            MUTED,
-            style::SURFACE2,
+            MUTED(),
+            style::SURFACE2(),
         );
         if let Some(e) = &app.shared.error {
-            ui.colored_label(style::RED, style::label(icon::WARNING, e));
+            ui.colored_label(style::RED(), style::label(icon::WARNING, e));
         } else if app.shared.current().as_ref() == Some(&app.shared.base) {
             style::badge(
                 ui,

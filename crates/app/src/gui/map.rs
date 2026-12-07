@@ -212,7 +212,7 @@ fn text(p: &egui::Painter, r: Rect, right: bool, s: &str, color: Color32) {
 /// A bar showing `part` of `whole`, split by category.
 fn size_bar(p: &egui::Painter, r: Rect, by_category: [u64; 4], part: u64, whole: u64) {
     let r = r.shrink2(vec2(6.0, 4.0));
-    p.rect_filled(r, 2.0, Color32::from_gray(70));
+    p.rect_filled(r, 2.0, style::SURFACE2());
     if whole == 0 || part == 0 {
         return;
     }
@@ -308,7 +308,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 super::busy_marker(ui);
                 ui.label(RichText::new(&t.title).size(15.0));
-                ui.label(RichText::new(t.status.lock().expect("status lock").clone()).color(MUTED));
+                ui.label(RichText::new(t.status.lock().expect("status lock").clone()).color(MUTED()));
             });
         } else {
             let drives: Vec<_> = app
@@ -331,9 +331,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             style::card(ui, |ui| {
                                 ui.set_width(w - 22.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(icon::DRIVE).size(18.0).color(style::ACCENT));
+                                    ui.label(RichText::new(icon::DRIVE).size(18.0).color(style::ACCENT()));
                                     ui.label(RichText::new(&d.root).family(style::semibold()).size(15.0));
-                                    ui.label(RichText::new(super::drive_words(d)).color(MUTED));
+                                    ui.label(RichText::new(super::drive_words(d)).color(MUTED()));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if style::primary(ui, !busy, icon::SEARCH, "Scan").clicked() {
                                             app.map.root_path = d.root.clone();
@@ -342,7 +342,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                     });
                                 });
                                 ui.add_space(4.0);
-                                style::bar(ui, ui.available_width(), used, if used > 0.9 { style::RED } else { style::ACCENT });
+                                style::bar(ui, ui.available_width(), used, if used > 0.9 { style::RED() } else { style::ACCENT() });
                                 ui.label(
                                     RichText::new(format!(
                                         "{} used · {} free of {}",
@@ -351,7 +351,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                         human_bytes(*total)
                                     ))
                                     .size(11.5)
-                                    .color(MUTED),
+                                    .color(MUTED()),
                                 );
                             });
                         });
@@ -371,7 +371,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         for c in Category::ALL {
             super::dot(ui, color(c), 5.0);
             ui.label(cat_name(c));
-            ui.label(RichText::new(human_bytes(t[c.index()])).color(MUTED));
+            ui.label(RichText::new(human_bytes(t[c.index()])).color(MUTED()));
             ui.add_space(14.0);
         }
     });
@@ -503,9 +503,9 @@ fn all_files(view: &mut View, ui: &mut egui::Ui, free: Option<(u64, u64)>) {
                 p.add(egui::Shape::convex_polygon(pts, fg, Stroke::NONE));
             }
             let (ic, ic_color) = if node.dir {
-                (icon::FOLDER, AMBER)
+                (icon::FOLDER, AMBER())
             } else {
-                (icon::FILE, MUTED)
+                (icon::FILE, MUTED())
             };
             p.text(
                 pos2(x0 + 16.0, r.center().y),
@@ -529,7 +529,7 @@ fn all_files(view: &mut View, ui: &mut egui::Ui, free: Option<(u64, u64)>) {
                 node.name.clone()
             };
             let label_r = Rect::from_x_y_ranges((x0 + 36.0)..=name_r.right(), r.y_range());
-            let name_color = if node.lumped { MUTED } else { fg };
+            let name_color = if node.lumped { MUTED() } else { fg };
             text(p, label_r.translate(vec2(-6.0, 0.0)), false, &label, name_color);
 
             size_bar(p, cell(r, c.bar), node.by_category, node.bytes, row.parent_bytes);
@@ -616,7 +616,7 @@ fn largest(view: &View, ui: &mut egui::Ui) {
                     Align2::LEFT_CENTER,
                     icon::FILE,
                     FontId::proportional(13.0),
-                    MUTED,
+                    MUTED(),
                 );
                 text(p, c[0].translate(vec2(22.0, 0.0)).intersect(c[0]), false, &f.path, fg);
                 text(p, c[1], true, &human_bytes(f.bytes), fg);

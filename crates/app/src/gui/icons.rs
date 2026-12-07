@@ -122,7 +122,7 @@ impl Icons {
             let (g, c) = if dir {
                 (icon::FOLDER, Color32::from_rgb(240, 196, 80))
             } else {
-                (icon::FILE, style::MUTED)
+                (icon::FILE, style::MUTED())
             };
             painter.text(
                 rect.center(),

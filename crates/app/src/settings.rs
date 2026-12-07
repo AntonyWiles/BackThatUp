@@ -27,6 +27,8 @@ pub struct Settings {
     /// The tabs and panes open when the window was last closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<Session>,
+    /// Light colours instead of dark.
+    pub light: bool,
 }
 
 /// Open tabs, to reopen them next time.
@@ -134,6 +136,7 @@ impl Default for Settings {
             pins: Vec::new(),
             explorer: ExplorerPrefs::default(),
             session: None,
+            light: false,
         }
     }
 }

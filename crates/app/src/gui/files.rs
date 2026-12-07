@@ -10,7 +10,7 @@ use btu_jobs::selection::{Check, Selection, norm};
 use btu_scan::{drives, human_bytes};
 use egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 
-use super::style::{self, ACCENT, MUTED, icon};
+use super::style::{self, ACCENT, AMBER, MUTED, icon};
 
 /// One folder's contents, as read from disk.
 struct Listing {
@@ -370,21 +370,21 @@ impl Tree {
                             }
                         }
                         let (ic, color) = match row {
-                            Row::Drive(..) => (icon::DRIVE, MUTED),
-                            Row::Root(_) => (icon::FOLDER, AMBER),
-                            Row::File(..) => (icon::FILE, MUTED),
-                            _ => (icon::FOLDER, if state == Check::Off { MUTED } else { AMBER }),
+                            Row::Drive(..) => (icon::DRIVE, MUTED()),
+                            Row::Root(_) => (icon::FOLDER, AMBER()),
+                            Row::File(..) => (icon::FILE, MUTED()),
+                            _ => (icon::FOLDER, if state == Check::Off { MUTED() } else { AMBER() }),
                         };
                         ui.label(RichText::new(ic).color(color));
                         let text = match state {
-                            Check::Off if exclusions => label.color(MUTED).strikethrough(),
+                            Check::Off if exclusions => label.color(MUTED()).strikethrough(),
                             Check::Off => label.color(ui.visuals().weak_text_color()),
                             _ => label,
                         };
                         let text = if is_dir
                             && self.selected.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(path))
                         {
-                            text.color(Color32::WHITE).background_color(style::ACCENT_BG)
+                            text.color(style::ON_TINT()).background_color(style::ACCENT_BG())
                         } else {
                             text
                         };
@@ -481,9 +481,6 @@ pub(super) fn arrow(ui: &mut egui::Ui, open: bool) -> egui::Response {
     resp
 }
 
-/// Colour for folders and "left out" notes.
-pub const AMBER: Color32 = style::AMBER;
-
 /// How a tick box looks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
@@ -506,13 +503,13 @@ pub fn tick_box(ui: &mut egui::Ui, m: Mark, interactive: bool) -> egui::Response
             p.rect(
                 b,
                 4,
-                style::FIELD,
+                style::FIELD(),
                 Stroke::new(1.5, if hover { Color32::WHITE } else { Color32::from_gray(110) }),
                 egui::StrokeKind::Inside,
             );
         }
         Mark::On | Mark::Partial => {
-            let fill = if hover { Color32::from_rgb(110, 165, 255) } else { ACCENT };
+            let fill = if hover { Color32::from_rgb(110, 165, 255) } else { ACCENT() };
             p.rect_filled(b, 4, fill);
             let st = Stroke::new(2.0, Color32::WHITE);
             let at = |x: f32, y: f32| egui::pos2(b.left() + b.width() * x, b.top() + b.height() * y);
@@ -544,13 +541,13 @@ pub fn excl_box(ui: &mut egui::Ui, c: Check, interactive: bool) -> egui::Respons
             p.rect(
                 b,
                 4,
-                style::FIELD,
-                Stroke::new(1.5, if hover { style::RED } else { Color32::from_gray(110) }),
+                style::FIELD(),
+                Stroke::new(1.5, if hover { style::RED() } else { Color32::from_gray(110) }),
                 egui::StrokeKind::Inside,
             );
         }
         Check::Off | Check::Partial => {
-            let fill = if hover { Color32::from_rgb(250, 120, 110) } else { style::RED };
+            let fill = if hover { Color32::from_rgb(250, 120, 110) } else { style::RED() };
             p.rect_filled(b, 4, fill);
             if c == Check::Off {
                 p.line_segment([at(0.3, 0.3), at(0.7, 0.7)], st);

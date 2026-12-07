@@ -217,7 +217,7 @@ pub fn show(ui: &mut egui::Ui, e: &mut Edit, x: Extras, now: u64) {
     let sched = match e.build() {
         Ok(s) => s,
         Err(err) => {
-            ui.colored_label(style::RED, style::label(icon::WARNING, &err));
+            ui.colored_label(style::RED(), style::label(icon::WARNING, &err));
             return;
         }
     };
@@ -230,7 +230,7 @@ pub fn show(ui: &mut egui::Ui, e: &mut Edit, x: Extras, now: u64) {
             style::title(ui, icon::CLOCK, "Coming up");
             if let Some(next) = sched.next_run(x.last, now, *x.catch_up) {
                 ui.add_space(12.0);
-                style::badge(ui, &next_words(next, now), Color32::WHITE, style::ACCENT_BG);
+                style::badge(ui, &next_words(next, now), style::ON_TINT(), style::ACCENT_BG());
             }
         });
         ui.add_space(4.0);
@@ -247,7 +247,7 @@ fn row(ui: &mut egui::Ui, name: &str, add: impl FnOnce(&mut egui::Ui)) {
             egui::Align2::LEFT_CENTER,
             name,
             egui::FontId::proportional(14.0),
-            MUTED,
+            MUTED(),
         );
         add(ui);
     });
@@ -305,7 +305,7 @@ fn repeat(ui: &mut egui::Ui, e: &mut Edit) {
         if e.window_on {
             ui.add_space(6.0);
             style::time(ui, "win_from", &mut e.from);
-            ui.label(RichText::new(icon::FORWARD).color(MUTED));
+            ui.label(RichText::new(icon::FORWARD).color(MUTED()));
             style::time(ui, "win_until", &mut e.until);
         }
     });
@@ -316,7 +316,7 @@ fn times(ui: &mut egui::Ui, times: &mut Vec<u32>) {
     let n = times.len();
     for (i, t) in times.iter_mut().enumerate() {
         egui::Frame::new()
-            .stroke(Stroke::new(1.0, BORDER))
+            .stroke(Stroke::new(1.0, BORDER()))
             .corner_radius(8)
             .inner_margin(egui::Margin::symmetric(3, 2))
             .show(ui, |ui| {
@@ -347,9 +347,9 @@ fn month_days(ui: &mut egui::Ui, days: &mut Vec<u8>) {
         let mut toggle = |ui: &mut egui::Ui, d: u8, text: &str, w: f32| {
             let on = days.contains(&d);
             let b = egui::Button::new(
-                RichText::new(text).color(if on { Color32::WHITE } else { MUTED }),
+                RichText::new(text).color(if on { Color32::WHITE } else { MUTED() }),
             )
-            .fill(if on { ACCENT } else { SURFACE2 })
+            .fill(if on { ACCENT() } else { SURFACE2() })
             .corner_radius(6)
             .min_size(Vec2::new(w, 30.0));
             if ui.add(b).clicked() {
@@ -393,7 +393,7 @@ fn week(ui: &mut egui::Ui, s: &Schedule, now: u64) {
                 egui::Align2::CENTER_CENTER,
                 format!("{h:02}"),
                 egui::FontId::proportional(11.0),
-                MUTED,
+                MUTED(),
             );
         }
     });
@@ -412,7 +412,7 @@ fn week(ui: &mut egui::Ui, s: &Schedule, now: u64) {
                 egui::Align2::LEFT_CENTER,
                 name,
                 egui::FontId::proportional(13.5),
-                if runs.is_empty() { MUTED } else { style::TEXT },
+                if runs.is_empty() { MUTED() } else { style::TEXT() },
             );
             timeline(ui, &runs, start, 86_400, w, 22.0, Some(now));
         });
@@ -431,7 +431,7 @@ pub fn timeline(
 ) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(r, 5, FIELD);
+    p.rect_filled(r, 5, FIELD());
     // Light lines every 6 hours (each day when the span is longer).
     let step = if span > 86_400 { 86_400 } else { 6 * 3600 };
     let mut t = step;
@@ -439,7 +439,7 @@ pub fn timeline(
         let x = r.left() + w * t as f32 / span as f32;
         p.line_segment(
             [egui::pos2(x, r.top() + 3.0), egui::pos2(x, r.bottom() - 3.0)],
-            Stroke::new(1.0, BORDER),
+            Stroke::new(1.0, BORDER()),
         );
         t += step;
     }
@@ -452,7 +452,7 @@ pub fn timeline(
             egui::pos2(x - 1.5, r.top() + 3.0),
             egui::pos2(x + 1.5, r.bottom() - 3.0),
         );
-        p.rect_filled(tick, 1, ACCENT);
+        p.rect_filled(tick, 1, ACCENT());
     }
     if let Some(n) = now
         && n >= start
@@ -461,7 +461,7 @@ pub fn timeline(
         let x = r.left() + w * (n - start) as f32 / span as f32;
         p.line_segment(
             [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
-            Stroke::new(1.5, style::AMBER),
+            Stroke::new(1.5, style::AMBER()),
         );
     }
     resp

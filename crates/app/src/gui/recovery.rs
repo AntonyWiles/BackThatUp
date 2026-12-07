@@ -114,7 +114,7 @@ pub fn nav(app: &mut App, ui: &mut egui::Ui) {
         .resizable(false)
         .frame(
             egui::Frame::new()
-                .fill(style::NAV)
+                .fill(style::NAV())
                 .inner_margin(Margin::symmetric(10, 12)),
         )
         .show(ui, |ui| {
@@ -168,7 +168,7 @@ pub fn nav(app: &mut App, ui: &mut egui::Ui) {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ui.ctx(), |ui| {
                 if busy {
-                    ui.colored_label(AMBER, style::label(icon::WARNING, "A restore is running"));
+                    ui.colored_label(AMBER(), style::label(icon::WARNING, "A restore is running"));
                     ui.add_space(6.0);
                 }
                 ui.horizontal(|ui| {
@@ -214,7 +214,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     .striped(true)
                     .show(ui, |ui| {
                         for h in ["Drive", "Label", "File system", "Size", "Free"] {
-                            ui.label(RichText::new(h).color(MUTED));
+                            ui.label(RichText::new(h).color(MUTED()));
                         }
                         ui.end_row();
                         for d in &app.drives {

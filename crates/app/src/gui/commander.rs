@@ -401,7 +401,7 @@ pub fn look(cfg: &Config, state: &State, cov: &Coverage, hits: &[Hit], e: &Entry
     let last = best.filter(|&b| in_run(b)).and_then(last_ok).map(|r| r.finished);
     let quiet = |word: &str| Look {
         status,
-        color: MUTED,
+        color: MUTED(),
         word: word.into(),
         attention: false,
         last,
@@ -423,7 +423,7 @@ pub fn look(cfg: &Config, state: &State, cov: &Coverage, hits: &[Hit], e: &Entry
         Status::Backed | Status::Partly => {}
     }
     let base = if status == Status::Backed { "Backed up" } else { "Partly backed up" };
-    let ok_color = if status == Status::Backed { GREEN } else { ACCENT };
+    let ok_color = if status == Status::Backed { GREEN() } else { ACCENT() };
     let flag = |color: Color32, word: String| Look {
         status,
         color,
@@ -437,21 +437,21 @@ pub fn look(cfg: &Config, state: &State, cov: &Coverage, hits: &[Hit], e: &Entry
     let Some(b) = best else { return quiet(base) };
     let job = &cfg.jobs[b];
     let Some(ok) = last_ok(b) else {
-        return flag(AMBER, "Not backed up yet (job never ran)".into());
+        return flag(AMBER(), "Not backed up yet (job never ran)".into());
     };
     if !in_run(b) {
-        return flag(AMBER, "Not backed up yet (added after the last run)".into());
+        return flag(AMBER(), "Not backed up yet (added after the last run)".into());
     }
     // A file written after the run started may not be in it.
     if !e.dir && e.modified > ok.started {
-        return flag(AMBER, "Changed since last backup".into());
+        return flag(AMBER(), "Changed since last backup".into());
     }
     let (hc, ht) = job_health(job, state, now);
-    if hc == RED {
-        return flag(RED, format!("{base}, but {ht}"));
+    if hc == RED() {
+        return flag(RED(), format!("{base}, but {ht}"));
     }
-    if hc == AMBER {
-        return flag(AMBER, format!("{base} ({ht})"));
+    if hc == AMBER() {
+        return flag(AMBER(), format!("{base} ({ht})"));
     }
     Look {
         status,
@@ -468,7 +468,7 @@ pub fn look(cfg: &Config, state: &State, cov: &Coverage, hits: &[Hit], e: &Entry
 impl Look {
     /// A folder with a file written since its last backup started.
     fn mark_changed(&mut self, file: String) {
-        self.color = AMBER;
+        self.color = AMBER();
         self.word = "Changed since last backup".into();
         self.attention = true;
         self.changed = Some(file);
@@ -906,10 +906,10 @@ fn paint_mark(p: &egui::Painter, c: egui::Pos2, l: &Look) {
             p.circle_filled(c, 2.6, l.color);
         }
         Status::Excluded => {
-            p.circle_stroke(c, 5.0, egui::Stroke::new(1.4, MUTED));
+            p.circle_stroke(c, 5.0, egui::Stroke::new(1.4, MUTED()));
             p.line_segment(
                 [c + egui::vec2(-3.4, 3.4), c + egui::vec2(3.4, -3.4)],
-                egui::Stroke::new(1.4, MUTED),
+                egui::Stroke::new(1.4, MUTED()),
             );
         }
         Status::Off | Status::None => {
@@ -954,9 +954,9 @@ fn job_color(i: usize) -> Color32 {
 
 fn cover_color(c: Cover) -> Color32 {
     match c {
-        Cover::Whole => GREEN,
-        Cover::Part => ACCENT,
-        _ => MUTED,
+        Cover::Whole => GREEN(),
+        Cover::Part => ACCENT(),
+        _ => MUTED(),
     }
 }
 
@@ -1032,7 +1032,7 @@ fn chip(ui: &mut egui::Ui, app: &App, i: usize, kind: ChipKind) -> egui::Respons
         ChipKind::Starts => t.color(Color32::from_gray(18)).background_color(c).strong(),
         ChipKind::Backs => t.color(c).background_color(c.gamma_multiply(0.2)),
         ChipKind::Part => t.color(c.gamma_multiply(0.75)),
-        ChipKind::Excluded => t.color(MUTED).strikethrough(),
+        ChipKind::Excluded => t.color(MUTED()).strikethrough(),
     };
     ui.add(egui::Label::new(t).selectable(false))
 }
@@ -1054,7 +1054,7 @@ fn job_chips(ui: &mut egui::Ui, app: &App, hits: &[Hit], path: &str) {
 /// A job's name in its colour, for the details pane.
 fn job_name(ui: &mut egui::Ui, app: &App, j: &Job) {
     let i = app.cfg.jobs.iter().position(|x| x.name == j.name).unwrap_or(0);
-    let c = if j.enabled { job_color(i) } else { MUTED };
+    let c = if j.enabled { job_color(i) } else { MUTED() };
     let (r, _) = ui.allocate_exact_size(egui::vec2(4.0, 14.0), Sense::hover());
     ui.painter().rect_filled(r, 1.0, c);
     if j.kind == Kind::Partition {
@@ -1358,7 +1358,7 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                 v.path_edit_for = None;
             }
         }
-        ui.label(RichText::new(icon::SEARCH).color(MUTED));
+        ui.label(RichText::new(icon::SEARCH).color(MUTED()));
         ui.add(
             egui::TextEdit::singleline(&mut v.filter)
                 .desired_width(130.0),
@@ -1390,7 +1390,7 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
     // View options, legend and a count of what is shown.
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new("Show").color(MUTED));
+        ui.label(RichText::new("Show").color(MUTED()));
         for (s, text) in [
             (Show::All, "Everything"),
             (Show::NotBacked, "Not backed up"),
@@ -1415,12 +1415,12 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         sizes::controls(ui, v.folder.as_deref());
         ui.separator();
         for (st, color, text) in [
-            (Status::Backed, GREEN, "Backed up"),
-            (Status::Partly, ACCENT, "Partly"),
-            (Status::Backed, AMBER, "Needs a look"),
-            (Status::Backed, RED, "Job failed"),
-            (Status::Excluded, MUTED, "Excluded"),
-            (Status::None, MUTED, "Not backed up"),
+            (Status::Backed, GREEN(), "Backed up"),
+            (Status::Partly, ACCENT(), "Partly"),
+            (Status::Backed, AMBER(), "Needs a look"),
+            (Status::Backed, RED(), "Job failed"),
+            (Status::Excluded, MUTED(), "Excluded"),
+            (Status::None, MUTED(), "Not backed up"),
         ] {
             mark(
                 ui,
@@ -1435,7 +1435,7 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                     changed: None,
                 },
             );
-            let t = RichText::new(text).size(11.5).color(MUTED);
+            let t = RichText::new(text).size(11.5).color(MUTED());
             if st == Status::Excluded {
                 // Under the label, so the stripes sit behind the text.
                 let under = ui.painter().add(egui::Shape::Noop);
@@ -1465,7 +1465,7 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
             if attention > 0 { format!(", {attention} need a look") } else { String::new() }
         ))
         .size(11.5)
-        .color(MUTED),
+        .color(MUTED()),
     );
     ui.add_space(2.0);
 
@@ -1485,7 +1485,7 @@ fn draw(v: &mut View, app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
 
     // The list.
     if let Some(e) = err {
-        ui.colored_label(RED, format!("Can't open this folder: {e}"));
+        ui.colored_label(RED(), format!("Can't open this folder: {e}"));
     }
     list(v, app, &rows, ui, acts, now);
 }
@@ -1615,9 +1615,9 @@ fn size_cell(ui: &mut egui::Ui, w: f32, h: f32, r: &Row, of: Option<u64>, drive:
         && let Some(f) = sizes::share(b, of)
     {
         let bar = egui::Rect::from_min_size(rect.left_top() + egui::vec2(0.0, 3.0), egui::vec2((rect.width() - 4.0) * f, rect.height() - 6.0));
-        p.rect_filled(bar, 3, ACCENT.gamma_multiply(0.28));
+        p.rect_filled(bar, 3, ACCENT().gamma_multiply(0.28));
     }
-    let c = if r.e.dir && !drive { sizes::color(b) } else { MUTED };
+    let c = if r.e.dir && !drive { sizes::color(b) } else { MUTED() };
     p.text(
         rect.right_center() - egui::vec2(8.0, 0.0),
         egui::Align2::RIGHT_CENTER,
@@ -1704,7 +1704,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                     ui.painter().vline(
                         x,
                         r.rect.y_range(),
-                        egui::Stroke::new(1.0, if lit { ACCENT } else { MUTED.gamma_multiply(0.35) }),
+                        egui::Stroke::new(1.0, if lit { ACCENT() } else { MUTED().gamma_multiply(0.35) }),
                     );
                     if h.double_clicked() {
                         v.col_w[*c] = COL_W[*c];
@@ -1732,7 +1732,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
             ui.separator();
             if rows.is_empty() {
                 ui.add_space(12.0);
-                ui.label(RichText::new("Nothing to show here.").color(MUTED));
+                ui.label(RichText::new("Nothing to show here.").color(MUTED()));
             }
             let cov = v.cov.as_ref().map(|c| &c.1);
             let mut clicked: Option<(String, egui::Modifiers)> = None;
@@ -1768,7 +1768,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                 let band = egui::Rect::from_min_size(rect.min, egui::vec2(fixed + name_w, row_h));
                                 let out = r.look.status == Status::Excluded;
                                 if sel {
-                                    ui.painter().rect_filled(band, 4, ACCENT_BG);
+                                    ui.painter().rect_filled(band, 4, ACCENT_BG());
                                 } else if out {
                                     ui.painter().add(hatch(band));
                                 }
@@ -1786,13 +1786,13 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                     } else {
                                         icon::FILE
                                     })
-                                    .color(dim(if drive { ACCENT } else if r.e.dir { AMBER } else { MUTED })),
+                                    .color(dim(if drive { ACCENT() } else if r.e.dir { AMBER() } else { MUTED() })),
                                 );
                                 let mut name = RichText::new(&r.e.name);
                                 if sel {
-                                    name = name.color(Color32::WHITE);
+                                    name = name.color(style::ON_TINT());
                                 } else if !matches!(r.look.status, Status::Backed | Status::Partly) {
-                                    name = name.color(dim(MUTED));
+                                    name = name.color(dim(MUTED()));
                                 }
                                 if out {
                                     name = name.strikethrough();
@@ -1807,7 +1807,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                 size_cell(ui, cw[COL_SIZE], row_h, r, folder_bytes, drive, &dim);
                                 if v.show_dates {
                                     let m = if r.e.modified == 0 { String::new() } else { time::format(r.e.modified) };
-                                    cell(ui, cw[COL_MODIFIED], row_h, egui::Label::new(RichText::new(m).color(dim(MUTED))).truncate());
+                                    cell(ui, cw[COL_MODIFIED], row_h, egui::Label::new(RichText::new(m).color(dim(MUTED()))).truncate());
                                 }
                                 cell(
                                     ui,
@@ -1818,7 +1818,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                 );
                                 cell_ui(ui, cw[COL_JOBS], row_h, |ui| job_chips(ui, app, &r.hits, &r.e.full));
                                 let last = r.look.last.map(|t| time::ago(t, now)).unwrap_or_default();
-                                cell(ui, cw[COL_LAST], row_h, egui::Label::new(RichText::new(last).size(11.5).color(MUTED)).truncate());
+                                cell(ui, cw[COL_LAST], row_h, egui::Label::new(RichText::new(last).size(11.5).color(MUTED())).truncate());
                                 let dests: Vec<String> = r
                                     .look
                                     .jobs
@@ -1836,7 +1836,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                     ui,
                                     cw[COL_DEST],
                                     row_h,
-                                    egui::Label::new(RichText::new(dests.join(", ")).size(11.5).color(MUTED))
+                                    egui::Label::new(RichText::new(dests.join(", ")).size(11.5).color(MUTED()))
                                         .truncate(),
                                 );
                                 nr
@@ -1895,14 +1895,14 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
         let bytes: u64 = picked.iter().filter(|r| !r.e.dir).map(|r| r.e.size).sum();
         let count = |s: &[Status]| picked.iter().filter(|r| s.contains(&r.look.status)).count();
         ui.label(format!("{} in files", human_bytes(bytes)));
-        ui.label(RichText::new(format!("{} backed up", count(&[Status::Backed]))).color(GREEN));
-        ui.label(RichText::new(format!("{} partly backed up", count(&[Status::Partly]))).color(ACCENT));
+        ui.label(RichText::new(format!("{} backed up", count(&[Status::Backed]))).color(GREEN()));
+        ui.label(RichText::new(format!("{} partly backed up", count(&[Status::Partly]))).color(ACCENT()));
         ui.label(
             RichText::new(format!(
                 "{} not backed up or excluded",
                 count(&[Status::None, Status::Off, Status::Excluded])
             ))
-            .color(MUTED),
+            .color(MUTED()),
         );
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
@@ -1942,25 +1942,25 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
         .map(|r| r.look.clone())
         .unwrap_or_else(|| look(&app.cfg, &app.state, cov, &hits, &e, now));
     ui.horizontal(|ui| {
-        ui.label(RichText::new(if e.dir { icon::FOLDER } else { icon::FILE }).size(17.0).color(AMBER));
+        ui.label(RichText::new(if e.dir { icon::FOLDER } else { icon::FILE }).size(17.0).color(AMBER()));
         ui.add(egui::Label::new(RichText::new(&e.name).family(style::semibold()).size(14.5)).truncate());
     });
-    ui.add(egui::Label::new(RichText::new(&e.full).size(11.5).color(MUTED)).wrap());
+    ui.add(egui::Label::new(RichText::new(&e.full).size(11.5).color(MUTED())).wrap());
     if !e.dir {
         ui.label(
             RichText::new(format!("{}, modified {}", human_bytes(e.size), time::format(e.modified)))
                 .size(11.5)
-                .color(MUTED),
+                .color(MUTED()),
         );
     } else {
         ui.horizontal_wrapped(|ui| {
             match sizes::get(&e.full) {
                 Some(s) => {
                     ui.label(RichText::new(human_bytes(s.bytes)).family(style::semibold()).color(sizes::color(s.bytes)));
-                    ui.label(RichText::new(sizes::detail(&s)).size(11.5).color(MUTED));
+                    ui.label(RichText::new(sizes::detail(&s)).size(11.5).color(MUTED()));
                 }
                 None => {
-                    ui.label(RichText::new("Size not scanned").size(11.5).color(MUTED));
+                    ui.label(RichText::new("Size not scanned").size(11.5).color(MUTED()));
                 }
             }
             let again = sizes::get(&e.full).is_some();
@@ -2012,11 +2012,11 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
     });
     ui.add_space(8.0);
     if hits.is_empty() {
-        ui.label(RichText::new("Not in any job").color(MUTED));
+        ui.label(RichText::new("Not in any job").color(MUTED()));
         let addable: Vec<&Job> = app.cfg.jobs.iter().filter(|j| !j.kind.one_source()).collect();
         if !addable.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Add it to:").color(MUTED));
+                ui.label(RichText::new("Add it to:").color(MUTED()));
                 for j in addable {
                     if ui.button(&j.name).clicked() {
                         acts.push(Act::AddTo(j.name.clone(), paths.clone()));
@@ -2090,7 +2090,7 @@ fn jobs_summary(app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>, now: u64) {
         style::title(ui, icon::LIBRARY, "Jobs");
     }
     if app.cfg.jobs.is_empty() {
-        ui.label(RichText::new("No jobs").color(MUTED));
+        ui.label(RichText::new("No jobs").color(MUTED()));
     }
     for j in others {
         let (c, t) = job_health(j, &app.state, now);
@@ -2102,7 +2102,7 @@ fn jobs_summary(app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>, now: u64) {
         ui.label(
             RichText::new(format!("{}  \u{2192}  {}", j.sources.join(", "), j.destination))
                 .size(11.0)
-                .color(MUTED),
+                .color(MUTED()),
         );
         ui.add_space(4.0);
     }
@@ -2189,7 +2189,7 @@ fn partition_card(
                     .collect()
             })
             .unwrap_or_default();
-        let key = |t: &str| RichText::new(t).size(11.5).color(MUTED);
+        let key = |t: &str| RichText::new(t).size(11.5).color(MUTED());
         let val = |t: String| RichText::new(t).size(11.5);
         egui::Grid::new(("cmd_part", &j.name))
             .num_columns(2)
@@ -2233,7 +2233,7 @@ fn partition_card(
                         }
                         if let Some(p) = &l.problem {
                             ui.label(key("Destination"));
-                            let c = if l.reachable { AMBER } else { RED };
+                            let c = if l.reachable { AMBER() } else { RED() };
                             ui.add(egui::Label::new(RichText::new(p).size(11.5).color(c)).wrap());
                             ui.end_row();
                         }
@@ -2629,7 +2629,7 @@ mod tests {
         st.last_ok.insert("docs".into(), rec(1000, 1100, true));
         st.last.insert("docs".into(), rec(1000, 1100, true));
         let l = look(&cfg, &st, &cov, &hits, &e, now);
-        assert_eq!((l.color, l.word.as_str(), l.last), (GREEN, "Backed up", Some(1100)));
+        assert_eq!((l.color, l.word.as_str(), l.last), (GREEN(), "Backed up", Some(1100)));
 
         // Written after the run started.
         let e2 = entry("C:\\Docs\\a.txt", false, 1050);
@@ -2637,7 +2637,7 @@ mod tests {
 
         st.last.insert("docs".into(), rec(2000, 2100, false));
         let l = look(&cfg, &st, &cov, &hits, &e, now);
-        assert_eq!(l.color, RED);
+        assert_eq!(l.color, RED());
         assert!(l.attention);
 
         // A run that only took another folder says nothing about this one.
@@ -2661,7 +2661,7 @@ mod tests {
             hits: Vec::new(),
             look: Look {
                 status: Status::None,
-                color: MUTED,
+                color: MUTED(),
                 word: String::new(),
                 attention: false,
                 last: None,

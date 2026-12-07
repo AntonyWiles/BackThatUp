@@ -592,10 +592,10 @@ pub fn drag_ghost(ctx: &egui::Context) {
         many => format!("{} items", many.len()),
     };
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("drag_ghost")));
-    let g = painter.layout_no_wrap(text, egui::FontId::proportional(12.5), TEXT);
+    let g = painter.layout_no_wrap(text, egui::FontId::proportional(12.5), TEXT());
     let r = Rect::from_min_size(pos + vec2(14.0, 10.0), g.size() + vec2(16.0, 10.0));
-    painter.rect(r, 6, SURFACE, Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
-    painter.galley(r.min + vec2(8.0, 5.0), g, TEXT);
+    painter.rect(r, 6, SURFACE(), Stroke::new(1.0, ACCENT()), egui::StrokeKind::Inside);
+    painter.galley(r.min + vec2(8.0, 5.0), g, TEXT());
 }
 
 /// A file operation finished on its worker thread.
@@ -979,7 +979,7 @@ fn status_bar(v: &View, ui: &mut egui::Ui, salt: (usize, usize)) {
                         text.push_str(&format!("  {}", human_bytes(files.iter().map(|e| e.size).sum())));
                     }
                 }
-                ui.label(RichText::new(text).size(12.0).color(MUTED));
+                ui.label(RichText::new(text).size(12.0).color(MUTED()));
                 if v.loading.is_some() {
                     super::busy_marker(ui);
                 }
@@ -1022,7 +1022,7 @@ fn header(ui: &mut egui::Ui, prefs: Prefs, cw: [f32; 4], salt: (usize, usize)) -
             edges[i] = rect.right();
             y = rect.y_range();
             if r.hovered() {
-                ui.painter().rect_filled(rect.shrink(2.0), 4, SURFACE);
+                ui.painter().rect_filled(rect.shrink(2.0), 4, SURFACE());
             }
             let arrow = if prefs.sort == col {
                 if prefs.ascending { icon::UP_SMALL } else { icon::DOWN_SMALL }
@@ -1035,7 +1035,7 @@ fn header(ui: &mut egui::Ui, prefs: Prefs, cw: [f32; 4], salt: (usize, usize)) -
             } else {
                 (rect.left_center() + vec2(if col == Col::Name { 34.0 } else { 8.0 }, 0.0), egui::Align2::LEFT_CENTER)
             };
-            ui.painter().text(pos, align, text, egui::FontId::proportional(12.5), MUTED);
+            ui.painter().text(pos, align, text, egui::FontId::proportional(12.5), MUTED());
             if r.clicked() {
                 out.sort = Some(col);
             }
@@ -1052,7 +1052,7 @@ fn header(ui: &mut egui::Ui, prefs: Prefs, cw: [f32; 4], salt: (usize, usize)) -
             if lit || i < 3 {
                 ui.painter().line_segment(
                     [egui::pos2(x - 0.5, y.min + 7.0), egui::pos2(x - 0.5, y.max - 7.0)],
-                    Stroke::new(1.0, if lit { ACCENT } else { BORDER }),
+                    Stroke::new(1.0, if lit { ACCENT() } else { BORDER() }),
                 );
             }
             let mut w = prefs.col_w;
@@ -1089,9 +1089,9 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
     if let Some(e) = &v.error {
         ui.add_space(30.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new(icon::WARNING).size(28.0).color(MUTED));
+            ui.label(RichText::new(icon::WARNING).size(28.0).color(MUTED()));
             ui.label(RichText::new(format!("Can't open {}", v.dir)).size(15.0));
-            ui.label(RichText::new(e).color(MUTED));
+            ui.label(RichText::new(e).color(MUTED()));
         });
         return;
     }
@@ -1115,7 +1115,7 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
         app.settings.explorer = p;
         app.save_settings();
     }
-    ui.painter().hline(ui.min_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, BORDER));
+    ui.painter().hline(ui.min_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, BORDER()));
 
     let n = v.order.len();
     let scroll_to = v.scroll_to_focus.then(|| v.focus_index()).flatten();
@@ -1141,20 +1141,20 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
             let p = ui.painter();
             let bg = rect.shrink2(vec2(0.0, 1.0));
             if selected {
-                p.rect_filled(bg, 4, ACCENT_BG);
+                p.rect_filled(bg, 4, ACCENT_BG());
             } else if r.hovered() {
-                p.rect_filled(bg, 4, HOVER.gamma_multiply(0.6));
+                p.rect_filled(bg, 4, HOVER().gamma_multiply(0.6));
             }
             if focused && v.sel.len() > 1 {
-                p.rect_stroke(bg, 4, Stroke::new(1.0, ACCENT.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+                p.rect_stroke(bg, 4, Stroke::new(1.0, ACCENT().gamma_multiply(0.7)), egui::StrokeKind::Inside);
             }
             let dim = e.hidden || app.cut.contains(&e.path.to_lowercase());
             let icon_rect = Rect::from_center_size(rect.left_center() + vec2(18.0, 0.0), vec2(ICON, ICON));
             app.icons.paint(p, icon_rect, &e.path, e.dir, false);
             if dim {
-                p.rect_filled(icon_rect, 0, style::BG.gamma_multiply(0.5));
+                p.rect_filled(icon_rect, 0, style::BG().gamma_multiply(0.5));
             }
-            let text_col = if dim { MUTED } else { TEXT };
+            let text_col = if dim { MUTED() } else { TEXT() };
             let renaming = v.rename.as_ref().is_some_and(|rn| rn.path == e.path);
             if renaming {
                 let rn = v.rename.as_mut().expect("renaming");
@@ -1198,7 +1198,7 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
                     (egui::pos2(x + 8.0, rect.center().y), egui::Align2::LEFT_CENTER)
                 };
                 p.with_clip_rect(Rect::from_min_size(egui::pos2(x, rect.top()), vec2(w, row_h)))
-                    .text(pos, al, s, egui::FontId::proportional(12.5), MUTED);
+                    .text(pos, al, s, egui::FontId::proportional(12.5), MUTED());
             };
             cell(x, short_date(e.modified, now), false, mod_w);
             x += mod_w;
@@ -1231,7 +1231,7 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
             if e.dir {
                 let hover = r.dnd_hover_payload::<DragFiles>().is_some_and(|d| !d.0.contains(&e.path));
                 if hover {
-                    ui.painter().rect_stroke(rect.shrink2(vec2(0.0, 1.0)), 4, Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(rect.shrink2(vec2(0.0, 1.0)), 4, Stroke::new(1.5, ACCENT()), egui::StrokeKind::Inside);
                 }
                 if let Some(d) = r.dnd_release_payload::<DragFiles>()
                     && !d.0.contains(&e.path)
@@ -1275,7 +1275,7 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
     if n == 0 && v.loading.is_none() {
         ui.put(
             Rect::from_center_size(out.inner_rect.center_top() + vec2(0.0, 60.0), vec2(300.0, 30.0)),
-            egui::Label::new(RichText::new(if v.filter.is_empty() { "This folder is empty." } else { "No items match your search." }).color(MUTED)),
+            egui::Label::new(RichText::new(if v.filter.is_empty() { "This folder is empty." } else { "No items match your search." }).color(MUTED())),
         );
     }
 }

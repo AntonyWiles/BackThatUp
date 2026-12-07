@@ -444,9 +444,9 @@ fn ago(now: u64, stamp: u64) -> String {
 
 fn outcome_color(o: Outcome) -> Color32 {
     match o {
-        Outcome::Deleted => GREEN,
-        Outcome::InUse | Outcome::Changed | Outcome::Gone | Outcome::NotEmpty => AMBER,
-        Outcome::Denied | Outcome::Outside | Outcome::Failed(_) => RED,
+        Outcome::Deleted => GREEN(),
+        Outcome::InUse | Outcome::Changed | Outcome::Gone | Outcome::NotEmpty => AMBER(),
+        Outcome::Denied | Outcome::Outside | Outcome::Failed(_) => RED(),
     }
 }
 
@@ -501,14 +501,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{} files found", p.files())).family(style::semibold()));
-                    ui.label(RichText::new(human_bytes(p.bytes())).color(MUTED));
+                    ui.label(RichText::new(human_bytes(p.bytes())).color(MUTED()));
                     if p.looked_at > 0 {
                         ui.label(
-                            RichText::new(format!("· {} files and folders looked at", p.looked_at)).color(MUTED),
+                            RichText::new(format!("· {} files and folders looked at", p.looked_at)).color(MUTED()),
                         );
                     }
                     if p.cancelled {
-                        style::badge(ui, "Cancelled: incomplete", AMBER, style::SURFACE2);
+                        style::badge(ui, "Cancelled: incomplete", AMBER(), style::SURFACE2());
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if app.clean.confirm {
@@ -533,7 +533,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 ))
                                 .color(Color32::WHITE),
                             )
-                            .fill(if n > 0 && !busy { RED } else { style::SURFACE2 });
+                            .fill(if n > 0 && !busy { RED() } else { style::SURFACE2() });
                             if ui.add_enabled(!busy && n > 0, b).clicked() {
                                 app.clean.confirm = true;
                             }
@@ -551,7 +551,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 app.clean.preview = Some(p);
             }
             None => {
-                ui.label(RichText::new("Look for junk first.").color(MUTED));
+                ui.label(RichText::new("Look for junk first.").color(MUTED()));
             }
         },
         Page::Results => {
@@ -593,7 +593,7 @@ fn overview(app: &mut App, ui: &mut egui::Ui) {
 
 fn report_banner(ui: &mut egui::Ui, r: &Report, details: Option<&mut bool>) {
     let ok = r.failed.is_empty() && r.denied == 0 && r.refused == 0;
-    let c = if ok { GREEN } else { AMBER };
+    let c = if ok { GREEN() } else { AMBER() };
     egui::Frame::new()
         .fill(c.gamma_multiply(0.14))
         .stroke(Stroke::new(1.0, c.gamma_multiply(0.5)))
@@ -632,14 +632,14 @@ fn options_card(app: &mut App, ui: &mut egui::Ui) {
         ui.set_width(ui.available_width());
         style::title(ui, icon::SLIDERS, "Where and what");
         ui.horizontal_wrapped(|ui| {
-            ui.add_sized([150.0, 26.0], egui::Label::new(RichText::new("Drives to look on").color(MUTED)));
+            ui.add_sized([150.0, 26.0], egui::Label::new(RichText::new("Drives to look on").color(MUTED())));
             for (l, label, free) in &drives {
                 let on = !prefs.drives_off.contains(l);
                 let mut text = if label.is_empty() { format!("{l}:") } else { format!("{l}:  {label}") };
                 if let Some(f) = free {
                     text.push_str(&format!("  ·  {} free", human_bytes(*f)));
                 }
-                if style::chip(ui, &text, on, ACCENT, false, false).clicked {
+                if style::chip(ui, &text, on, ACCENT(), false, false).clicked {
                     if on {
                         prefs.drives_off.push(*l);
                     } else {
@@ -663,7 +663,7 @@ fn options_card(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.add_sized([150.0, 22.0], egui::Label::new(RichText::new("Skip files smaller than").color(MUTED)));
+            ui.add_sized([150.0, 22.0], egui::Label::new(RichText::new("Skip files smaller than").color(MUTED())));
             let now = SIZES
                 .iter()
                 .find(|(b, _)| *b == prefs.min_size)
@@ -681,7 +681,7 @@ fn options_card(app: &mut App, ui: &mut egui::Ui) {
                     }
                 });
             ui.add_space(24.0);
-            ui.label(RichText::new("Never delete names like").color(MUTED));
+            ui.label(RichText::new("Never delete names like").color(MUTED()));
             let text = app.clean.skip_text.get_or_insert_with(|| prefs.skip.join(", "));
             let r = ui
                 .add(egui::TextEdit::singleline(text).desired_width(280.0))
@@ -700,12 +700,12 @@ fn options_card(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.add_sized([150.0, 26.0], egui::Label::new(RichText::new("File types to look for").color(MUTED)))
+            ui.add_sized([150.0, 26.0], egui::Label::new(RichText::new("File types to look for").color(MUTED())))
                 .on_hover_text("Looked for everywhere on the drives, Windows, program and app-data folders too (\"Files by type, everywhere\" below)");
             for t in &FILE_TYPES {
                 let on = !prefs.types_off.iter().any(|x| x == t.id);
                 let text = format!("{}  ({})", t.name, t.patterns[0]);
-                let c = style::chip(ui, &text, on, ACCENT, false, false);
+                let c = style::chip(ui, &text, on, ACCENT(), false, false);
                 if let Some(r) = &c.response {
                     r.clone().on_hover_text(t.about);
                 }
@@ -729,7 +729,7 @@ fn options_card(app: &mut App, ui: &mut egui::Ui) {
             }
         });
         ui.horizontal(|ui| {
-            ui.add_sized([150.0, 22.0], egui::Label::new(RichText::new("Also these types").color(MUTED)));
+            ui.add_sized([150.0, 22.0], egui::Label::new(RichText::new("Also these types").color(MUTED())));
             let text = app.clean.types_text.get_or_insert_with(|| prefs.types_extra.join(", "));
             let r = ui
                 .add(egui::TextEdit::singleline(text).desired_width(280.0))
@@ -747,7 +747,7 @@ fn options_card(app: &mut App, ui: &mut egui::Ui) {
             }
             for e in &prefs.types_extra {
                 if let Err(why) = check_type_pattern(e) {
-                    ui.label(RichText::new(style::label(icon::WARNING, &why)).color(AMBER).size(12.5));
+                    ui.label(RichText::new(style::label(icon::WARNING, &why)).color(AMBER()).size(12.5));
                 }
             }
         });
@@ -757,7 +757,7 @@ fn options_card(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(style::label(icon::INFO, "The file types changed since the last look: look again to use them"))
-                    .color(AMBER)
+                    .color(AMBER())
                     .size(12.5),
             );
         }
@@ -776,7 +776,7 @@ fn options_card(app: &mut App, ui: &mut egui::Ui) {
                     icon::INFO,
                     &format!("The last look didn't cover {}: look again to include it", missing.join(" ")),
                 ))
-                .color(AMBER)
+                .color(AMBER())
                 .size(12.5),
             );
         }
@@ -837,7 +837,7 @@ fn kinds_table(app: &mut App, ui: &mut egui::Ui) {
                 ui.painter().rect_filled(
                     egui::Rect::from_min_size(rect.min, egui::vec2(w, 28.0)),
                     0,
-                    style::SURFACE,
+                    style::SURFACE(),
                 );
             }
             ui.add_space(6.0);
@@ -866,7 +866,7 @@ fn kinds_table(app: &mut App, ui: &mut egui::Ui) {
                     };
                     ui.add_sized(
                         [12.0, 18.0],
-                        egui::Label::new(RichText::new(arrow).size(10.0).color(MUTED)),
+                        egui::Label::new(RichText::new(arrow).size(10.0).color(MUTED())),
                     );
                     let dim = found.is_some() && files == 0;
                     let name = ui
@@ -874,7 +874,7 @@ fn kinds_table(app: &mut App, ui: &mut egui::Ui) {
                             egui::Label::new(
                                 RichText::new(&r.name)
                                     .family(style::semibold())
-                                    .color(if dim || found.is_none() { MUTED } else { style::TEXT }),
+                                    .color(if dim || found.is_none() { MUTED() } else { style::TEXT() }),
                             )
                             .sense(Sense::click()),
                         )
@@ -887,18 +887,18 @@ fn kinds_table(app: &mut App, ui: &mut egui::Ui) {
                             style::badge(
                                 ui,
                                 &format!("{} too new, kept", g.recent),
-                                MUTED,
-                                style::SURFACE2,
+                                MUTED(),
+                                style::SURFACE2(),
                             );
                         }
                         if g.filtered > 0 {
-                            style::badge(ui, &format!("{} left by options", g.filtered), MUTED, style::SURFACE2);
+                            style::badge(ui, &format!("{} left by options", g.filtered), MUTED(), style::SURFACE2());
                         }
                         if g.unreadable > 0 {
-                            style::badge(ui, &format!("{} unreadable", g.unreadable), AMBER, style::SURFACE2);
+                            style::badge(ui, &format!("{} unreadable", g.unreadable), AMBER(), style::SURFACE2());
                         }
                         if !g.refused.is_empty() {
-                            style::badge(ui, &format!("{} refused", g.refused.len()), AMBER, style::SURFACE2)
+                            style::badge(ui, &format!("{} refused", g.refused.len()), AMBER(), style::SURFACE2())
                                 .on_hover_text(g.refused.join("\n"));
                         }
                     }
@@ -929,19 +929,19 @@ fn kinds_table(app: &mut App, ui: &mut egui::Ui) {
                             .response
                             .on_hover_text("Files younger than this are left alone");
                     } else {
-                        ui.label(RichText::new("Any age").color(MUTED))
+                        ui.label(RichText::new("Any age").color(MUTED()))
                             .on_hover_text("Files here keep their old dates, so age means nothing");
                     }
                 },
             );
             let (br, _) = ui.allocate_exact_size(egui::vec2(bar_w, 28.0), Sense::hover());
             let br = br.shrink2(egui::vec2(8.0, 10.0));
-            ui.painter().rect_filled(br, 4, style::SURFACE2);
+            ui.painter().rect_filled(br, 4, style::SURFACE2());
             let bytes = found.map_or(0, |(_, g)| g.bytes);
             if bytes > 0 {
                 let mut f = br;
                 f.set_width((br.width() * bytes as f32 / biggest as f32).max(3.0));
-                ui.painter().rect_filled(f, 4, ACCENT);
+                ui.painter().rect_filled(f, 4, ACCENT());
             }
             let cell = |ui: &mut egui::Ui, width: f32, text: String, strong: bool, color: Color32| {
                 let (cr, _) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::hover());
@@ -955,8 +955,8 @@ fn kinds_table(app: &mut App, ui: &mut egui::Ui) {
             };
             match found {
                 Some((gi, g)) => {
-                    cell(ui, files_w, g.files.len().to_string(), false, MUTED);
-                    cell(ui, size_w, human_bytes(g.bytes), true, if g.bytes > 0 { style::TEXT } else { MUTED });
+                    cell(ui, files_w, g.files.len().to_string(), false, MUTED());
+                    cell(ui, size_w, human_bytes(g.bytes), true, if g.bytes > 0 { style::TEXT() } else { MUTED() });
                     let (tn, tb) = per_group.get(gi).copied().unwrap_or((0, 0));
                     let ticked = v.selected.contains(&g.id);
                     let text = if !ticked || tn == 0 {
@@ -965,11 +965,11 @@ fn kinds_table(app: &mut App, ui: &mut egui::Ui) {
                         human_bytes(tb)
                     };
                     let partial = ticked && tn < g.files.len() as u64;
-                    cell(ui, tick_w, text, ticked, if partial { AMBER } else if ticked { GREEN } else { MUTED });
+                    cell(ui, tick_w, text, ticked, if partial { AMBER() } else if ticked { GREEN() } else { MUTED() });
                 }
                 None => {
                     for width in [files_w, size_w, tick_w] {
-                        cell(ui, width, "–".into(), false, MUTED);
+                        cell(ui, width, "–".into(), false, MUTED());
                     }
                 }
             }
@@ -978,7 +978,7 @@ fn kinds_table(app: &mut App, ui: &mut egui::Ui) {
             egui::Frame::new()
                 .inner_margin(Margin { left: 50, right: 8, top: 2, bottom: 10 })
                 .show(ui, |ui| {
-                    ui.label(RichText::new(&r.about).size(12.0).color(MUTED));
+                    ui.label(RichText::new(&r.about).size(12.0).color(MUTED()));
                     ui.add_space(2.0);
                     // Each folder it looked in, with what it found there.
                     let mut per_root = vec![(0u64, 0u64); g.roots.len()];
@@ -1001,15 +1001,15 @@ fn kinds_table(app: &mut App, ui: &mut egui::Ui) {
                             let (n, b) = per_root[ri];
                             ui.add_sized(
                                 [80.0, 18.0],
-                                egui::Label::new(RichText::new(human_bytes(b)).size(12.0).color(if on { style::TEXT } else { MUTED })),
+                                egui::Label::new(RichText::new(human_bytes(b)).size(12.0).color(if on { style::TEXT() } else { MUTED() })),
                             );
                             ui.add_sized(
                                 [80.0, 18.0],
-                                egui::Label::new(RichText::new(format!("{n} files")).size(12.0).color(MUTED)),
+                                egui::Label::new(RichText::new(format!("{n} files")).size(12.0).color(MUTED())),
                             );
                             let path = display(root);
                             let l = ui.add(
-                                egui::Label::new(RichText::new(&path).size(12.0).color(if on { style::TEXT } else { MUTED }))
+                                egui::Label::new(RichText::new(&path).size(12.0).color(if on { style::TEXT() } else { MUTED() }))
                                     .truncate()
                                     .sense(Sense::click()),
                             );
@@ -1028,7 +1028,7 @@ fn kinds_table(app: &mut App, ui: &mut egui::Ui) {
                                 human_bytes(g.recent_bytes),
                                 age_words(g.min_age_hours).to_lowercase()
                             ),
-                            MUTED,
+                            MUTED(),
                         );
                     }
                     if g.filtered > 0 {
@@ -1039,14 +1039,14 @@ fn kinds_table(app: &mut App, ui: &mut egui::Ui) {
                                 g.filtered,
                                 human_bytes(g.filtered_bytes)
                             ),
-                            MUTED,
+                            MUTED(),
                         );
                     }
                     if g.unreadable > 0 {
-                        note(ui, format!("{} folders or files couldn't be read", g.unreadable), AMBER);
+                        note(ui, format!("{} folders or files couldn't be read", g.unreadable), AMBER());
                     }
                     for e in &g.refused {
-                        note(ui, format!("Refused: {e}"), AMBER);
+                        note(ui, format!("Refused: {e}"), AMBER());
                     }
                     if !g.files.is_empty() {
                         ui.add_space(4.0);
@@ -1121,19 +1121,19 @@ fn drive_summary(app: &App, ui: &mut egui::Ui) {
         ui.set_width(ui.available_width().min(700.0));
         style::title(ui, icon::DRIVE, "Found on each drive");
         if per.is_empty() {
-            ui.label(RichText::new("Nothing found on the drives looked at.").color(MUTED));
+            ui.label(RichText::new("Nothing found on the drives looked at.").color(MUTED()));
             return;
         }
         egui::Grid::new("clean_drives").num_columns(4).spacing([24.0, 4.0]).show(ui, |ui| {
             for h in ["Drive", "Files", "Found", "Ticked"] {
-                ui.label(RichText::new(h).size(11.5).color(MUTED).family(style::semibold()));
+                ui.label(RichText::new(h).size(11.5).color(MUTED()).family(style::semibold()));
             }
             ui.end_row();
             for (d, (n, b, t)) in per {
                 ui.label(RichText::new(format!("{d}:")).family(style::semibold()));
-                ui.label(RichText::new(n.to_string()).color(MUTED));
+                ui.label(RichText::new(n.to_string()).color(MUTED()));
                 ui.label(human_bytes(b));
-                ui.label(RichText::new(human_bytes(t)).color(if t > 0 { GREEN } else { MUTED }));
+                ui.label(RichText::new(human_bytes(t)).color(if t > 0 { GREEN() } else { MUTED() }));
                 ui.end_row();
             }
         });
@@ -1168,11 +1168,11 @@ fn browse_page(v: &mut View, p: &Preview, ui: &mut egui::Ui) {
                 }
             });
         ui.add_space(12.0);
-        ui.label(RichText::new(icon::SEARCH).color(MUTED));
+        ui.label(RichText::new(icon::SEARCH).color(MUTED()));
         ui.add(egui::TextEdit::singleline(&mut v.filter).desired_width(240.0))
             .on_hover_text("Show only paths containing this text");
         ui.add_space(12.0);
-        ui.label(RichText::new("Order").color(MUTED));
+        ui.label(RichText::new("Order").color(MUTED()));
         style::segmented(
             ui,
             &mut v.sort,
@@ -1228,7 +1228,7 @@ fn browse_page(v: &mut View, p: &Preview, ui: &mut egui::Ui) {
             RichText::new(format!("{} files shown, {}", v.rows.len(), human_bytes(shown_b)))
                 .family(style::semibold()),
         );
-        ui.label(RichText::new(format!("· {on_n} ticked, {}", human_bytes(on_b))).color(MUTED));
+        ui.label(RichText::new(format!("· {on_n} ticked, {}", human_bytes(on_b))).color(MUTED()));
         ui.add_space(12.0);
         if style::button(ui, icon::CHECK, "Tick all shown").clicked() {
             tick_all = Some(true);
@@ -1289,7 +1289,7 @@ fn browse_page(v: &mut View, p: &Preview, ui: &mut egui::Ui) {
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(r.min, egui::vec2(w, ROW_H)),
                             0,
-                            style::SURFACE,
+                            style::SURFACE(),
                         );
                     }
                     ui.add_space(6.0);
@@ -1307,7 +1307,7 @@ fn browse_page(v: &mut View, p: &Preview, ui: &mut egui::Ui) {
                         toggles.push((gi, fi, on));
                     }
                     ui.add_space(4.0);
-                    let c = if live { style::TEXT } else { MUTED };
+                    let c = if live { style::TEXT() } else { MUTED() };
                     let cell = |ui: &mut egui::Ui, width: f32, text: String, color: Color32| {
                         let (cr, _) = ui.allocate_exact_size(egui::vec2(width, ROW_H), Sense::hover());
                         ui.painter().text(
@@ -1319,7 +1319,7 @@ fn browse_page(v: &mut View, p: &Preview, ui: &mut egui::Ui) {
                         );
                     };
                     cell(ui, size_w, human_bytes(it.size), c);
-                    cell(ui, age_w, ago(now, it.stamp), MUTED);
+                    cell(ui, age_w, ago(now, it.stamp), MUTED());
                     if all {
                         ui.add_space(10.0);
                         let (kr, _) = ui.allocate_exact_size(egui::vec2(kind_w, ROW_H), Sense::hover());
@@ -1328,7 +1328,7 @@ fn browse_page(v: &mut View, p: &Preview, ui: &mut egui::Ui) {
                             Align2::LEFT_CENTER,
                             &g.name,
                             FontId::proportional(12.5),
-                            MUTED,
+                            MUTED(),
                         );
                     }
                     ui.add_space(10.0);
@@ -1385,28 +1385,28 @@ fn results_page(v: &mut View, r: &Report, ui: &mut egui::Ui) {
         style::title(ui, icon::LIST, "Each kind");
         egui::Grid::new("clean_results_kinds").num_columns(5).spacing([24.0, 4.0]).show(ui, |ui| {
             for h in ["Kind", "Deleted", "Freed", "Left alone", ""] {
-                ui.label(RichText::new(h).size(11.5).color(MUTED).family(style::semibold()));
+                ui.label(RichText::new(h).size(11.5).color(MUTED()).family(style::semibold()));
             }
             ui.end_row();
             for (id, n, bytes) in &r.per_rule {
                 let (ln, lb) = left.get(id.as_str()).copied().unwrap_or((0, 0));
                 ui.label(RichText::new(name_of(id)).family(style::semibold()));
                 ui.label(n.to_string());
-                ui.label(RichText::new(human_bytes(*bytes)).color(if *bytes > 0 { GREEN } else { MUTED }));
-                ui.label(RichText::new(ln.to_string()).color(if ln > 0 { AMBER } else { MUTED }));
-                ui.label(RichText::new(if ln > 0 { human_bytes(lb) } else { String::new() }).color(MUTED));
+                ui.label(RichText::new(human_bytes(*bytes)).color(if *bytes > 0 { GREEN() } else { MUTED() }));
+                ui.label(RichText::new(ln.to_string()).color(if ln > 0 { AMBER() } else { MUTED() }));
+                ui.label(RichText::new(if ln > 0 { human_bytes(lb) } else { String::new() }).color(MUTED()));
                 ui.end_row();
             }
         });
         if r.dirs > 0 {
-            ui.label(RichText::new(format!("{} emptied folders removed too", r.dirs)).size(12.0).color(MUTED));
+            ui.label(RichText::new(format!("{} emptied folders removed too", r.dirs)).size(12.0).color(MUTED()));
         }
     });
     ui.add_space(8.0);
 
     // Filter by what happened, and by path.
     ui.horizontal_wrapped(|ui| {
-        if style::chip(ui, &format!("Everything ({})", r.entries.len()), v.outcome.is_none(), ACCENT, false, false)
+        if style::chip(ui, &format!("Everything ({})", r.entries.len()), v.outcome.is_none(), ACCENT(), false, false)
             .clicked
         {
             v.outcome = None;
@@ -1420,7 +1420,7 @@ fn results_page(v: &mut View, r: &Report, ui: &mut egui::Ui) {
             }
         }
         ui.add_space(12.0);
-        ui.label(RichText::new(icon::SEARCH).color(MUTED));
+        ui.label(RichText::new(icon::SEARCH).color(MUTED()));
         ui.add(egui::TextEdit::singleline(&mut v.res_filter).desired_width(240.0))
             .on_hover_text("Show only paths containing this text");
     });
@@ -1456,7 +1456,7 @@ fn results_page(v: &mut View, r: &Report, ui: &mut egui::Ui) {
     });
     ui.separator();
     if r.entries.is_empty() {
-        ui.label(RichText::new("No files were dealt with.").color(MUTED));
+        ui.label(RichText::new("No files were dealt with.").color(MUTED()));
     }
     egui::ScrollArea::vertical()
         .id_salt("clean_results")
@@ -1472,7 +1472,7 @@ fn results_page(v: &mut View, r: &Report, ui: &mut egui::Ui) {
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(rr.min, egui::vec2(w, ROW_H)),
                             0,
-                            style::SURFACE,
+                            style::SURFACE(),
                         );
                     }
                     ui.add_space(6.0);
@@ -1492,7 +1492,7 @@ fn results_page(v: &mut View, r: &Report, ui: &mut egui::Ui) {
                         Align2::RIGHT_CENTER,
                         human_bytes(e.size),
                         FontId::proportional(12.5),
-                        MUTED,
+                        MUTED(),
                     );
                     ui.add_space(10.0);
                     let (kr, _) = ui.allocate_exact_size(egui::vec2(kind_w, ROW_H), Sense::hover());
@@ -1501,7 +1501,7 @@ fn results_page(v: &mut View, r: &Report, ui: &mut egui::Ui) {
                         Align2::LEFT_CENTER,
                         name_of(&e.group),
                         FontId::proportional(12.5),
-                        MUTED,
+                        MUTED(),
                     );
                     let path = display(&e.path);
                     let l = ui

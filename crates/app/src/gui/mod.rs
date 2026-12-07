@@ -320,6 +320,8 @@ impl App {
         app.reload();
         sizes::init(&app.store.dir(), ctx);
         if !recovery {
+            // The recovery window keeps the dark colours.
+            style::set_light(ctx, app.settings.light);
             app.tidy_jobs();
             if let Some(s) = app.settings.session.clone() {
                 chrome::restore_session(&mut app, &s);
@@ -385,6 +387,7 @@ impl App {
         s.pins = self.settings.pins.clone();
         s.explorer = self.settings.explorer;
         s.session = self.settings.session.clone();
+        s.light = self.settings.light;
         if let Err(e) = s.save(&self.store) {
             self.toast(e, false);
         }
@@ -542,7 +545,7 @@ impl App {
 fn stop_button(ui: &mut egui::Ui) -> egui::Response {
     ui.add(
         egui::Button::new(RichText::new("■ Stop job").strong().color(Color32::WHITE))
-            .fill(RED)
+            .fill(RED())
             .min_size(egui::vec2(104.0, 28.0)),
     )
 }
@@ -573,10 +576,10 @@ impl App {
                                 runner::stop_job(name);
                             }
                             ui.label(RichText::new(name).family(style::semibold()));
-                            ui.label(RichText::new(fmt_elapsed(*el)).color(MUTED));
+                            ui.label(RichText::new(fmt_elapsed(*el)).color(MUTED()));
                             ui.add_sized(
                                 egui::vec2(360.0, 18.0),
-                                egui::Label::new(RichText::new(status).size(11.5).color(MUTED)).truncate(),
+                                egui::Label::new(RichText::new(status).size(11.5).color(MUTED())).truncate(),
                             );
                             ui.end_row();
                         }
@@ -591,11 +594,11 @@ impl App {
                                 }
                             }
                             ui.label(RichText::new(&t.title).family(style::semibold()));
-                            ui.label(RichText::new(fmt_elapsed(t.started.elapsed())).color(MUTED));
+                            ui.label(RichText::new(fmt_elapsed(t.started.elapsed())).color(MUTED()));
                             let st = t.status.lock().expect("status lock").clone();
                             ui.add_sized(
                                 egui::vec2(360.0, 18.0),
-                                egui::Label::new(RichText::new(st).size(11.5).color(MUTED)).truncate(),
+                                egui::Label::new(RichText::new(st).size(11.5).color(MUTED())).truncate(),
                             );
                             ui.end_row();
                         }
@@ -610,13 +613,13 @@ impl App {
             self.toast = None;
             return;
         }
-        let color = if *ok { GREEN } else { RED };
+        let color = if *ok { GREEN() } else { RED() };
         let (msg, mut close) = (msg.clone(), false);
         egui::Area::new(egui::Id::unique("toast"))
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 14.0))
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(SURFACE)
+                    .fill(SURFACE())
                     .stroke(Stroke::new(1.0, color))
                     .corner_radius(8)
                     .inner_margin(Margin::same(8))
@@ -665,10 +668,10 @@ fn job_health(job: &Job, state: &State, now: u64) -> (Color32, String) {
     if let Some(r) = last
         && !r.ok
     {
-        return (RED, format!("Last run failed {}", time::ago(r.finished, now)));
+        return (RED(), format!("Last run failed {}", time::ago(r.finished, now)));
     }
     let Some(ok) = ok else {
-        return (AMBER, "Never run".into());
+        return (AMBER(), "Never run".into());
     };
     // Overdue once more runs were due since the last good one than a busy
     // or sleeping PC explains.
@@ -684,18 +687,18 @@ fn job_health(job: &Job, state: &State, now: u64) -> (Color32, String) {
     };
     let text = format!("Last good run {}", time::ago(ok.finished, now));
     if missed >= allowed {
-        return (AMBER, format!("Overdue: {text}"));
+        return (AMBER(), format!("Overdue: {text}"));
     }
     match last {
         Some(r) if r.unreadable > 0 => (
-            AMBER,
+            AMBER(),
             format!(
                 "{text}, but {} {} could not be backed up",
                 r.unreadable,
                 if r.unreadable == 1 { "file" } else { "files" }
             ),
         ),
-        _ => (GREEN, text),
+        _ => (GREEN(), text),
     }
 }
 
@@ -815,7 +818,7 @@ impl App {
 
         let split = !self.recovery && self.tabs[self.cur].panes.len() > 1;
         let frame = if split {
-            egui::Frame::new().fill(style::BG)
+            egui::Frame::new().fill(style::BG())
         } else {
             self.page_frame(&ctx)
         };
@@ -863,9 +866,9 @@ impl App {
     /// The margins and fill around the current page.
     fn page_frame(&self, ctx: &egui::Context) -> egui::Frame {
         match self.tab {
-            Tab::Files => egui::Frame::new().fill(style::BG),
-            Tab::Home => egui::Frame::new().fill(style::BG).inner_margin(Margin::symmetric(24, 12)),
-            _ => egui::Frame::central_panel(&ctx.global_style()).fill(style::BG),
+            Tab::Files => egui::Frame::new().fill(style::BG()),
+            Tab::Home => egui::Frame::new().fill(style::BG()).inner_margin(Margin::symmetric(24, 12)),
+            _ => egui::Frame::central_panel(&ctx.global_style()).fill(style::BG()),
         }
     }
 
@@ -894,7 +897,7 @@ impl App {
     fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let now = now_secs();
         if let Some(e) = &self.cfg_error {
-            ui.colored_label(RED, style::label(icon::ERROR, &format!("Can't read jobs: {e}")));
+            ui.colored_label(RED(), style::label(icon::ERROR, &format!("Can't read jobs: {e}")));
         }
 
         // Overall health banner.
@@ -905,21 +908,21 @@ impl App {
             .filter(|j| j.enabled)
             .map(|j| job_health(j, &self.state, now))
             .collect();
-        let red = healths.iter().filter(|h| h.0 == RED).count();
-        let amber = healths.iter().filter(|h| h.0 == AMBER).count();
+        let red = healths.iter().filter(|h| h.0 == RED()).count();
+        let amber = healths.iter().filter(|h| h.0 == AMBER()).count();
         let newest = self.state.last_ok.values().map(|r| r.finished).max();
         let (color, ic, headline) = if self.cfg.jobs.is_empty() {
             (Color32::GRAY, icon::INFO, "No backups set up yet".to_string())
         } else if red > 0 {
-            (RED, icon::ERROR, format!("{red} {} failed", if red == 1 { "job" } else { "jobs" }))
+            (RED(), icon::ERROR, format!("{red} {} failed", if red == 1 { "job" } else { "jobs" }))
         } else if amber > 0 {
             (
-                AMBER,
+                AMBER(),
                 icon::WARNING,
                 format!("{amber} {} a look", if amber == 1 { "job needs" } else { "jobs need" }),
             )
         } else {
-            (GREEN, icon::DONE, "All backups OK".to_string())
+            (GREEN(), icon::DONE, "All backups OK".to_string())
         };
         ui.add_space(4.0);
         egui::Frame::new()
@@ -943,7 +946,7 @@ impl App {
                                     time::format(t)
                                 ),
                                 None => "No backup has finished yet".into(),
-                            }).color(MUTED));
+                            }).color(MUTED()));
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -990,14 +993,14 @@ impl App {
                     style::card(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(icon::DRIVE).size(16.0).color(ACCENT));
+                            ui.label(RichText::new(icon::DRIVE).size(16.0).color(ACCENT()));
                             ui.label(RichText::new(&d.root).family(style::semibold()));
-                            ui.label(RichText::new(drive_words(d)).color(MUTED));
+                            ui.label(RichText::new(drive_words(d)).color(MUTED()));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.label(
                                     RichText::new(format!("{:.0}%", used * 100.0))
                                         .size(11.5)
-                                        .color(if used > 0.9 { RED } else { MUTED }),
+                                        .color(if used > 0.9 { RED() } else { MUTED() }),
                                 );
                             });
                         });
@@ -1005,7 +1008,7 @@ impl App {
                             ui,
                             ui.available_width(),
                             used,
-                            if used > 0.9 { RED } else { ACCENT },
+                            if used > 0.9 { RED() } else { ACCENT() },
                         );
                         ui.label(
                             RichText::new(format!(
@@ -1014,7 +1017,7 @@ impl App {
                                 human_bytes(total)
                             ))
                             .size(11.5)
-                            .color(MUTED),
+                            .color(MUTED()),
                         );
                     });
                     ui.add_space(6.0);
@@ -1023,7 +1026,7 @@ impl App {
                     ui.add_space(10.0);
                     style::title(ui, icon::TIMER, "Scheduler");
                     for l in lines.lock().expect("agent log").iter().rev().take(20) {
-                        ui.label(RichText::new(l).size(11.5).color(MUTED));
+                        ui.label(RichText::new(l).size(11.5).color(MUTED()));
                     }
                 }
             });
@@ -1040,15 +1043,15 @@ impl App {
                         style::dot(ui, color, 6.0);
                         ui.label(RichText::new(&job.name).size(15.0).family(style::semibold()));
                         let (kic, kword) = editor::kind_word(job.kind);
-                        style::badge(ui, &style::label(kic, kword), MUTED, style::SURFACE2);
+                        style::badge(ui, &style::label(kic, kword), MUTED(), style::SURFACE2());
                         style::badge(
                             ui,
                             &style::label(icon::CALENDAR, &job.schedule.describe()),
-                            MUTED,
-                            style::SURFACE2,
+                            MUTED(),
+                            style::SURFACE2(),
                         );
                         if job.watch {
-                            style::badge(ui, &style::label(icon::EYE, "On change"), MUTED, style::SURFACE2);
+                            style::badge(ui, &style::label(icon::EYE, "On change"), MUTED(), style::SURFACE2());
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if runner::is_running(&job.name) {
@@ -1072,15 +1075,15 @@ impl App {
                             icon::DISC
                         } else {
                             icon::FOLDER
-                        }).color(AMBER));
+                        }).color(AMBER()));
                         let n = job.skip.len() + job.skip_types.len() + job.exclude.len();
                         if n > 0 {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 style::badge(
                                     ui,
                                     &style::label(icon::BLOCK, &format!("{n} excluded")),
-                                    MUTED,
-                                    style::SURFACE2,
+                                    MUTED(),
+                                    style::SURFACE2(),
                                 );
                                 path_line(ui, job);
                             });
@@ -1091,20 +1094,20 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&text).color(color));
                         if let Some(t) = btu_jobs::next_run(job, &self.state, now) {
-                            ui.label(RichText::new("·").color(MUTED));
+                            ui.label(RichText::new("·").color(MUTED()));
                             ui.label(
                                 RichText::new(style::label(
                                     icon::CLOCK,
                                     &schedule::next_words(t, now),
                                 ))
-                                .color(MUTED),
+                                .color(MUTED()),
                             );
                         }
                     });
                     if let Some(r) = self.state.last.get(&job.name) {
                         // The summary names the unreadable files itself.
                         if !r.summary.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(&r.summary).size(11.5).color(MUTED)).truncate());
+                            ui.add(egui::Label::new(RichText::new(&r.summary).size(11.5).color(MUTED())).truncate());
                         }
                     }
                 });
@@ -1224,20 +1227,20 @@ impl App {
             .default_open(false)
             .show(ui, |ui| {
                 for l in lines.lock().expect("agent log").iter().rev().take(50) {
-                    ui.label(RichText::new(l).monospace().color(MUTED));
+                    ui.label(RichText::new(l).monospace().color(MUTED()));
                 }
             });
             ui.add_space(4.0);
         }
         egui::Frame::new()
-            .fill(style::FIELD)
-            .stroke(Stroke::new(1.0, style::BORDER))
+            .fill(style::FIELD())
+            .stroke(Stroke::new(1.0, style::BORDER()))
             .corner_radius(8)
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 if self.log_text.is_empty() {
-                    ui.label(RichText::new("No log").color(MUTED));
+                    ui.label(RichText::new("No log").color(MUTED()));
                     return;
                 }
                 egui::ScrollArea::both()
@@ -1332,22 +1335,22 @@ fn nav_item(ui: &mut egui::Ui, selected: bool, ic: &str, text: &str) -> egui::Re
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::click());
     let p = ui.painter();
     if selected {
-        p.rect_filled(rect, 8, ACCENT_BG);
+        p.rect_filled(rect, 8, ACCENT_BG());
         p.rect_filled(
             egui::Rect::from_min_size(rect.left_top() + egui::vec2(0.0, 7.0), egui::vec2(3.0, 16.0)),
             2,
-            ACCENT,
+            ACCENT(),
         );
     } else if r.hovered() {
-        p.rect_filled(rect, 8, SURFACE);
+        p.rect_filled(rect, 8, SURFACE());
     }
-    let fg = if selected { Color32::WHITE } else { style::TEXT };
+    let fg = if selected { style::ON_TINT() } else { style::TEXT() };
     p.text(
         rect.left_center() + egui::vec2(12.0, 0.0),
         egui::Align2::LEFT_CENTER,
         ic,
         egui::FontId::proportional(14.0),
-        if selected { Color32::WHITE } else { MUTED },
+        if selected { style::ON_TINT() } else { MUTED() },
     );
     p.text(
         rect.left_center() + egui::vec2(36.0, 0.0),

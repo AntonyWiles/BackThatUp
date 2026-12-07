@@ -193,7 +193,7 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
             }
         });
         if let Some(e) = &p.error {
-            ui.colored_label(style::RED, e);
+            ui.colored_label(style::RED(), e);
         }
         egui::ScrollArea::vertical()
             .id_salt("picker")
@@ -249,7 +249,7 @@ pub fn inline(slot: &mut Option<Picker>, ui: &mut egui::Ui, target: Target) -> O
                         egui::RichText::new(style::label(icon::CHECK, "Use this folder"))
                             .color(egui::Color32::WHITE),
                     )
-                    .fill(style::ACCENT),
+                    .fill(style::ACCENT()),
                 )
                 .clicked()
             {

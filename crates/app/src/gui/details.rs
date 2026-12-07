@@ -48,9 +48,9 @@ impl Status {
 
     fn color(self) -> Color32 {
         match self {
-            Status::In => style::GREEN,
-            Status::Partly => AMBER,
-            _ => MUTED,
+            Status::In => style::GREEN(),
+            Status::Partly => AMBER(),
+            _ => MUTED(),
         }
     }
 }
@@ -265,13 +265,13 @@ impl Details {
             {
                 open = Some(p);
             }
-            ui.label(RichText::new(icon::OPEN_FOLDER).color(AMBER));
+            ui.label(RichText::new(icon::OPEN_FOLDER).color(AMBER()));
             ui.add(egui::Label::new(RichText::new(&folder).strong()).truncate());
         });
         // View options.
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new(icon::SEARCH).color(MUTED));
+            ui.label(RichText::new(icon::SEARCH).color(MUTED()));
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
                     .desired_width(140.0),
@@ -300,7 +300,7 @@ impl Details {
         });
         let rows = self.entries(status);
         if let Some((_, Err(e), _)) = &self.listing {
-            ui.colored_label(style::RED, format!("Can't open this folder: {e}"));
+            ui.colored_label(style::RED(), format!("Can't open this folder: {e}"));
         }
         let (files_n, bytes): (usize, u64) = rows
             .iter()
@@ -319,7 +319,7 @@ impl Details {
                 human_bytes(in_bytes)
             ))
             .size(11.5)
-            .color(MUTED),
+            .color(MUTED()),
         );
 
         // Properties of the clicked entry, at the bottom.
@@ -397,13 +397,13 @@ impl Details {
                                 actions.push(Action::Set(e.full.clone(), !matches!(s, Status::In)));
                             }
                             ui.label(RichText::new(if e.dir { icon::FOLDER } else { icon::FILE }).color(
-                                if e.dir { AMBER } else { MUTED },
+                                if e.dir { AMBER() } else { MUTED() },
                             ));
                             let mut name = RichText::new(&e.name);
                             if picked {
-                                name = name.color(Color32::WHITE).background_color(ACCENT_BG);
+                                name = name.color(style::ON_TINT()).background_color(ACCENT_BG());
                             } else if matches!(s, Status::Unticked | Status::Rule | Status::Outside) {
-                                name = name.color(MUTED);
+                                name = name.color(MUTED());
                             }
                             let nr = cell(
                                 ui,
@@ -413,21 +413,21 @@ impl Details {
                             );
                             super::menu::path_menu(&nr, &e.full, e.dir);
                             let size = shown_size(e).map(human_bytes).unwrap_or_default();
-                            let c = if e.dir { shown_size(e).map_or(MUTED, super::sizes::color) } else { MUTED };
+                            let c = if e.dir { shown_size(e).map_or(MUTED(), super::sizes::color) } else { MUTED() };
                             cell(ui, 80.0, row_h, egui::Label::new(RichText::new(size).color(c)));
                             if details {
                                 cell(
                                     ui,
                                     90.0,
                                     row_h,
-                                    egui::Label::new(RichText::new(e.type_name()).color(MUTED)).truncate(),
+                                    egui::Label::new(RichText::new(e.type_name()).color(MUTED())).truncate(),
                                 );
                                 cell(
                                     ui,
                                     125.0,
                                     row_h,
                                     egui::Label::new(
-                                        RichText::new(btu_core::time::format(e.modified)).color(MUTED),
+                                        RichText::new(btu_core::time::format(e.modified)).color(MUTED()),
                                     )
                                     .truncate(),
                                 );
@@ -468,7 +468,7 @@ fn cell(ui: &mut egui::Ui, w: f32, h: f32, widget: impl egui::Widget) -> egui::R
 fn properties(ui: &mut egui::Ui, e: &Entry, s: Status) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new(if e.dir { icon::FOLDER } else { icon::FILE }).size(16.0).color(ACCENT));
+        ui.label(RichText::new(if e.dir { icon::FOLDER } else { icon::FILE }).size(16.0).color(ACCENT()));
         ui.add(egui::Label::new(RichText::new(&e.name).family(style::semibold()).size(13.5)).truncate());
     });
     egui::Grid::new("file_props_grid")
@@ -476,7 +476,7 @@ fn properties(ui: &mut egui::Ui, e: &Entry, s: Status) {
         .spacing([14.0, 3.0])
         .show(ui, |ui| {
             let mut row = |k: &str, v: String| {
-                ui.label(RichText::new(k).color(MUTED));
+                ui.label(RichText::new(k).color(MUTED()));
                 ui.add(egui::Label::new(v).truncate());
                 ui.end_row();
             };

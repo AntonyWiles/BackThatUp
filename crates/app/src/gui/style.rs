@@ -4,27 +4,57 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Response,
     RichText, Sense, Stroke, TextStyle, Vec2,
 };
 
-pub const ACCENT: Color32 = Color32::from_rgb(76, 141, 255);
-pub const ACCENT_BG: Color32 = Color32::from_rgb(34, 58, 102);
-pub const GREEN: Color32 = Color32::from_rgb(72, 192, 112);
-pub const AMBER: Color32 = Color32::from_rgb(240, 176, 52);
-pub const RED: Color32 = Color32::from_rgb(236, 88, 78);
-pub const RED_BG: Color32 = Color32::from_rgb(78, 36, 36);
-pub const BG: Color32 = Color32::from_rgb(25, 26, 29);
-pub const NAV: Color32 = Color32::from_rgb(20, 21, 23);
-pub const SURFACE: Color32 = Color32::from_rgb(34, 36, 40);
-pub const SURFACE2: Color32 = Color32::from_rgb(45, 48, 54);
-pub const HOVER: Color32 = Color32::from_rgb(56, 60, 68);
-pub const BORDER: Color32 = Color32::from_rgb(55, 59, 66);
-pub const TEXT: Color32 = Color32::from_rgb(230, 232, 236);
-pub const MUTED: Color32 = Color32::from_rgb(150, 155, 166);
-pub const FIELD: Color32 = Color32::from_rgb(18, 19, 21);
+/// Whether the light colours are in use (see [`set_light`]).
+static LIGHT: AtomicBool = AtomicBool::new(false);
+
+pub fn is_light() -> bool {
+    LIGHT.load(Ordering::Relaxed)
+}
+
+/// The colours, each as (dark, light). Read through a function of the same
+/// name, so the whole window follows the theme picked in Settings.
+macro_rules! palette {
+    ($($(#[$doc:meta])* $name:ident: $dark:expr, $light:expr;)*) => {$(
+        $(#[$doc])*
+        #[allow(non_snake_case)]
+        #[inline]
+        pub fn $name() -> Color32 {
+            if is_light() { $light } else { $dark }
+        }
+    )*};
+}
+
+palette! {
+    ACCENT: Color32::from_rgb(76, 141, 255), Color32::from_rgb(0, 95, 184);
+    ACCENT_BG: Color32::from_rgb(34, 58, 102), Color32::from_rgb(204, 226, 248);
+    GREEN: Color32::from_rgb(72, 192, 112), Color32::from_rgb(16, 124, 56);
+    AMBER: Color32::from_rgb(240, 176, 52), Color32::from_rgb(176, 104, 0);
+    RED: Color32::from_rgb(236, 88, 78), Color32::from_rgb(196, 43, 28);
+    RED_BG: Color32::from_rgb(78, 36, 36), Color32::from_rgb(253, 224, 224);
+    BG: Color32::from_rgb(25, 26, 29), Color32::from_rgb(249, 249, 250);
+    NAV: Color32::from_rgb(20, 21, 23), Color32::from_rgb(238, 239, 242);
+    SURFACE: Color32::from_rgb(34, 36, 40), Color32::from_rgb(255, 255, 255);
+    SURFACE2: Color32::from_rgb(45, 48, 54), Color32::from_rgb(232, 234, 238);
+    HOVER: Color32::from_rgb(56, 60, 68), Color32::from_rgb(218, 222, 228);
+    BORDER: Color32::from_rgb(55, 59, 66), Color32::from_rgb(212, 215, 221);
+    TEXT: Color32::from_rgb(230, 232, 236), Color32::from_rgb(26, 27, 30);
+    MUTED: Color32::from_rgb(150, 155, 166), Color32::from_rgb(98, 103, 113);
+    FIELD: Color32::from_rgb(18, 19, 21), Color32::from_rgb(255, 255, 255);
+    /// Text on a tinted fill (ACCENT_BG(), SURFACE2(), RED_BG()): white on the
+    /// dark ones, ordinary text on the light ones.
+    ON_TINT: Color32::WHITE, Color32::from_rgb(26, 27, 30);
+    /// A strong outline (selected, hovered) that stands out from the fill.
+    STRONG: Color32::WHITE, Color32::from_rgb(26, 27, 30);
+    /// Darkens a pane the keyboard isn't in.
+    DIM: Color32::from_black_alpha(28), Color32::from_black_alpha(10);
+}
 
 /// Segoe Fluent Icons (Windows 11) / Segoe MDL2 Assets (Windows 10).
 pub mod icon {
@@ -155,8 +185,13 @@ pub fn install(ctx: &egui::Context) {
         mono.extend(icons);
     }
     ctx.set_fonts(fonts);
-
     ctx.set_theme(egui::Theme::Dark);
+    set_light(ctx, false);
+}
+
+/// Switch between the dark and light colours.
+pub fn set_light(ctx: &egui::Context, light: bool) {
+    LIGHT.store(light, Ordering::Relaxed);
     ctx.style_mut_of(egui::Theme::Dark, |s| {
         s.text_styles = [
             (TextStyle::Small, FontId::proportional(11.0)),
@@ -175,41 +210,48 @@ pub fn install(ctx: &egui::Context) {
         sp.icon_width_inner = 10.0;
 
         let v = &mut s.visuals;
-        v.dark_mode = true;
-        v.panel_fill = BG;
-        v.window_fill = SURFACE;
-        v.window_stroke = Stroke::new(1.0, BORDER);
+        v.dark_mode = !light;
+        v.override_text_color = None;
+        v.window_shadow = if light {
+            egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(40) }
+        } else {
+            egui::Visuals::dark().window_shadow
+        };
+        v.popup_shadow = v.window_shadow;
+        v.panel_fill = BG();
+        v.window_fill = SURFACE();
+        v.window_stroke = Stroke::new(1.0, BORDER());
         v.window_corner_radius = CornerRadius::same(10);
         v.menu_corner_radius = CornerRadius::same(8);
-        v.extreme_bg_color = FIELD;
-        v.text_edit_bg_color = Some(FIELD);
-        v.faint_bg_color = SURFACE;
-        v.code_bg_color = SURFACE2;
-        v.hyperlink_color = ACCENT;
-        v.warn_fg_color = AMBER;
-        v.error_fg_color = RED;
-        v.selection.bg_fill = ACCENT_BG;
-        v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+        v.extreme_bg_color = FIELD();
+        v.text_edit_bg_color = Some(FIELD());
+        v.faint_bg_color = SURFACE();
+        v.code_bg_color = SURFACE2();
+        v.hyperlink_color = ACCENT();
+        v.warn_fg_color = AMBER();
+        v.error_fg_color = RED();
+        v.selection.bg_fill = ACCENT_BG();
+        v.selection.stroke = Stroke::new(1.0, ON_TINT());
         v.interact_cursor = Some(egui::CursorIcon::PointingHand);
         v.striped = false;
         let r = CornerRadius::same(6);
         let w = &mut v.widgets;
-        w.noninteractive.bg_fill = SURFACE;
-        w.noninteractive.weak_bg_fill = SURFACE;
-        w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-        w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+        w.noninteractive.bg_fill = SURFACE();
+        w.noninteractive.weak_bg_fill = SURFACE();
+        w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER());
+        w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT());
         w.noninteractive.corner_radius = r;
         for (wv, fill, stroke) in [
-            (&mut w.inactive, SURFACE2, Stroke::NONE),
-            (&mut w.hovered, HOVER, Stroke::new(1.0, Color32::from_gray(90))),
-            (&mut w.active, Color32::from_rgb(66, 71, 80), Stroke::new(1.0, ACCENT)),
-            (&mut w.open, HOVER, Stroke::new(1.0, BORDER)),
+            (&mut w.inactive, SURFACE2(), Stroke::NONE),
+            (&mut w.hovered, HOVER(), Stroke::new(1.0, if light { Color32::from_gray(170) } else { Color32::from_gray(90) })),
+            (&mut w.active, if light { Color32::from_rgb(204, 209, 217) } else { Color32::from_rgb(66, 71, 80) }, Stroke::new(1.0, ACCENT())),
+            (&mut w.open, HOVER(), Stroke::new(1.0, BORDER())),
         ] {
             wv.bg_fill = fill;
             wv.weak_bg_fill = fill;
             wv.bg_stroke = stroke;
             wv.corner_radius = r;
-            wv.fg_stroke = Stroke::new(1.5, TEXT);
+            wv.fg_stroke = Stroke::new(1.5, TEXT());
             wv.expansion = 0.0;
         }
     });
@@ -231,7 +273,7 @@ pub fn button(ui: &mut egui::Ui, icon: &str, text: &str) -> Response {
 
 /// The main action: filled with the accent colour.
 pub fn primary(ui: &mut egui::Ui, enabled: bool, icon: &str, text: &str) -> Response {
-    let fill = if enabled { ACCENT } else { SURFACE2 };
+    let fill = if enabled { ACCENT() } else { SURFACE2() };
     ui.add_enabled(
         enabled,
         egui::Button::new(RichText::new(label(icon, text)).color(Color32::WHITE).strong())
@@ -245,9 +287,9 @@ pub fn danger(ui: &mut egui::Ui, strong: bool, icon: &str, text: &str) -> Respon
     let b = egui::Button::new(RichText::new(label(icon, text)).color(if strong {
         Color32::WHITE
     } else {
-        RED
+        RED()
     }));
-    ui.add(if strong { b.fill(RED) } else { b })
+    ui.add(if strong { b.fill(RED()) } else { b })
 }
 
 /// A borderless icon button, for small actions inside rows.
@@ -263,8 +305,8 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 
 pub fn card_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
+        .fill(SURFACE())
+        .stroke(Stroke::new(1.0, BORDER()))
         .corner_radius(10)
         .inner_margin(Margin::same(10))
 }
@@ -272,7 +314,7 @@ pub fn card_frame() -> egui::Frame {
 /// A card's title: an accent icon and a semibold word.
 pub fn title(ui: &mut egui::Ui, icon: &str, text: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(icon).size(15.0).color(ACCENT));
+        ui.label(RichText::new(icon).size(15.0).color(ACCENT()));
         ui.label(RichText::new(text).family(semibold()).size(14.5));
     });
     ui.add_space(2.0);
@@ -281,7 +323,7 @@ pub fn title(ui: &mut egui::Ui, icon: &str, text: &str) {
 /// A big page title.
 pub fn heading(ui: &mut egui::Ui, icon: &str, text: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(icon).size(18.0).color(ACCENT));
+        ui.label(RichText::new(icon).size(18.0).color(ACCENT()));
         ui.label(RichText::new(text).family(semibold()).size(18.0));
     });
 }
@@ -305,8 +347,8 @@ pub fn select_card(
     add: impl FnOnce(&mut egui::Ui),
 ) -> Response {
     let r = egui::Frame::new()
-        .fill(if selected { ACCENT_BG } else { SURFACE })
-        .stroke(Stroke::new(1.0, if selected { ACCENT } else { BORDER }))
+        .fill(if selected { ACCENT_BG() } else { SURFACE() })
+        .stroke(Stroke::new(1.0, if selected { ACCENT() } else { BORDER() }))
         .corner_radius(8)
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
@@ -318,7 +360,7 @@ pub fn select_card(
         .interact(Sense::click());
     if r.hovered() && !selected {
         ui.painter()
-            .rect_stroke(r.rect, 8, Stroke::new(1.0, MUTED), egui::StrokeKind::Inside);
+            .rect_stroke(r.rect, 8, Stroke::new(1.0, MUTED()), egui::StrokeKind::Inside);
     }
     ui.add_space(4.0);
     r
@@ -338,13 +380,13 @@ pub fn column_head(ui: &mut egui::Ui, width: f32, text: &str, right: bool) {
         align,
         text,
         FontId::new(11.5, semibold()),
-        MUTED,
+        MUTED(),
     );
 }
 
 /// Small grey text for a field's name.
 pub fn caption(ui: &mut egui::Ui, text: &str) -> Response {
-    ui.label(RichText::new(text).color(MUTED).size(12.0))
+    ui.label(RichText::new(text).color(MUTED()).size(12.0))
 }
 
 /// A small rounded count or note.
@@ -381,7 +423,7 @@ pub fn chip(
     let font = FontId::proportional(14.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), font.clone(), TEXT);
+        .layout_no_wrap(text.to_string(), font.clone(), TEXT());
     let x_w = if remove { 20.0 } else { 0.0 };
     let size = Vec2::new(galley.size().x + 20.0 + x_w, 26.0);
     let sense = if drag {
@@ -429,12 +471,12 @@ pub fn paint_chip(
     over_x: bool,
 ) {
     let (fill, stroke, fg) = if on {
-        (color.gamma_multiply(0.28), Stroke::new(1.0, color), TEXT)
+        (color.gamma_multiply(0.28), Stroke::new(1.0, color), TEXT())
     } else {
-        (Color32::TRANSPARENT, Stroke::new(1.0, BORDER), MUTED)
+        (Color32::TRANSPARENT, Stroke::new(1.0, BORDER()), MUTED())
     };
     let stroke = if hovered && !over_x {
-        Stroke::new(1.0, if on { Color32::WHITE } else { MUTED })
+        Stroke::new(1.0, if on { STRONG() } else { MUTED() })
     } else {
         stroke
     };
@@ -444,19 +486,19 @@ pub fn paint_chip(
         egui::Align2::LEFT_CENTER,
         text,
         FontId::proportional(14.0),
-        if hovered { TEXT } else { fg },
+        if hovered { TEXT() } else { fg },
     );
     if remove {
         let c = egui::pos2(rect.right() - 14.0, rect.center().y);
         if over_x {
-            p.circle_filled(c, 9.0, HOVER);
+            p.circle_filled(c, 9.0, HOVER());
         }
         p.text(
             c,
             egui::Align2::CENTER_CENTER,
             icon::CLOSE,
             FontId::proportional(10.0),
-            if over_x { Color32::WHITE } else { MUTED },
+            if over_x { ON_TINT() } else { MUTED() },
         );
     }
 }
@@ -472,25 +514,25 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool) -> Response {
     if ui.is_rect_visible(rect) {
         let t = ui.ctx().animate_bool_responsive(r.id, *on);
         let fill = if *on {
-            ACCENT
+            ACCENT()
         } else if r.hovered() {
-            HOVER
+            HOVER()
         } else {
-            SURFACE2
+            SURFACE2()
         };
         let p = ui.painter();
         p.rect(
             rect,
             11,
             fill,
-            Stroke::new(1.0, if *on { ACCENT } else { Color32::from_gray(95) }),
+            Stroke::new(1.0, if *on { ACCENT() } else if is_light() { Color32::from_gray(165) } else { Color32::from_gray(95) }),
             egui::StrokeKind::Inside,
         );
         let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
         p.circle_filled(
             egui::pos2(x, rect.center().y),
             7.0,
-            if *on { Color32::WHITE } else { MUTED },
+            if *on { Color32::WHITE } else { MUTED() },
         );
     }
     r
@@ -522,7 +564,7 @@ pub fn segmented<T: PartialEq + Copy>(
 ) -> bool {
     let mut changed = false;
     egui::Frame::new()
-        .fill(FIELD)
+        .fill(FIELD())
         .corner_radius(8)
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
@@ -531,9 +573,9 @@ pub fn segmented<T: PartialEq + Copy>(
                 for &(v, ic, text) in items {
                     let sel = *value == v;
                     let b = egui::Button::new(
-                        RichText::new(label(ic, text)).color(if sel { Color32::WHITE } else { MUTED }),
+                        RichText::new(label(ic, text)).color(if sel { Color32::WHITE } else { MUTED() }),
                     )
-                    .fill(if sel { ACCENT } else { Color32::TRANSPARENT })
+                    .fill(if sel { ACCENT() } else { Color32::TRANSPARENT })
                     .frame_when_inactive(sel)
                     .min_size(Vec2::new(0.0, 24.0));
                     if ui.add(b).clicked() && !sel {
@@ -557,10 +599,10 @@ pub fn days(ui: &mut egui::Ui, days: &mut Vec<u8>) -> bool {
             let on = days.contains(&d);
             let b = egui::Button::new(
                 RichText::new(*name)
-                    .color(if on { Color32::WHITE } else { MUTED })
+                    .color(if on { Color32::WHITE } else { MUTED() })
                     .strong(),
             )
-            .fill(if on { ACCENT } else { SURFACE2 })
+            .fill(if on { ACCENT() } else { SURFACE2() })
             .corner_radius(16)
             .min_size(Vec2::new(36.0, 32.0));
             if ui.add(b).clicked() {
@@ -598,13 +640,13 @@ pub fn time(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, minut
     let (mut h, mut m) = (*minute / 60, *minute % 60);
     let mut changed = false;
     egui::Frame::new()
-        .fill(FIELD)
+        .fill(FIELD())
         .corner_radius(6)
         .inner_margin(Margin::symmetric(4, 2))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.horizontal(|ui| {
-                ui.label(RichText::new(icon::CLOCK).color(MUTED));
+                ui.label(RichText::new(icon::CLOCK).color(MUTED()));
                 egui::ComboBox::from_id_salt(id.with("h"))
                     .selected_text(RichText::new(format!("{h:02}")).monospace().size(13.5))
                     .width(52.0)
@@ -654,7 +696,7 @@ pub fn dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
 pub fn bar(ui: &mut egui::Ui, width: f32, frac: f32, color: Color32) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(r, 4, SURFACE2);
+    p.rect_filled(r, 4, SURFACE2());
     let mut f = r;
     f.set_width((r.width() * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { 3.0 } else { 0.0 }));
     p.rect_filled(f, 4, color);

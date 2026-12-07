@@ -443,11 +443,11 @@ fn drives() -> Vec<btu_scan::drives::Drive> {
 pub fn color(bytes: u64) -> Color32 {
     const GIB: u64 = 1 << 30;
     if bytes >= 10 * GIB {
-        AMBER
+        AMBER()
     } else if bytes >= GIB {
-        TEXT
+        TEXT()
     } else {
-        MUTED
+        MUTED()
     }
 }
 
@@ -477,10 +477,10 @@ pub fn paint_right(ui: &egui::Ui, row: egui::Rect, left: f32, right: f32, bytes:
         && let Some(f) = share(bytes, of)
     {
         let r = egui::Rect::from_min_size(egui::pos2(bar_left, y - 3.0), egui::vec2(BAR_W, 6.0));
-        p.rect_filled(r, 2, style::SURFACE2);
+        p.rect_filled(r, 2, style::SURFACE2());
         let mut fill = r;
         fill.set_width((BAR_W * f).max(if f > 0.0 { 1.0 } else { 0.0 }));
-        p.rect_filled(fill, 2, ACCENT.gamma_multiply(0.85));
+        p.rect_filled(fill, 2, ACCENT().gamma_multiply(0.85));
     }
 }
 
@@ -581,10 +581,10 @@ pub fn controls(ui: &mut egui::Ui, here: Option<&str>) {
         }
         if !st.roots.is_empty() {
             ui.separator();
-            ui.label(RichText::new("Scanned").size(11.5).color(MUTED));
+            ui.label(RichText::new("Scanned").size(11.5).color(MUTED()));
             for r in &st.roots {
                 let when = get(r).map(|s| format!("{}, {}", human_bytes(s.bytes), btu_core::time::ago(s.at, now()))).unwrap_or_default();
-                ui.label(RichText::new(format!("{r}  ({when})")).size(11.5).color(MUTED));
+                ui.label(RichText::new(format!("{r}  ({when})")).size(11.5).color(MUTED()));
             }
         }
     });
@@ -593,17 +593,17 @@ pub fn controls(ui: &mut egui::Ui, here: Option<&str>) {
         ui.label(
             RichText::new(format!("Scanning {root}: {} files, {} ({} s)", thousands(*files), human_bytes(*bytes), took.as_secs()))
                 .size(11.5)
-                .color(MUTED),
+                .color(MUTED()),
         );
         if !st.queued.is_empty() {
-            ui.label(RichText::new(format!("+{} waiting", st.queued.len())).size(11.5).color(MUTED));
+            ui.label(RichText::new(format!("+{} waiting", st.queued.len())).size(11.5).color(MUTED()));
         }
         if style::icon_button(ui, icon::CLOSE, "Stop scanning").clicked() {
             stop();
         }
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     } else if let Some(h) = here.and_then(get) {
-        ui.label(RichText::new(describe(&h)).size(11.5).color(MUTED));
+        ui.label(RichText::new(describe(&h)).size(11.5).color(MUTED()));
     }
     match msg {
         Some(Err(e)) => {
@@ -615,7 +615,7 @@ pub fn controls(ui: &mut egui::Ui, here: Option<&str>) {
         None => {}
     }
     if let Some(e) = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::unique("sizes_msg"))) {
-        ui.colored_label(style::RED, e);
+        ui.colored_label(style::RED(), e);
     }
 }
 

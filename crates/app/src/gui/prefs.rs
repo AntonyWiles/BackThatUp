@@ -248,6 +248,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut share_act: Option<(ShareRow, bool)> = None;
     let mut compact = app.settings.explorer.compact;
     let mut double = app.settings.explorer.tree_double_click;
+    let mut light = app.settings.light;
 
     style::page_header(ui, icon::SETTINGS, "Settings", |_| {});
     egui::ScrollArea::vertical().id_salt("settings_scroll").show(ui, |ui| {
@@ -257,6 +258,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.set_width(ui.available_width());
             style::title(ui, icon::LIST, "View");
             ui.horizontal(|ui| {
+                ui.label("Theme");
+                egui::ComboBox::from_id_salt("view_theme")
+                    .width(140.0)
+                    .selected_text(if light { "Light" } else { "Dark" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut light, false, "Dark");
+                        ui.selectable_value(&mut light, true, "Light");
+                    });
+            });
+            ui.horizontal(|ui| {
                 ui.label("Spacing");
                 egui::ComboBox::from_id_salt("view_spacing")
                     .width(140.0)
@@ -265,7 +276,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         ui.selectable_value(&mut compact, false, "Comfortable");
                         ui.selectable_value(&mut compact, true, "Compact");
                     });
-                ui.label(RichText::new("Compact spaces files and the sidebar like File Explorer").color(MUTED));
+                ui.label(RichText::new("Compact spaces files and the sidebar like File Explorer").color(MUTED()));
             });
             ui.horizontal(|ui| {
                 ui.label("Expand folders");
@@ -285,10 +296,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             style::title(ui, icon::SHIELD, "Administrator rights");
             ui.horizontal(|ui| {
                 if elevated {
-                    style::dot(ui, GREEN, 5.0);
+                    style::dot(ui, GREEN(), 5.0);
                     ui.label("Administrator");
                 } else {
-                    style::dot(ui, AMBER, 5.0);
+                    style::dot(ui, AMBER(), 5.0);
                     ui.label("Not administrator");
                     if style::primary(ui, true, icon::SHIELD, "Restart as administrator").clicked() {
                         restart = true;
@@ -310,10 +321,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let (color, text) = match &svc {
-                    Ok(State::Running) => (GREEN, "Running".to_string()),
+                    Ok(State::Running) => (GREEN(), "Running".to_string()),
                     Ok(State::NotInstalled) => (Color32::GRAY, "Not installed".to_string()),
-                    Ok(s) => (AMBER, capital(&s.describe())),
-                    Err(e) => (style::RED, e.clone()),
+                    Ok(s) => (AMBER(), capital(&s.describe())),
+                    Err(e) => (style::RED(), e.clone()),
                 };
                 style::dot(ui, color, 5.0);
                 ui.label(RichText::new(text).family(style::semibold()));
@@ -351,15 +362,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         ui.label(&row.unc);
                         ui.horizontal(|ui| match &row.user {
                             Some(u) => {
-                                style::dot(ui, GREEN, 4.0);
+                                style::dot(ui, GREEN(), 4.0);
                                 ui.label(u);
                             }
                             None if elevated => {
-                                style::dot(ui, AMBER, 4.0);
-                                ui.label(RichText::new("Not signed in").color(AMBER));
+                                style::dot(ui, AMBER(), 4.0);
+                                ui.label(RichText::new("Not signed in").color(AMBER()));
                             }
                             None => {
-                                ui.label(RichText::new("?").color(MUTED));
+                                ui.label(RichText::new("?").color(MUTED()));
                             }
                         });
                         ui.horizontal(|ui| {
@@ -403,7 +414,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                      Secure Boot on."
                 })
                 .size(11.5)
-                .color(MUTED),
+                .color(MUTED()),
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -435,7 +446,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ("Settings", crate::settings::path(&app.store)),
                     ("Log", dir.join("logs")),
                 ] {
-                    ui.label(RichText::new(what).color(MUTED));
+                    ui.label(RichText::new(what).color(MUTED()));
                     ui.label(path.to_string_lossy());
                     ui.end_row();
                 }
@@ -456,6 +467,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if compact != app.settings.explorer.compact || double != app.settings.explorer.tree_double_click {
         app.settings.explorer.compact = compact;
         app.settings.explorer.tree_double_click = double;
+        app.save_settings();
+    }
+    if light != app.settings.light {
+        app.settings.light = light;
+        style::set_light(ctx, light);
         app.save_settings();
     }
     if always_changed {

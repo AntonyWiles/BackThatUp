@@ -180,7 +180,7 @@ impl Soft {
                 super::folder_dialog::set_owner(w.hwnd.get());
                 btu_shell::set_owner(w.hwnd.get());
                 let c = |c: egui::Color32| [c.r(), c.g(), c.b()];
-                btu_shell::style_title_bar(w.hwnd.get(), c(super::style::NAV), c(super::style::TEXT));
+                btu_shell::style_title_bar(w.hwnd.get(), c(super::style::NAV()), c(super::style::TEXT()));
                 crate::elevate::map_pending(w.hwnd.get());
                 if self.elevated {
                     super::dropfiles::accept(w.hwnd.get());

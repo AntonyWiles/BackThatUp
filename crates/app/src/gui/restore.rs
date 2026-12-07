@@ -233,7 +233,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             });
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(style::label(ic, kind)).size(11.5).color(MUTED),
+                                    RichText::new(style::label(ic, kind)).size(11.5).color(MUTED()),
                                 )
                                 .truncate(),
                             );
@@ -241,7 +241,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 egui::Label::new(
                                     RichText::new(style::label(icon::FORWARD, &j.destination))
                                         .size(11.5)
-                                        .color(MUTED),
+                                        .color(MUTED()),
                                 )
                                 .truncate(),
                             );
@@ -300,7 +300,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 style::title(ui, icon::LIBRARY, "Snapshots");
-                style::badge(ui, &app.restore.snaps.len().to_string(), MUTED, style::SURFACE2);
+                style::badge(ui, &app.restore.snaps.len().to_string(), MUTED(), style::SURFACE2());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(!busy, egui::Button::new(style::label(icon::SEARCH, "Full check")))
@@ -318,7 +318,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             });
             ui.add(
                 egui::Label::new(
-                    RichText::new(repo_path.to_string_lossy()).size(11.5).color(MUTED),
+                    RichText::new(repo_path.to_string_lossy()).size(11.5).color(MUTED()),
                 )
                 .truncate(),
             );
@@ -336,7 +336,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                         .size(13.0),
                                 );
                                 ui.label(
-                                    RichText::new(time::ago(s.time, now)).size(11.5).color(MUTED),
+                                    RichText::new(time::ago(s.time, now)).size(11.5).color(MUTED()),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -345,7 +345,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                             RichText::new(id.get(..8).unwrap_or(id))
                                                 .monospace()
                                                 .size(11.0)
-                                                .color(MUTED),
+                                                .color(MUTED()),
                                         );
                                     },
                                 );
@@ -362,14 +362,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 egui::Label::new(
                                     RichText::new(format!("{detail} · {}", s.source))
                                         .size(11.5)
-                                        .color(MUTED),
+                                        .color(MUTED()),
                                 )
                                 .truncate(),
                             );
                             let tags: Vec<(&str, Color32)> = [
-                                (s.is_image(), "Partition image", ACCENT),
-                                (!s.is_image() && s.is_partition(), "Partition", ACCENT),
-                                (s.vss, "Shadow copy", MUTED),
+                                (s.is_image(), "Partition image", ACCENT()),
+                                (!s.is_image() && s.is_partition(), "Partition", ACCENT()),
+                                (s.vss, "Shadow copy", MUTED()),
                             ]
                             .into_iter()
                             .filter(|t| t.0)
@@ -378,14 +378,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             if !tags.is_empty() || !s.errors.is_empty() {
                                 ui.horizontal(|ui| {
                                     for (t, c) in tags {
-                                        style::badge(ui, t, c, style::SURFACE2);
+                                        style::badge(ui, t, c, style::SURFACE2());
                                     }
                                     if !s.errors.is_empty() {
                                         style::badge(
                                             ui,
                                             &format!("{} unreadable", s.errors.len()),
-                                            AMBER,
-                                            style::SURFACE2,
+                                            AMBER(),
+                                            style::SURFACE2(),
                                         );
                                     }
                                 });
@@ -396,7 +396,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         }
                     }
                     if app.restore.snaps.is_empty() {
-                        ui.label(RichText::new("No snapshots").color(MUTED));
+                        ui.label(RichText::new("No snapshots").color(MUTED()));
                     }
                 });
         });
@@ -461,7 +461,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 }
                 if !is_image && !v.pick.is_empty() {
                     ui.add_space(8.0);
-                    if style::chip(ui, &v.pick, true, ACCENT, true, false).removed {
+                    if style::chip(ui, &v.pick, true, ACCENT(), true, false).removed {
                         v.pick.clear();
                     }
                 }
@@ -504,8 +504,8 @@ fn folder_versions(app: &mut App, ui: &mut egui::Ui, job: &str) {
         style::badge(
             ui,
             &format!("{} versions", app.restore.versions.len()),
-            MUTED,
-            style::SURFACE2,
+            MUTED(),
+            style::SURFACE2(),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if style::button(ui, icon::OPEN_FOLDER, "Open destination").clicked() {
@@ -518,7 +518,7 @@ fn folder_versions(app: &mut App, ui: &mut egui::Ui, job: &str) {
             }
         });
     });
-    ui.add(egui::Label::new(RichText::new(&dest).size(11.5).color(MUTED)).truncate());
+    ui.add(egui::Label::new(RichText::new(&dest).size(11.5).color(MUTED())).truncate());
     ui.add_space(6.0);
     let w = ui.available_width();
     let (when_w, ago_w, open_w) = (190.0, 160.0, 90.0);
@@ -539,16 +539,16 @@ fn folder_versions(app: &mut App, ui: &mut egui::Ui, job: &str) {
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), Sense::click());
                 let p = ui.painter();
                 if resp.hovered() {
-                    p.rect_filled(r, 4, style::HOVER);
+                    p.rect_filled(r, 4, style::HOVER());
                 } else if i % 2 == 1 {
-                    p.rect_filled(r, 0, style::SURFACE);
+                    p.rect_filled(r, 0, style::SURFACE());
                 }
                 let y = r.center().y;
                 let x = r.left() + 6.0;
-                p.text(egui::pos2(x, y), Align2::LEFT_CENTER, icon::FOLDER, FontId::proportional(13.0), AMBER);
-                p.text(egui::pos2(x + 22.0, y), Align2::LEFT_CENTER, &v.name, FontId::proportional(13.0), style::TEXT);
-                p.text(egui::pos2(r.left() + name_w + 6.0, y), Align2::LEFT_CENTER, time::format(v.time), FontId::proportional(13.0), MUTED);
-                p.text(egui::pos2(r.left() + name_w + when_w + 6.0, y), Align2::LEFT_CENTER, time::ago(v.time, now), FontId::proportional(12.0), MUTED);
+                p.text(egui::pos2(x, y), Align2::LEFT_CENTER, icon::FOLDER, FontId::proportional(13.0), AMBER());
+                p.text(egui::pos2(x + 22.0, y), Align2::LEFT_CENTER, &v.name, FontId::proportional(13.0), style::TEXT());
+                p.text(egui::pos2(r.left() + name_w + 6.0, y), Align2::LEFT_CENTER, time::format(v.time), FontId::proportional(13.0), MUTED());
+                p.text(egui::pos2(r.left() + name_w + when_w + 6.0, y), Align2::LEFT_CENTER, time::ago(v.time, now), FontId::proportional(12.0), MUTED());
                 let b = egui::Rect::from_min_size(
                     egui::pos2(r.left() + name_w + when_w + ago_w, r.top() + 1.0),
                     egui::vec2(open_w - 10.0, ROW_H - 2.0),
@@ -562,7 +562,7 @@ fn folder_versions(app: &mut App, ui: &mut egui::Ui, job: &str) {
                 }
             }
             if app.restore.versions.is_empty() {
-                ui.label(RichText::new("No versions").color(MUTED));
+                ui.label(RichText::new("No versions").color(MUTED()));
             }
         });
     if let Some(p) = open {
@@ -596,7 +596,7 @@ fn image_card(ui: &mut egui::Ui, snap: &Snapshot, img: &btu_core::snapshot::Part
                 meta.push("System partition".into());
             }
             if !meta.is_empty() {
-                ui.label(RichText::new(meta.join("  ·  ")).color(ACCENT));
+                ui.label(RichText::new(meta.join("  ·  ")).color(ACCENT()));
             }
         }
         ui.add_space(6.0);
@@ -617,7 +617,7 @@ fn image_card(ui: &mut egui::Ui, snap: &Snapshot, img: &btu_core::snapshot::Part
                 if val.is_empty() || (k == "Image file size" && img.container.is_empty()) {
                     continue;
                 }
-                ui.label(RichText::new(k).color(MUTED));
+                ui.label(RichText::new(k).color(MUTED()));
                 ui.label(val);
                 ui.end_row();
             }
@@ -642,7 +642,7 @@ fn browser(v: &mut View, sel: usize, ui: &mut egui::Ui) {
                 None => format!("Disk {d}"),
             });
         }
-        ui.label(RichText::new(style::label(icon::DISC, &meta.join(" · "))).size(11.5).color(MUTED));
+        ui.label(RichText::new(style::label(icon::DISC, &meta.join(" · "))).size(11.5).color(MUTED()));
     }
 
     // Breadcrumb, with a button to go up.
@@ -660,7 +660,7 @@ fn browser(v: &mut View, sel: usize, ui: &mut egui::Ui) {
         }
         let mut acc = String::new();
         for part in v.cwd.split('/').filter(|p| !p.is_empty()) {
-            ui.label(RichText::new("›").color(MUTED));
+            ui.label(RichText::new("›").color(MUTED()));
             if !acc.is_empty() {
                 acc.push('/');
             }
@@ -692,7 +692,7 @@ fn browser(v: &mut View, sel: usize, ui: &mut egui::Ui) {
     });
     let mut pick = None;
     if items.is_empty() {
-        ui.label(RichText::new("Empty").color(MUTED));
+        ui.label(RichText::new("Empty").color(MUTED()));
     }
     ui.spacing_mut().item_spacing.y = 0.0;
     egui::ScrollArea::vertical()
@@ -706,15 +706,15 @@ fn browser(v: &mut View, sel: usize, ui: &mut egui::Ui) {
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), Sense::click());
                 let p = ui.painter();
                 if v.pick == e.path {
-                    p.rect_filled(r, 4, ACCENT_BG);
+                    p.rect_filled(r, 4, ACCENT_BG());
                 } else if resp.hovered() {
-                    p.rect_filled(r, 4, style::HOVER);
+                    p.rect_filled(r, 4, style::HOVER());
                 } else if (range.start + n) % 2 == 1 {
-                    p.rect_filled(r, 0, style::SURFACE);
+                    p.rect_filled(r, 0, style::SURFACE());
                 }
                 let y = r.center().y;
                 let x = r.left() + 6.0;
-                let (ic, c) = if dir { (icon::FOLDER, AMBER) } else { (icon::FILE, MUTED) };
+                let (ic, c) = if dir { (icon::FOLDER, AMBER()) } else { (icon::FILE, MUTED()) };
                 p.text(egui::pos2(x, y), Align2::LEFT_CENTER, ic, FontId::proportional(13.0), c);
                 let name_r = egui::Rect::from_x_y_ranges((x + 22.0)..=(r.left() + name_w - 6.0), r.y_range());
                 p.with_clip_rect(name_r).text(
@@ -722,7 +722,7 @@ fn browser(v: &mut View, sel: usize, ui: &mut egui::Ui) {
                     Align2::LEFT_CENTER,
                     name,
                     FontId::proportional(13.0),
-                    style::TEXT,
+                    style::TEXT(),
                 );
                 if !dir {
                     p.text(
@@ -730,14 +730,14 @@ fn browser(v: &mut View, sel: usize, ui: &mut egui::Ui) {
                         Align2::RIGHT_CENTER,
                         human_bytes(e.size),
                         FontId::proportional(12.5),
-                        MUTED,
+                        MUTED(),
                     );
                     p.text(
                         egui::pos2(r.left() + name_w + size_w + 6.0, y),
                         Align2::LEFT_CENTER,
                         time::format((e.mtime_ns.max(0) / 1_000_000_000) as u64),
                         FontId::proportional(12.5),
-                        MUTED,
+                        MUTED(),
                     );
                 }
                 if resp.clicked() {
