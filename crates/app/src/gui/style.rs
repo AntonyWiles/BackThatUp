@@ -211,6 +211,14 @@ pub fn set_light(ctx: &egui::Context, light: bool) {
 
         let v = &mut s.visuals;
         v.dark_mode = !light;
+        // Glyph edges: the dark curve thickens light text on a dark ground;
+        // used for dark text on white it makes letters heavy and smudged, so
+        // the light colours take the rasteriser's coverage as it is.
+        v.text_options.color_transfer_function = if light {
+            egui::epaint::FontColorTransferFunction::LIGHT_MODE_DEFAULT
+        } else {
+            egui::epaint::FontColorTransferFunction::DARK_MODE_DEFAULT
+        };
         v.override_text_color = None;
         v.window_shadow = if light {
             egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(40) }
