@@ -122,6 +122,9 @@ pub mod icon {
     pub const OPEN_WITH: &str = "\u{E7AC}";
     pub const LINK: &str = "\u{E71B}";
     pub const PIN: &str = "\u{E718}";
+    pub const MONITOR: &str = "\u{E7F4}";
+    pub const DOWNLOAD: &str = "\u{E896}";
+    pub const DOCUMENT: &str = "\u{E8A5}";
     pub const UNPIN: &str = "\u{E77A}";
     pub const UP_SMALL: &str = "\u{E70E}";
     pub const DOWN_SMALL: &str = "\u{E70D}";

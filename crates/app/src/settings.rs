@@ -20,8 +20,12 @@ pub struct Settings {
     pub verify_restore: bool,
     /// The Cleanup tab's options.
     pub clean: CleanPrefs,
-    /// Folders pinned to the sidebar, after the standard ones.
+    /// Folders pinned to the sidebar, in order. The standard folders are
+    /// put here once ([`Settings::pins_set`]); after that every pin is the
+    /// user's to keep or remove.
     pub pins: Vec<String>,
+    /// The standard folders have been pinned (once, on the first run).
+    pub pins_set: bool,
     /// How folder views are sorted and what they show.
     pub explorer: ExplorerPrefs,
     /// The tabs and panes open when the window was last closed.
@@ -198,6 +202,7 @@ impl Default for Settings {
             verify_restore: true,
             clean: CleanPrefs::default(),
             pins: Vec::new(),
+            pins_set: false,
             explorer: ExplorerPrefs::default(),
             session: None,
             light: false,
@@ -258,6 +263,20 @@ impl Settings {
         self.explorer = self.explorer.with_view(FolderView::default());
         self.folders.clear();
         self.layout = Layout::default();
+    }
+
+    /// Pin the standard folders `defaults`, ahead of any pinned already,
+    /// the first time only: a pin removed later stays removed. True if the
+    /// pins changed.
+    pub fn seed_pins(&mut self, defaults: Vec<String>) -> bool {
+        if self.pins_set {
+            return false;
+        }
+        self.pins_set = true;
+        let mut pins: Vec<String> = defaults.into_iter().filter(|d| !self.pins.iter().any(|p| p.eq_ignore_ascii_case(d))).collect();
+        pins.append(&mut self.pins);
+        self.pins = pins;
+        true
     }
 
     /// The saved settings; defaults if the file is missing or unreadable.
@@ -349,6 +368,18 @@ mod tests {
         assert_eq!(s.layout, Layout::default());
         assert_eq!(folder_key("C:"), folder_key(r"c:\"));
         assert_eq!(folder_key(r"C:\X\"), "c:\\x");
+    }
+
+    #[test]
+    fn standard_pins_come_once() {
+        let mut s = Settings { pins: vec![r"D:\Projects".into(), r"C:\Users\me\Music".into()], ..Settings::default() };
+        let std = || vec![r"C:\Users\me\Desktop".to_string(), r"C:\Users\me\Music".to_string()];
+        assert!(s.seed_pins(std()));
+        assert_eq!(s.pins, [r"C:\Users\me\Desktop", r"D:\Projects", r"C:\Users\me\Music"]);
+        // Removed by the user: not put back.
+        s.pins.retain(|p| !p.ends_with("Desktop"));
+        assert!(!s.seed_pins(std()));
+        assert_eq!(s.pins, [r"D:\Projects", r"C:\Users\me\Music"]);
     }
 
     #[test]

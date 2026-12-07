@@ -954,6 +954,8 @@ fn section_head(ui: &mut egui::Ui, app: &mut App, key: &'static str, title: &str
 pub(super) enum Glyph<'a> {
     Font(&'a str),
     Shell(&'a str),
+    /// A pinned folder's own icon ([`pin_glyph`]).
+    Pin(&'a str),
 }
 
 /// What a sidebar row shows besides its glyph and name.
@@ -1022,6 +1024,16 @@ pub(super) fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Opt
             ui.painter().text(ir.center(), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(14.0), if selected { ACCENT() } else { MUTED() });
         }
         Glyph::Shell(path) => app.icons.paint(ui.painter(), ir, path, true, true),
+        Glyph::Pin(path) => {
+            let bg = if selected {
+                ACCENT_BG()
+            } else if r.hovered() {
+                SURFACE()
+            } else {
+                NAV()
+            };
+            pin_glyph(ui.painter(), ir, path, bg);
+        }
     }
     let mut right_edge = rect.right() - 6.0;
     if let Some((t, c)) = &deco.right {
@@ -1081,6 +1093,11 @@ pub(super) trait Folders {
     fn selected(&self, app: &App, path: &str) -> bool;
     /// Before the row is drawn: what it shows besides its name.
     fn deco(&mut self, app: &mut App, ui: &egui::Ui, depth: usize, name: &str, path: &str) -> Deco;
+    /// The row's icon: the shell's for the folder, unless the tree has its
+    /// own for it.
+    fn glyph<'p>(&self, _depth: usize, path: &'p str) -> Glyph<'p> {
+        Glyph::Shell(path)
+    }
     /// Takes dropped files.
     fn drop(&self) -> bool {
         false
@@ -1101,7 +1118,7 @@ pub(super) fn folder_tree(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context,
     // A folder known to have no subfolders gets no arrow.
     let arrow = (!f.tree(app).known_empty(path)).then_some(open);
     let deco = f.deco(app, ui, depth, name, path);
-    let row = side_row(ui, app, depth, arrow, sel, Glyph::Shell(path), name, f.drop().then_some(path), &deco);
+    let row = side_row(ui, app, depth, arrow, sel, f.glyph(depth, path), name, f.drop().then_some(path), &deco);
     // Only when the row is out of view: a row already on screen stays put,
     // so a click never moves the tree under the pointer.
     if sel && f.tree(app).take_scroll() && !ui.clip_rect().contains_rect(row.r.rect) {
@@ -1166,6 +1183,11 @@ impl Folders for Places<'_> {
         true
     }
 
+    /// A pin shows our own icon, not the shell's.
+    fn glyph<'p>(&self, depth: usize, path: &'p str) -> Glyph<'p> {
+        if depth == 0 && self.pinned { Glyph::Pin(path) } else { Glyph::Shell(path) }
+    }
+
     fn row(&mut self, app: &mut App, ui: &mut egui::Ui, depth: usize, path: &str, sel: bool, row: Row) {
         let root = depth == 0;
         if root && let Some(used) = self.usage {
@@ -1215,10 +1237,10 @@ fn reveal(app: &mut App, here: &Place, ctx: &egui::Context) {
         return;
     };
     let roots: Vec<String> = app
-        .known
+        .settings
+        .pins
         .iter()
-        .map(|k| k.1.clone())
-        .chain(app.settings.pins.iter().cloned())
+        .cloned()
         .chain(app.drives.iter().filter(|d| d.total.is_some()).map(|d| d.root.clone()))
         .collect();
     // Folders saved open before each root kept its own, once the drives
@@ -1261,15 +1283,9 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         go(app, Place::Page(Tab::Home));
                     }
                     if section_head(ui, app, "pinned", "Pinned") {
-                        let known: Vec<(String, String)> = app.known.clone();
-                        let pins = app.settings.pins.clone();
-                        for (name, path, pinned) in known
-                            .into_iter()
-                            .map(|(n, p)| (n, p, false))
-                            .chain(pins.into_iter().map(|p| (folder_title(&p), p, true)))
-                        {
-                            let mut f = Places { here: &here, acts: &mut acts, pinned, hover: path.clone(), usage: None, root: path.clone() };
-                            folder_tree(ui, app, ctx, &mut f, 0, &name, &path);
+                        for path in app.settings.pins.clone() {
+                            let mut f = Places { here: &here, acts: &mut acts, pinned: true, hover: path.clone(), usage: None, root: path.clone() };
+                            folder_tree(ui, app, ctx, &mut f, 0, &folder_title(&path), &path);
                         }
                     }
                     if section_head(ui, app, "drives", "Drives") {
@@ -1344,14 +1360,17 @@ pub fn home(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.add_space(6.0);
         ui.label(RichText::new("Quick access").size(15.0).family(style::semibold()));
         ui.add_space(6.0);
-        let mut folders: Vec<(String, String)> = app.known.clone();
-        folders.extend(app.settings.pins.iter().map(|p| (folder_title(p), p.clone())));
+        let folders: Vec<(String, String)> = app.settings.pins.iter().map(|p| (folder_title(p), p.clone())).collect();
+        if folders.is_empty() {
+            ui.label(RichText::new("Nothing pinned. Right-click a folder and pick Pin to sidebar.").color(MUTED()));
+        }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
             for (name, path) in &folders {
                 let r = card_click(ui, vec2(210.0, 62.0), |ui, rect| {
-                    let ir = Rect::from_center_size(rect.left_center() + vec2(26.0, 0.0), vec2(16.0, 16.0));
-                    app.icons.paint(ui.painter(), ir.expand(4.0), path, true, true);
+                    let ir = Rect::from_center_size(rect.left_center() + vec2(26.0, 0.0), vec2(24.0, 24.0));
+                    let hovered = ui.rect_contains_pointer(rect);
+                    pin_glyph(ui.painter(), ir, path, if hovered { HOVER() } else { SURFACE() });
                     ui.painter().text(rect.left_center() + vec2(50.0, -8.0), egui::Align2::LEFT_CENTER, name, egui::FontId::new(13.0, style::semibold()), TEXT());
                     let short = if path.chars().count() > 26 { format!("...{}", path.chars().rev().take(23).collect::<Vec<_>>().into_iter().rev().collect::<String>()) } else { path.clone() };
                     ui.painter().text(rect.left_center() + vec2(50.0, 10.0), egui::Align2::LEFT_CENTER, short, egui::FontId::proportional(11.0), MUTED());
@@ -1362,7 +1381,10 @@ pub fn home(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 if r.middle_clicked() {
                     acts.push(explorer::Act::NewTab(path.clone()));
                 }
-                r.on_hover_text(path);
+                let r = r.on_hover_text(path);
+                if let Some(a) = folder_menu(&r, path, true) {
+                    acts.push(a);
+                }
             }
         });
         ui.add_space(18.0);
@@ -1432,13 +1454,47 @@ pub fn home(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
 }
 
-/// The standard folders for the sidebar, in order.
-pub fn known_folders() -> Vec<(String, String)> {
+/// Where the standard folders (Desktop, Downloads...) are, in order: the
+/// pins a first run starts with.
+pub fn standard_folders() -> Vec<String> {
     btu_shell::com_init();
-    Known::PINNED
-        .iter()
-        .filter_map(|k| k.path().filter(|p| Path::new(p).is_dir()).map(|p| (k.name().to_string(), p)))
-        .collect()
+    Known::PINNED.iter().filter_map(|k| k.path().filter(|p| Path::new(p).is_dir())).collect()
+}
+
+/// What a pinned folder is, by its name: its glyph and colour.
+fn pin_kind(path: &str) -> (&'static str, Color32) {
+    let name = path.trim_end_matches('\\').rsplit('\\').next().unwrap_or("").to_lowercase();
+    if name.len() == 2 && name.ends_with(':') {
+        return (icon::DRIVE, Color32::from_rgb(150, 160, 176));
+    }
+    match name.as_str() {
+        "desktop" => (icon::MONITOR, Color32::from_rgb(86, 156, 240)),
+        "downloads" => (icon::DOWNLOAD, Color32::from_rgb(64, 186, 128)),
+        "documents" => (icon::DOCUMENT, Color32::from_rgb(132, 150, 230)),
+        "pictures" => (icon::PHOTO, Color32::from_rgb(52, 186, 196)),
+        "music" => (icon::MUSIC, Color32::from_rgb(234, 104, 150)),
+        "videos" => (icon::VIDEO, Color32::from_rgb(170, 120, 236)),
+        _ => (icon::FOLDER, Color32::from_rgb(240, 186, 70)),
+    }
+}
+
+/// A pinned folder's own icon: a glyph for what it is, and its drive
+/// letter on a small badge at the bottom right corner. `bg` is what it is
+/// drawn on (it rings the badge).
+pub(super) fn pin_glyph(p: &egui::Painter, rect: Rect, path: &str, bg: Color32) {
+    let (g, c) = pin_kind(path);
+    let s = rect.height();
+    p.text(rect.center() - vec2(s * 0.1, s * 0.1), egui::Align2::CENTER_CENTER, g, egui::FontId::proportional(s * 0.86), c);
+    let letter = path.chars().next().filter(|l| l.is_ascii_alphabetic() && path[1..].starts_with(':'));
+    let Some(l) = letter else { return };
+    let font = egui::FontId::new((s * 0.52).max(8.0), style::semibold());
+    let gal = p.layout_no_wrap(l.to_ascii_uppercase().to_string(), font, Color32::WHITE);
+    let size = vec2(gal.size().x + s * 0.22, gal.size().y.min(s * 0.62)).max(vec2(s * 0.56, 0.0));
+    let badge = Rect::from_min_size(rect.right_bottom() + vec2(s * 0.2, s * 0.15) - size, size);
+    // Cut out of the glyph by a ring of the background.
+    p.rect_filled(badge.expand(1.0), 3, bg);
+    p.rect_filled(badge, 3, c.gamma_multiply(0.85));
+    p.galley(badge.center() - gal.size() / 2.0, gal, Color32::WHITE);
 }
 
 #[cfg(test)]

@@ -201,8 +201,6 @@ pub struct App {
     icons: icons::Icons,
     /// The app-wide settings the explorer uses (pins, sort, hidden files).
     settings: crate::settings::Settings,
-    /// Desktop, Downloads... as (name, path), read once.
-    known: Vec<(String, String)>,
     ops_tx: std::sync::mpsc::Sender<explorer::OpDone>,
     ops_rx: std::sync::mpsc::Receiver<explorer::OpDone>,
     /// Lower-case paths last cut to the clipboard (shown dimmed).
@@ -313,7 +311,6 @@ impl App {
             cur: 0,
             icons: icons::Icons::new(ctx),
             settings: crate::settings::Settings::load(&store_for_settings),
-            known: if recovery { Vec::new() } else { chrome::known_folders() },
             ops_tx,
             ops_rx,
             cut: Default::default(),
@@ -337,6 +334,9 @@ impl App {
             // The recovery window keeps the dark colours.
             style::set_light(ctx, app.settings.light);
             app.tidy_jobs();
+            if app.settings.seed_pins(chrome::standard_folders()) {
+                app.save_settings();
+            }
             if let Some(s) = app.settings.session.clone() {
                 chrome::restore_session(&mut app, &s);
             }
@@ -400,6 +400,7 @@ impl App {
     fn save_settings(&mut self) {
         let mut s = crate::settings::Settings::load(&self.store);
         s.pins = self.settings.pins.clone();
+        s.pins_set = self.settings.pins_set;
         s.explorer = self.settings.explorer;
         s.session = self.settings.session.clone();
         s.light = self.settings.light;
