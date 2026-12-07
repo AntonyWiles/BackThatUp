@@ -708,8 +708,16 @@ fn address_bar(app: &mut App, ui: &mut egui::Ui, width: f32) {
             .show(ui, |ui| {
                 ui.set_width(width - 14.0);
                 ui.set_height(h - 2.0);
-                ui.centered_and_justified(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut text).id(id).frame(egui::Frame::NONE).hint_text("Type a path"))
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut text)
+                            .id(id)
+                            .frame(egui::Frame::NONE)
+                            .font(egui::FontId::proportional(13.0))
+                            .align(egui::Align2::LEFT_CENTER)
+                            .desired_width(f32::INFINITY),
+                    )
                 })
                 .inner
             })
@@ -732,7 +740,11 @@ fn address_bar(app: &mut App, ui: &mut egui::Ui, width: f32) {
         }
         return;
     }
-    let resp = field_frame().show(ui, |ui| {
+    // The whole bar is claimed first so the crumbs, added on top of it, get
+    // their own clicks; a click anywhere else on the bar starts editing.
+    let (rect, bar) = ui.allocate_exact_size(vec2(width, h), Sense::click());
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("address_bar").max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let resp = field_frame().show(&mut child, |ui| {
         ui.set_width(width - 14.0);
         ui.set_height(h - 2.0);
         ui.horizontal_centered(|ui| {
@@ -744,7 +756,9 @@ fn address_bar(app: &mut App, ui: &mut egui::Ui, width: f32) {
                 app.icons.paint(ui.painter(), Rect::from_center_size(ir.center(), vec2(16.0, 16.0)), &dir, true, true);
                 for (k, (label, path)) in crumbs(&dir).into_iter().enumerate() {
                     if k > 0 {
-                        ui.label(RichText::new(icon::CHEVRON_RIGHT).size(9.0).color(MUTED));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(icon::CHEVRON_RIGHT).size(12.0).color(MUTED));
+                        ui.add_space(4.0);
                     }
                     if ui.add(egui::Button::new(RichText::new(label).size(13.0)).frame(false)).clicked() {
                         target = Some(path);
@@ -756,7 +770,9 @@ fn address_bar(app: &mut App, ui: &mut egui::Ui, width: f32) {
                 ui.add_space(8.0);
                 if let Some(s) = section {
                     ui.label(RichText::new(s).size(13.0).color(MUTED));
-                    ui.label(RichText::new(format!("  {}  ", icon::CHEVRON_RIGHT)).size(9.0).color(MUTED));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(icon::CHEVRON_RIGHT).size(12.0).color(MUTED));
+                    ui.add_space(8.0);
                 }
                 ui.label(RichText::new(name).size(13.0));
             }
@@ -766,11 +782,8 @@ fn address_bar(app: &mut App, ui: &mut egui::Ui, width: f32) {
     });
     if let Some(t) = resp.inner {
         go(app, Place::Folder(t));
-    } else {
-        let r = ui.interact(resp.response.rect, egui::Id::unique("address_click"), Sense::click());
-        if r.clicked() {
-            app.address_edit = Some(address_text(app));
-        }
+    } else if bar.clicked() {
+        app.address_edit = Some(address_text(app));
     }
 }
 
