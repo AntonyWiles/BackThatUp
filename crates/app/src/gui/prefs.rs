@@ -1,5 +1,6 @@
-//! The Settings tab: view, administrator rights, the background service, the
-//! recovery ISO and where BackThatUp keeps its files.
+//! The Settings tab, one section at a time (picked in a list on its left):
+//! view, history, administrator rights and the background service, the
+//! recovery ISO, and where BackThatUp keeps its files.
 
 use std::time::{Duration, Instant};
 
@@ -34,7 +35,30 @@ pub struct View {
     /// The Windows install ISO it is built from (empty: from this PC);
     /// None until the page first looks for one.
     pub windows_iso: Option<String>,
+    /// The section shown.
+    pub section: Section,
+    /// "Clear all history" was pressed once; asking to be sure.
+    clear_confirm: bool,
 }
+
+/// A part of the Settings page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Section {
+    #[default]
+    View,
+    History,
+    Admin,
+    Recovery,
+    About,
+}
+
+const SECTIONS: [(Section, &str, &str); 5] = [
+    (Section::View, icon::LIST, "View"),
+    (Section::History, icon::HISTORY, "History"),
+    (Section::Admin, icon::SHIELD, "Administrator and service"),
+    (Section::Recovery, icon::DISC, "Recovery ISO"),
+    (Section::About, icon::LIBRARY, "Files and about"),
+];
 
 impl Default for View {
     fn default() -> Self {
@@ -45,6 +69,8 @@ impl Default for View {
             elevated: crate::elevate::is_elevated(),
             iso: String::new(),
             windows_iso: None,
+            section: Section::default(),
+            clear_confirm: false,
         }
     }
 }
@@ -252,255 +278,309 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     // Some(false): make the last folder's view the default; Some(true): reset.
     let mut view_act: Option<bool> = None;
 
+    let mut hist_act: Option<HistAct> = None;
+    let mut hist = app.settings.history;
+
     style::page_header(ui, icon::SETTINGS, "Settings", |_| {});
-    egui::ScrollArea::vertical().id_salt("settings_scroll").show(ui, |ui| {
-        ui.set_max_width(1100.0);
+    let sec = section_list(ui, &mut app.prefs.section);
+    if sec != Section::History {
+        app.prefs.clear_confirm = false;
+    }
+    egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("settings_scroll").show(ui, |ui| {
+            ui.set_max_width(1100.0);
 
-        style::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            style::title(ui, icon::LIST, "View");
-            ui.horizontal(|ui| {
-                ui.label("Theme");
-                egui::ComboBox::from_id_salt("view_theme")
-                    .width(140.0)
-                    .selected_text(if light { "Light" } else { "Dark" })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut light, false, "Dark");
-                        ui.selectable_value(&mut light, true, "Light");
+            if sec == Section::View {
+                style::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    style::title(ui, icon::LIST, "View");
+                    ui.horizontal(|ui| {
+                        ui.label("Theme");
+                        egui::ComboBox::from_id_salt("view_theme")
+                            .width(140.0)
+                            .selected_text(if light { "Light" } else { "Dark" })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut light, false, "Dark");
+                                ui.selectable_value(&mut light, true, "Light");
+                            });
                     });
-            });
-            ui.horizontal(|ui| {
-                ui.label("Spacing");
-                egui::ComboBox::from_id_salt("view_spacing")
-                    .width(140.0)
-                    .selected_text(if compact { "Compact" } else { "Comfortable" })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut compact, false, "Comfortable");
-                        ui.selectable_value(&mut compact, true, "Compact");
+                    ui.horizontal(|ui| {
+                        ui.label("Spacing");
+                        egui::ComboBox::from_id_salt("view_spacing")
+                            .width(140.0)
+                            .selected_text(if compact { "Compact" } else { "Comfortable" })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut compact, false, "Comfortable");
+                                ui.selectable_value(&mut compact, true, "Compact");
+                            });
+                        ui.label(RichText::new("Compact spaces files and the sidebar like File Explorer").color(MUTED()));
                     });
-                ui.label(RichText::new("Compact spaces files and the sidebar like File Explorer").color(MUTED()));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Expand folders");
-                egui::ComboBox::from_id_salt("view_expand")
-                    .width(140.0)
-                    .selected_text(if double { "Double click" } else { "Single click" })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut double, false, "Single click");
-                        ui.selectable_value(&mut double, true, "Double click");
+                    ui.horizontal(|ui| {
+                        ui.label("Expand folders");
+                        egui::ComboBox::from_id_salt("view_expand")
+                            .width(140.0)
+                            .selected_text(if double { "Double click" } else { "Single click" })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut double, false, "Single click");
+                                ui.selectable_value(&mut double, true, "Double click");
+                            });
                     });
-            });
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "Each folder keeps its own sort, hidden items and column widths. The sidebar's width,                      its open folders and the split between panes are kept too.",
-                )
-                .color(MUTED()),
-            );
-            let last = app.last_folder.clone();
-            let own = app.settings.folders.len();
-            ui.horizontal(|ui| {
-                let r = ui
-                    .add_enabled(!last.is_empty(), egui::Button::new("Use the current folder's view as the default"))
-                    .on_hover_text("Every folder without a view of its own is shown like this one")
-                    .on_disabled_hover_text("Open a folder first");
-                if r.clicked() {
-                    view_act = Some(false);
-                }
-                if !last.is_empty() {
-                    ui.label(RichText::new(super::explorer::folder_title(&last)).color(MUTED()));
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui
-                    .button("Reset all views and layout")
-                    .on_hover_text("Every folder's view, the default view, the sidebar's width and open folders, and the pane split")
-                    .clicked()
-                {
-                    view_act = Some(true);
-                }
-                let text = match own {
-                    0 => "No folder has a view of its own".to_string(),
-                    1 => "1 folder has a view of its own".to_string(),
-                    n => format!("{n} folders have a view of their own"),
-                };
-                ui.label(RichText::new(text).color(MUTED()));
-            });
-        });
-        ui.add_space(10.0);
-
-        style::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            style::title(ui, icon::SHIELD, "Administrator rights");
-            ui.horizontal(|ui| {
-                if elevated {
-                    style::dot(ui, GREEN(), 5.0);
-                    ui.label("Administrator");
-                } else {
-                    style::dot(ui, AMBER(), 5.0);
-                    ui.label("Not administrator");
-                    if style::primary(ui, true, icon::SHIELD, "Restart as administrator").clicked() {
-                        restart = true;
-                    }
-                }
-            });
-            ui.add_space(4.0);
-            if style::switch_row(ui, &mut always, icon::SHIELD, "Always start BackThatUp as administrator")
-                .changed()
-            {
-                always_changed = true;
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Each folder keeps its own sort, hidden items and column widths. The sidebar's width,                      its open folders and the split between panes are kept too.",
+                        )
+                        .color(MUTED()),
+                    );
+                    let last = app.last_folder.clone();
+                    let own = app.settings.folders.len();
+                    ui.horizontal(|ui| {
+                        let r = ui
+                            .add_enabled(!last.is_empty(), egui::Button::new("Use the current folder's view as the default"))
+                            .on_hover_text("Every folder without a view of its own is shown like this one")
+                            .on_disabled_hover_text("Open a folder first");
+                        if r.clicked() {
+                            view_act = Some(false);
+                        }
+                        if !last.is_empty() {
+                            ui.label(RichText::new(super::explorer::folder_title(&last)).color(MUTED()));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Reset all views and layout")
+                            .on_hover_text("Every folder's view, the default view, the sidebar's width and open folders, and the pane split")
+                            .clicked()
+                        {
+                            view_act = Some(true);
+                        }
+                        let text = match own {
+                            0 => "No folder has a view of its own".to_string(),
+                            1 => "1 folder has a view of its own".to_string(),
+                            n => format!("{n} folders have a view of their own"),
+                        };
+                        ui.label(RichText::new(text).color(MUTED()));
+                    });
+                });
             }
-        });
-        ui.add_space(10.0);
 
-        style::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            style::title(ui, icon::POWER, "Background service");
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let (color, text) = match &svc {
-                    Ok(State::Running) => (GREEN(), "Running".to_string()),
-                    Ok(State::NotInstalled) => (Color32::GRAY, "Not installed".to_string()),
-                    Ok(s) => (AMBER(), capital(&s.describe())),
-                    Err(e) => (style::RED(), e.clone()),
-                };
-                style::dot(ui, color, 5.0);
-                ui.label(RichText::new(text).family(style::semibold()));
-                ui.add_space(12.0);
-                match svc {
-                    Ok(State::NotInstalled) => {
-                        if style::primary(ui, true, icon::ADD, "Install and start").clicked() {
-                            act = Some("install");
-                        }
-                    }
-                    Ok(State::Running) | Ok(State::StartPending) => {
-                        if style::button(ui, icon::CLOSE, "Stop").clicked() {
-                            act = Some("stop");
-                        }
-                        if style::button(ui, icon::DELETE, "Remove").clicked() {
-                            act = Some("uninstall");
-                        }
-                    }
-                    Ok(_) => {
-                        if style::primary(ui, true, icon::PLAY, "Start").clicked() {
-                            act = Some("start");
-                        }
-                        if style::button(ui, icon::DELETE, "Remove").clicked() {
-                            act = Some("uninstall");
-                        }
-                    }
-                    Err(_) => {}
-                }
-            });
-            if !shares.is_empty() {
-                ui.add_space(8.0);
-                egui::Grid::new("service_shares").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
-                    for row in &shares {
-                        ui.label(RichText::new(row.letter.map(|l| format!("{l}:")).unwrap_or_default()).family(style::semibold()));
-                        ui.label(&row.unc);
-                        ui.horizontal(|ui| match &row.user {
-                            Some(u) => {
-                                style::dot(ui, GREEN(), 4.0);
-                                ui.label(u);
+            if sec == Section::History {
+                history_section(ui, app, &mut hist, &mut hist_act);
+            }
+
+            if sec == Section::Admin {
+                style::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    style::title(ui, icon::SHIELD, "Administrator rights");
+                    ui.horizontal(|ui| {
+                        if elevated {
+                            style::dot(ui, GREEN(), 5.0);
+                            ui.label("Administrator");
+                        } else {
+                            style::dot(ui, AMBER(), 5.0);
+                            ui.label("Not administrator");
+                            if style::primary(ui, true, icon::SHIELD, "Restart as administrator").clicked() {
+                                restart = true;
                             }
-                            None if elevated => {
-                                style::dot(ui, AMBER(), 4.0);
-                                ui.label(RichText::new("Not signed in").color(AMBER()));
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if style::switch_row(ui, &mut always, icon::SHIELD, "Always start BackThatUp as administrator")
+                        .changed()
+                    {
+                        always_changed = true;
+                    }
+                });
+                ui.add_space(10.0);
+
+                style::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    style::title(ui, icon::POWER, "Background service");
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let (color, text) = match &svc {
+                            Ok(State::Running) => (GREEN(), "Running".to_string()),
+                            Ok(State::NotInstalled) => (Color32::GRAY, "Not installed".to_string()),
+                            Ok(s) => (AMBER(), capital(&s.describe())),
+                            Err(e) => (style::RED(), e.clone()),
+                        };
+                        style::dot(ui, color, 5.0);
+                        ui.label(RichText::new(text).family(style::semibold()));
+                        ui.add_space(12.0);
+                        match svc {
+                            Ok(State::NotInstalled) => {
+                                if style::primary(ui, true, icon::ADD, "Install and start").clicked() {
+                                    act = Some("install");
+                                }
                             }
-                            None => {
-                                ui.label(RichText::new("?").color(MUTED()));
+                            Ok(State::Running) | Ok(State::StartPending) => {
+                                if style::button(ui, icon::CLOSE, "Stop").clicked() {
+                                    act = Some("stop");
+                                }
+                                if style::button(ui, icon::DELETE, "Remove").clicked() {
+                                    act = Some("uninstall");
+                                }
+                            }
+                            Ok(_) => {
+                                if style::primary(ui, true, icon::PLAY, "Start").clicked() {
+                                    act = Some("start");
+                                }
+                                if style::button(ui, icon::DELETE, "Remove").clicked() {
+                                    act = Some("uninstall");
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    });
+                    if !shares.is_empty() {
+                        ui.add_space(8.0);
+                        egui::Grid::new("service_shares").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
+                            for row in &shares {
+                                ui.label(RichText::new(row.letter.map(|l| format!("{l}:")).unwrap_or_default()).family(style::semibold()));
+                                ui.label(&row.unc);
+                                ui.horizontal(|ui| match &row.user {
+                                    Some(u) => {
+                                        style::dot(ui, GREEN(), 4.0);
+                                        ui.label(u);
+                                    }
+                                    None if elevated => {
+                                        style::dot(ui, AMBER(), 4.0);
+                                        ui.label(RichText::new("Not signed in").color(AMBER()));
+                                    }
+                                    None => {
+                                        ui.label(RichText::new("?").color(MUTED()));
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    let label = if row.user.is_some() { "Change" } else { "Sign in" };
+                                    if style::button(ui, icon::KEY, label).clicked() {
+                                        share_act = Some((row.clone(), true));
+                                    }
+                                    if (row.user.is_some() || !elevated) && style::icon_button(ui, icon::DELETE, "Sign out").clicked() {
+                                        share_act = Some((row.clone(), false));
+                                    }
+                                });
+                                ui.end_row();
                             }
                         });
-                        ui.horizontal(|ui| {
-                            let label = if row.user.is_some() { "Change" } else { "Sign in" };
-                            if style::button(ui, icon::KEY, label).clicked() {
-                                share_act = Some((row.clone(), true));
-                            }
-                            if (row.user.is_some() || !elevated) && style::icon_button(ui, icon::DELETE, "Sign out").clicked() {
-                                share_act = Some((row.clone(), false));
-                            }
-                        });
-                        ui.end_row();
                     }
                 });
             }
-        });
-        ui.add_space(10.0);
 
-        style::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            style::title(ui, icon::DISC, "Recovery ISO");
-            if app.prefs.iso.is_empty() {
-                app.prefs.iso = default_iso_path();
-            }
-            let windows = app.prefs.windows_iso.get_or_insert_with(default_windows_iso);
-            ui.horizontal(|ui| {
-                ui.label("Windows ISO");
-                ui.add(egui::TextEdit::singleline(windows).desired_width(520.0));
-                if style::button(ui, icon::OPEN_FOLDER, "Browse").clicked()
-                    && let Some(f) = super::folder_dialog::pick_file("Windows ISO", windows, ("Disc images", "*.iso"))
-                {
-                    *windows = f.to_string_lossy().into_owned();
-                }
-            });
-            ui.label(
-                RichText::new(if windows.trim().is_empty() {
-                    "None: built from this PC's own boot files and recovery image, which may not start with Secure \
-                     Boot on."
-                } else {
-                    "The boot files and recovery image come from this Windows install ISO, so the disc starts with \
-                     Secure Boot on."
-                })
-                .size(11.5)
-                .color(MUTED()),
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("File");
-                ui.add(egui::TextEdit::singleline(&mut app.prefs.iso).desired_width(520.0));
-                let ok = elevated && !app.busy() && app.prefs.iso.trim().to_ascii_lowercase().ends_with(".iso");
-                if style::primary(ui, ok, icon::DISC, "Make ISO").clicked() {
-                    make_iso = true;
-                }
-                if !elevated {
-                    style::badge(
-                        ui,
-                        &style::label(icon::WARNING, "Needs administrator rights"),
-                        Color32::WHITE,
-                        Color32::from_rgb(130, 88, 22),
+            if sec == Section::Recovery {
+                style::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    style::title(ui, icon::DISC, "Recovery ISO");
+                    if app.prefs.iso.is_empty() {
+                        app.prefs.iso = default_iso_path();
+                    }
+                    let windows = app.prefs.windows_iso.get_or_insert_with(default_windows_iso);
+                    ui.horizontal(|ui| {
+                        ui.label("Windows ISO");
+                        ui.add(egui::TextEdit::singleline(windows).desired_width(520.0));
+                        if style::button(ui, icon::OPEN_FOLDER, "Browse").clicked()
+                            && let Some(f) = super::folder_dialog::pick_file("Windows ISO", windows, ("Disc images", "*.iso"))
+                        {
+                            *windows = f.to_string_lossy().into_owned();
+                        }
+                    });
+                    ui.label(
+                        RichText::new(if windows.trim().is_empty() {
+                            "None: built from this PC's own boot files and recovery image, which may not start with Secure \
+                             Boot on."
+                        } else {
+                            "The boot files and recovery image come from this Windows install ISO, so the disc starts with \
+                             Secure Boot on."
+                        })
+                        .size(11.5)
+                        .color(MUTED()),
                     );
-                }
-            });
-        });
-        ui.add_space(10.0);
-
-        style::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            style::title(ui, icon::FOLDER, "Where BackThatUp keeps its files");
-            let dir = app.store.dir();
-            egui::Grid::new("settings_paths").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
-                for (what, path) in [
-                    ("Jobs", app.store.config_path.clone()),
-                    ("Settings", crate::settings::path(&app.store)),
-                    ("Log", dir.join("logs")),
-                ] {
-                    ui.label(RichText::new(what).color(MUTED()));
-                    ui.label(path.to_string_lossy());
-                    ui.end_row();
-                }
-            });
-            ui.add_space(4.0);
-            if style::button(ui, icon::OPEN_FOLDER, "Open the folder").clicked() {
-                let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("File");
+                        ui.add(egui::TextEdit::singleline(&mut app.prefs.iso).desired_width(520.0));
+                        let ok = elevated && !app.busy() && app.prefs.iso.trim().to_ascii_lowercase().ends_with(".iso");
+                        if style::primary(ui, ok, icon::DISC, "Make ISO").clicked() {
+                            make_iso = true;
+                        }
+                        if !elevated {
+                            style::badge(
+                                ui,
+                                &style::label(icon::WARNING, "Needs administrator rights"),
+                                Color32::WHITE,
+                                Color32::from_rgb(130, 88, 22),
+                            );
+                        }
+                    });
+                });
             }
-        });
-        ui.add_space(10.0);
-        style::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            style::title(ui, icon::LIBRARY, "About");
-            ui.label(format!("BackThatUp {}", env!("CARGO_PKG_VERSION")));
+
+            if sec == Section::About {
+                style::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    style::title(ui, icon::FOLDER, "Where BackThatUp keeps its files");
+                    let dir = app.store.dir();
+                    egui::Grid::new("settings_paths").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                        for (what, path) in [
+                            ("Jobs", app.store.config_path.clone()),
+                            ("Settings", crate::settings::path(&app.store)),
+                            ("History", crate::history::path(&app.store)),
+                            ("Log", dir.join("logs")),
+                        ] {
+                            ui.label(RichText::new(what).color(MUTED()));
+                            ui.label(path.to_string_lossy());
+                            ui.end_row();
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if style::button(ui, icon::OPEN_FOLDER, "Open the folder").clicked() {
+                        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                    }
+                });
+                ui.add_space(10.0);
+                style::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    style::title(ui, icon::LIBRARY, "About");
+                    ui.label(format!("BackThatUp {}", env!("CARGO_PKG_VERSION")));
+                });
+            }
         });
     });
+
+    if hist != app.settings.history {
+        let fewer_days = hist.days() < app.settings.history.days();
+        app.settings.history = hist;
+        app.save_settings();
+        if fewer_days {
+            match app.history.prune(hist.days(), super::now_secs()) {
+                Ok(0) => {}
+                Ok(n) => app.toast(format!("{n} older history entries removed"), true),
+                Err(e) => app.toast(e, false),
+            }
+        }
+    }
+    if let Some(a) = hist_act {
+        app.prefs.clear_confirm = false;
+        let now = super::now_secs();
+        let r = match a {
+            HistAct::AskClear => {
+                app.prefs.clear_confirm = true;
+                Ok(None)
+            }
+            HistAct::Cancel => Ok(None),
+            HistAct::Since(secs) => app.history.remove_since(now.saturating_sub(secs)).map(|n| Some(format!("{n} history entries removed"))),
+            HistAct::Today => {
+                let start = start_of_today(now);
+                app.history.remove_since(start).map(|n| Some(format!("{n} history entries from today removed")))
+            }
+            HistAct::All => app.history.clear().map(|_| Some("History cleared".to_string())),
+        };
+        match r {
+            Ok(Some(m)) => app.toast(m, true),
+            Ok(None) => {}
+            Err(e) => app.toast(e, false),
+        }
+    }
 
     if compact != app.settings.explorer.compact || double != app.settings.explorer.tree_double_click {
         app.settings.explorer.compact = compact;
@@ -557,6 +637,144 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             Err(e) => app.toast(e, false),
         }
     }
+}
+
+/// The list of sections on the page's left; returns the one shown.
+fn section_list(ui: &mut egui::Ui, sec: &mut Section) -> Section {
+    egui::Panel::left("settings_sections")
+        .resizable(false)
+        .exact_size(220.0)
+        .show_separator_line(false)
+        .frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 14, top: 0, bottom: 0 }))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (s, ic, text) in SECTIONS {
+                let on = *sec == s;
+                let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+                let p = ui.painter();
+                if on {
+                    p.rect_filled(rect, 6, style::ACCENT_BG());
+                    p.rect_filled(egui::Rect::from_min_size(rect.left_top() + egui::vec2(0.0, 8.0), egui::vec2(3.0, 16.0)), 2, style::ACCENT());
+                } else if r.hovered() {
+                    p.rect_filled(rect, 6, style::HOVER());
+                }
+                p.text(rect.left_center() + egui::vec2(20.0, 0.0), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(14.0), if on { style::ACCENT() } else { MUTED() });
+                p.text(
+                    rect.left_center() + egui::vec2(38.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    text,
+                    egui::FontId::new(13.0, if on { style::semibold() } else { egui::FontFamily::Proportional }),
+                    style::TEXT(),
+                );
+                if r.clicked() {
+                    *sec = s;
+                }
+            }
+        });
+    *sec
+}
+
+/// What the History section's buttons asked for.
+#[derive(Clone, Copy)]
+enum HistAct {
+    /// Forget the last this many seconds.
+    Since(u64),
+    Today,
+    AskClear,
+    Cancel,
+    All,
+}
+
+/// Local midnight at the start of the day `now` is in.
+fn start_of_today(now: u64) -> u64 {
+    match btu_core::time::Local::of(now) {
+        Some(l) => now.saturating_sub(l.hour as u64 * 3600 + l.minute as u64 * 60 + l.second as u64),
+        None => now - now % 86_400,
+    }
+}
+
+const KEEP: [(u32, &str); 6] =
+    [(1, "1 day"), (7, "1 week"), (14, "2 weeks"), (30, "1 month"), (60, "2 months"), (crate::history::MAX_DAYS, "3 months")];
+
+fn history_section(ui: &mut egui::Ui, app: &App, hist: &mut crate::history::Prefs, act: &mut Option<HistAct>) {
+    let entries = app.history.entries();
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        style::title(ui, icon::HISTORY, "History");
+        ui.label(
+            RichText::new(
+                "The Home page lists the folders and files opened here and the files copied, moved, renamed or                  deleted, with their full paths and when. It stays on this PC.",
+            )
+            .color(MUTED()),
+        );
+        ui.add_space(6.0);
+        style::switch_row(ui, &mut hist.on, icon::HISTORY, "Keep a history");
+        ui.add_enabled_ui(hist.on, |ui| {
+            ui.indent("history_kinds", |ui| {
+                style::switch_row(ui, &mut hist.folders, icon::FOLDER, "Folders opened");
+                style::switch_row(ui, &mut hist.files, icon::FILE, "Files opened");
+                style::switch_row(ui, &mut hist.changes, icon::RENAME, "Copies, moves, renames, deletes and new folders");
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Keep entries for");
+                let days = hist.days();
+                let shown = KEEP.iter().find(|k| k.0 == days).map_or_else(|| format!("{days} days"), |k| k.1.to_string());
+                egui::ComboBox::from_id_salt("history_days").width(140.0).selected_text(shown).show_ui(ui, |ui| {
+                    for (d, text) in KEEP {
+                        ui.selectable_value(&mut hist.days, d, text);
+                    }
+                });
+                ui.label(RichText::new("At most 3 months; older entries are removed.").color(MUTED()));
+            });
+        });
+    });
+    ui.add_space(10.0);
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        style::title(ui, icon::DELETE, "Clear history");
+        let now = super::now_secs();
+        egui::Grid::new("history_stats").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+            ui.label(RichText::new("Entries").color(MUTED()));
+            ui.label(entries.len().to_string());
+            ui.end_row();
+            if let Some(first) = entries.iter().map(|e| e.t).min() {
+                ui.label(RichText::new("Oldest").color(MUTED()));
+                ui.label(format!("{} ({})", btu_core::time::format(first), btu_core::time::ago(first, now)));
+                ui.end_row();
+            }
+            ui.label(RichText::new("On disk").color(MUTED()));
+            ui.label(btu_scan::human_bytes(app.history.file_size()));
+            ui.end_row();
+        });
+        ui.add_space(6.0);
+        let any = !entries.is_empty();
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(any, |ui| {
+                if style::button(ui, icon::HISTORY, "Clear the last hour").clicked() {
+                    *act = Some(HistAct::Since(3600));
+                }
+                if style::button(ui, icon::HISTORY, "Clear today").clicked() {
+                    *act = Some(HistAct::Today);
+                }
+                if app.prefs.clear_confirm {
+                    ui.label(RichText::new("Clear every entry?").color(style::RED()));
+                    if style::danger(ui, true, icon::DELETE, "Yes, clear all").clicked() {
+                        *act = Some(HistAct::All);
+                    }
+                    if style::button(ui, icon::CLOSE, "Cancel").clicked() {
+                        *act = Some(HistAct::Cancel);
+                    }
+                } else if style::danger(ui, false, icon::DELETE, "Clear all history").clicked() {
+                    *act = Some(HistAct::AskClear);
+                }
+            });
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Single entries: right-click them on the Home page and pick Remove from history.").size(11.5).color(MUTED()),
+        );
+    });
 }
 
 /// The folder a Windows install ISO is looked for in by default.

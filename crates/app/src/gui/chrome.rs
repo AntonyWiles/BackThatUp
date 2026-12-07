@@ -289,8 +289,20 @@ fn go(app: &mut App, p: Place) {
 pub fn track(app: &mut App) {
     let now = current(app);
     let page = app.tab;
+    let started = app.perf.frames > 1;
     let t = app.pane_mut();
     t.page = page;
+    // A folder newly shown (not the ones put back at start) goes in the
+    // history.
+    let fresh = match &t.last {
+        Some(l) => *l != now,
+        None => started,
+    };
+    if fresh && let Place::Folder(d) = &now {
+        let d = d.clone();
+        app.record(crate::history::Entry::new(0, crate::history::Kind::Folder, d, None, true));
+    }
+    let t = app.pane_mut();
     match &t.last {
         Some(l) if *l == now => {}
         Some(l) => {
@@ -312,6 +324,9 @@ pub fn back(app: &mut App) {
     if let Some(p) = t.back.pop() {
         t.fwd.push(now);
         t.last = Some(p.clone());
+        if let Place::Folder(d) = &p {
+            app.record(crate::history::Entry::new(0, crate::history::Kind::Folder, d.clone(), None, true));
+        }
         go(app, p);
     }
 }
@@ -322,6 +337,9 @@ pub fn forward(app: &mut App) {
     if let Some(p) = t.fwd.pop() {
         t.back.push(now);
         t.last = Some(p.clone());
+        if let Place::Folder(d) = &p {
+            app.record(crate::history::Entry::new(0, crate::history::Kind::Folder, d.clone(), None, true));
+        }
         go(app, p);
     }
 }
@@ -1353,10 +1371,12 @@ fn card_click(ui: &mut egui::Ui, size: egui::Vec2, add: impl FnOnce(&mut egui::U
     r
 }
 
-/// The Home page: pinned folders, drives and how the backups are doing.
+/// The Home page: pinned folders, drives and how the backups are doing
+/// above, the history filling the rest.
 pub fn home(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut acts = Vec::new();
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    let top = (ui.available_height() * 0.45).max(120.0);
+    egui::ScrollArea::vertical().id_salt("home_top").max_height(top).auto_shrink([false, true]).show(ui, |ui| {
         ui.add_space(6.0);
         ui.label(RichText::new("Quick access").size(15.0).family(style::semibold()));
         ui.add_space(6.0);
@@ -1387,8 +1407,8 @@ pub fn home(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 }
             }
         });
-        ui.add_space(18.0);
-        ui.label(RichText::new("Drives").size(15.0).family(style::semibold()));
+        ui.add_space(14.0);
+        ui.label(RichText::new("Drives and backups").size(15.0).family(style::semibold()));
         ui.add_space(6.0);
         let ds: Vec<drives::Drive> = app.drives.clone();
         ui.horizontal_wrapped(|ui| {
@@ -1413,38 +1433,38 @@ pub fn home(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     acts.push(explorer::Act::NewTab(d.root.clone()));
                 }
             }
+            let now = now_secs();
+            let jobs: Vec<_> = app.cfg.jobs.iter().filter(|j| j.enabled).collect();
+            let r = card_click(ui, vec2(270.0, 78.0), |ui, rect| {
+                let healths: Vec<_> = jobs.iter().map(|j| job_health(j, &app.state, now)).collect();
+                let red = healths.iter().filter(|h| h.0 == style::RED()).count();
+                let amber = healths.iter().filter(|h| h.0 == style::AMBER()).count();
+                let (c, ic, text) = if jobs.is_empty() {
+                    (MUTED(), icon::INFO, "No backups set up yet".to_string())
+                } else if red > 0 {
+                    (style::RED(), icon::ERROR, format!("{red} of {} backups failed", jobs.len()))
+                } else if amber > 0 {
+                    (style::AMBER(), icon::WARNING, format!("{amber} of {} backups need a look", jobs.len()))
+                } else {
+                    (style::GREEN(), icon::DONE, format!("All {} backups OK", jobs.len()))
+                };
+                ui.painter().text(rect.left_center() + vec2(26.0, 0.0), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(22.0), c);
+                ui.painter().text(rect.left_center() + vec2(52.0, -9.0), egui::Align2::LEFT_CENTER, text, egui::FontId::new(14.0, style::semibold()), TEXT());
+                let newest = app.state.last_ok.values().map(|r| r.finished).max();
+                let sub = match newest {
+                    Some(t) => format!("Last backup {}", btu_core::time::ago(t, now)),
+                    None => "Open Backups to set one up".into(),
+                };
+                ui.painter().text(rect.left_center() + vec2(52.0, 11.0), egui::Align2::LEFT_CENTER, sub, egui::FontId::proportional(11.5), MUTED());
+            });
+            if r.clicked() {
+                go(app, Place::Page(Tab::Dashboard));
+            }
         });
-        ui.add_space(18.0);
-        ui.label(RichText::new("Backups").size(15.0).family(style::semibold()));
         ui.add_space(6.0);
-        let now = now_secs();
-        let jobs: Vec<_> = app.cfg.jobs.iter().filter(|j| j.enabled).collect();
-        let r = card_click(ui, vec2(550.0, 70.0), |ui, rect| {
-            let healths: Vec<_> = jobs.iter().map(|j| job_health(j, &app.state, now)).collect();
-            let red = healths.iter().filter(|h| h.0 == style::RED()).count();
-            let amber = healths.iter().filter(|h| h.0 == style::AMBER()).count();
-            let (c, ic, text) = if jobs.is_empty() {
-                (MUTED(), icon::INFO, "No backups set up yet".to_string())
-            } else if red > 0 {
-                (style::RED(), icon::ERROR, format!("{red} of {} backups failed", jobs.len()))
-            } else if amber > 0 {
-                (style::AMBER(), icon::WARNING, format!("{amber} of {} backups need a look", jobs.len()))
-            } else {
-                (style::GREEN(), icon::DONE, format!("All {} backups OK", jobs.len()))
-            };
-            ui.painter().text(rect.left_center() + vec2(26.0, 0.0), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(22.0), c);
-            ui.painter().text(rect.left_center() + vec2(52.0, -9.0), egui::Align2::LEFT_CENTER, text, egui::FontId::new(14.0, style::semibold()), TEXT());
-            let newest = app.state.last_ok.values().map(|r| r.finished).max();
-            let sub = match newest {
-                Some(t) => format!("Last backup {}", btu_core::time::ago(t, now)),
-                None => "Open Backups to set one up".into(),
-            };
-            ui.painter().text(rect.left_center() + vec2(52.0, 11.0), egui::Align2::LEFT_CENTER, sub, egui::FontId::proportional(11.5), MUTED());
-        });
-        if r.clicked() {
-            go(app, Place::Page(Tab::Dashboard));
-        }
     });
+    ui.add_space(8.0);
+    super::history_view::show(app, ui, ctx);
     for a in acts {
         match explorer::apply(app, ctx, a) {
             Ok(Some(m)) => app.toast(m, true),

@@ -4,6 +4,7 @@
 mod applog;
 mod elevate;
 mod gui;
+mod history;
 mod mount;
 mod netsession;
 mod service;

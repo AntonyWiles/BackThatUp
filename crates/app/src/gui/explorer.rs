@@ -19,6 +19,7 @@ use egui::{self, Key, Rect, RichText, Sense, Stroke, vec2};
 use super::menu::{self, PathAct};
 use super::style::{self, ACCENT, ACCENT_BG, BORDER, HOVER, MUTED, SURFACE, TEXT, icon};
 use super::{App, Tab, chrome};
+use crate::history::{Entry as HistEntry, Kind as HistKind};
 
 const ICON: f32 = 16.0;
 
@@ -533,6 +534,8 @@ pub enum Act {
     DropInto(Vec<String>, String),
     /// Show a folder in the tab's other pane (splitting the tab if needed).
     OtherPane(String),
+    /// Show the folder `path` is in, with it selected.
+    Locate(String),
     StartRename,
     Refresh,
     Back,
@@ -608,14 +611,38 @@ pub struct OpDone {
     pub result: Result<Outcome, String>,
     /// Select this (folder, name) when the folder is read again.
     pub select: Option<(String, String)>,
+    /// What goes in the history once it is done.
+    pub hist: Vec<HistEntry>,
 }
 
-fn file_op(app: &mut App, ctx: &egui::Context, what: String, select: Option<(String, String)>, work: impl FnOnce() -> Result<Outcome, String> + Send + 'static) {
+/// History entries for `op` on `paths` into `dir`, made before it runs (the
+/// sources are gone after a move or delete). At most 1000.
+fn op_history(op: Op, paths: &[String], dir: &str) -> Vec<HistEntry> {
+    let kind = match op {
+        Op::Copy => HistKind::Copied,
+        Op::Move => HistKind::Moved,
+        Op::Delete { recycle: true } => HistKind::Recycled,
+        Op::Delete { recycle: false } => HistKind::Deleted,
+    };
+    paths
+        .iter()
+        .take(1000)
+        .map(|p| {
+            let to = (!dir.is_empty()).then(|| {
+                let name = Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                Path::new(dir).join(name).to_string_lossy().into_owned()
+            });
+            HistEntry::new(0, kind, p.clone(), to, btu_shell::disk_path(p).is_dir())
+        })
+        .collect()
+}
+
+fn file_op(app: &mut App, ctx: &egui::Context, what: String, select: Option<(String, String)>, hist: Vec<HistEntry>, work: impl FnOnce() -> Result<Outcome, String> + Send + 'static) {
     let tx = app.ops_tx.clone();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         let result = work();
-        let _ = tx.send(OpDone { what, result, select });
+        let _ = tx.send(OpDone { what, result, select, hist });
         ctx.request_repaint();
     });
 }
@@ -632,7 +659,11 @@ fn count(n: usize, one: &str) -> String {
 pub fn poll_ops(app: &mut App) {
     while let Ok(d) = app.ops_rx.try_recv() {
         match d.result {
-            Ok(Outcome::Done) => {}
+            Ok(Outcome::Done) => {
+                for e in d.hist {
+                    app.record(e);
+                }
+            }
             Ok(Outcome::Aborted) => app.toast(format!("{}: stopped", d.what), false),
             Err(e) => app.toast(format!("{}: {e}", d.what), false),
         }
@@ -655,6 +686,7 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
             let (dirs, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| btu_shell::disk_path(p).is_dir());
             for f in &files {
                 btu_shell::open(f)?;
+                app.record(HistEntry::new(0, HistKind::File, f.clone(), None, false));
             }
             if let Some((first, rest)) = dirs.split_first() {
                 chrome::open_folder(app, first, false);
@@ -668,7 +700,29 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
             chrome::open_folder(app, &d, true);
             Ok(None)
         }
-        Act::OpenWith(p) => btu_shell::open_with(&p).map(|_| None),
+        Act::OpenWith(p) => {
+            btu_shell::open_with(&p)?;
+            app.record(HistEntry::new(0, HistKind::File, p, None, false));
+            Ok(None)
+        }
+        Act::Locate(p) => {
+            let path = Path::new(&p);
+            let Some(dir) = path.parent().map(|d| d.to_string_lossy().into_owned()) else {
+                return Err(format!("{p} has no folder above it"));
+            };
+            if !btu_shell::disk_path(&dir).is_dir() {
+                return Err(format!("{dir} is not there any more"));
+            }
+            chrome::open_folder(app, &dir, false);
+            if let Some(n) = path.file_name() {
+                let v = &mut app.pane_mut().ex;
+                v.select_after = Some((n.to_string_lossy().to_lowercase(), false));
+                // Picked up when the folder is sorted again, even if it is
+                // the one already shown.
+                v.shown = None;
+            }
+            Ok(None)
+        }
         Act::Clip(paths, _) if paths.is_empty() => Ok(None),
         Act::Clip(paths, cut) => {
             btu_shell::clipboard::set_files(&paths, cut)?;
@@ -687,9 +741,9 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
                 .first()
                 .and_then(|p| Path::new(p).file_name())
                 .map(|n| (dir.clone(), n.to_string_lossy().into_owned()));
-            file_op(app, ctx, what, select, move || {
-                fileop::transfer(if cut { Op::Move } else { Op::Copy }, &paths, &dir)
-            });
+            let op = if cut { Op::Move } else { Op::Copy };
+            let hist = op_history(op, &paths, &dir);
+            file_op(app, ctx, what, select, hist, move || fileop::transfer(op, &paths, &dir));
             Ok(None)
         }
         Act::DropInto(paths, dir) => {
@@ -701,7 +755,8 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
                 .first()
                 .and_then(|p| Path::new(p).file_name())
                 .map(|n| (dir.clone(), n.to_string_lossy().into_owned()));
-            file_op(app, ctx, what, select, move || fileop::transfer(op, &paths, &dir));
+            let hist = op_history(op, &paths, &dir);
+            file_op(app, ctx, what, select, hist, move || fileop::transfer(op, &paths, &dir));
             Ok(None)
         }
         Act::OtherPane(dir) => {
@@ -713,13 +768,17 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
                 return Ok(None);
             }
             let what = format!("Deleting {}", count(paths.len(), "item"));
-            file_op(app, ctx, what, None, move || fileop::transfer(Op::Delete { recycle }, &paths, ""));
+            let op = Op::Delete { recycle };
+            let hist = op_history(op, &paths, "");
+            file_op(app, ctx, what, None, hist, move || fileop::transfer(op, &paths, ""));
             Ok(None)
         }
         Act::Rename(from, to) => {
             let dir = Path::new(&from).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
             let what = format!("Renaming {}", Path::new(&from).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-            file_op(app, ctx, what, Some((dir, to.clone())), move || fileop::rename(&from, &to));
+            let new = Path::new(&dir).join(&to).to_string_lossy().into_owned();
+            let hist = vec![HistEntry::new(0, HistKind::Renamed, from.clone(), Some(new), btu_shell::disk_path(&from).is_dir())];
+            file_op(app, ctx, what, Some((dir, to.clone())), hist, move || fileop::rename(&from, &to));
             Ok(None)
         }
         Act::NewFolder(dir) => {
@@ -729,7 +788,9 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
                 name = format!("New folder ({n})");
                 n += 1;
             }
-            std::fs::create_dir(Path::new(&dir).join(&name)).map_err(|e| format!("can't make a folder here: {e}"))?;
+            let made = Path::new(&dir).join(&name);
+            std::fs::create_dir(&made).map_err(|e| format!("can't make a folder here: {e}"))?;
+            app.record(HistEntry::new(0, HistKind::Created, made.to_string_lossy().into_owned(), None, true));
             let v = &mut app.pane_mut().ex;
             v.select_after = Some((name.to_lowercase(), true));
             v.reload();

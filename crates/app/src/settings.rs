@@ -38,6 +38,8 @@ pub struct Settings {
     pub folders: std::collections::BTreeMap<String, FolderView>,
     /// The sidebar's width, the panes' split and the sidebar tree.
     pub layout: Layout,
+    /// What the Home page's history records, and for how long.
+    pub history: crate::history::Prefs,
 }
 
 /// How one folder is shown: its sort, hidden items and column widths.
@@ -208,6 +210,7 @@ impl Default for Settings {
             light: false,
             folders: Default::default(),
             layout: Layout::default(),
+            history: crate::history::Prefs::default(),
         }
     }
 }

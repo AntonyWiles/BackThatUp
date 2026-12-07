@@ -15,6 +15,7 @@ mod editor;
 mod explorer;
 mod files;
 mod folder_dialog;
+mod history_view;
 mod icons;
 mod map;
 mod menu;
@@ -201,6 +202,10 @@ pub struct App {
     icons: icons::Icons,
     /// The app-wide settings the explorer uses (pins, sort, hidden files).
     settings: crate::settings::Settings,
+    /// Folders and files opened, and changes made, for the Home page.
+    history: crate::history::History,
+    /// The Home page's history list.
+    home: history_view::View,
     ops_tx: std::sync::mpsc::Sender<explorer::OpDone>,
     ops_rx: std::sync::mpsc::Receiver<explorer::OpDone>,
     /// Lower-case paths last cut to the clipboard (shown dimmed).
@@ -311,6 +316,8 @@ impl App {
             cur: 0,
             icons: icons::Icons::new(ctx),
             settings: crate::settings::Settings::load(&store_for_settings),
+            history: crate::history::History::none(),
+            home: history_view::View::default(),
             ops_tx,
             ops_rx,
             cut: Default::default(),
@@ -334,6 +341,8 @@ impl App {
             // The recovery window keeps the dark colours.
             style::set_light(ctx, app.settings.light);
             app.tidy_jobs();
+            let days = app.settings.history.days();
+            app.history = crate::history::History::load(&crate::history::path(&app.store), days, now_secs());
             if app.settings.seed_pins(chrome::standard_folders()) {
                 app.save_settings();
             }
@@ -406,10 +415,22 @@ impl App {
         s.light = self.settings.light;
         s.folders = self.settings.folders.clone();
         s.layout = self.settings.layout.clone();
+        s.history = self.settings.history;
         if let Err(e) = s.save(&self.store) {
             self.toast(e, false);
         }
         self.settings = s;
+    }
+
+    /// Put `e` in the history (stamped now), if its kind is recorded.
+    fn record(&mut self, mut e: crate::history::Entry) {
+        if self.recovery || !self.settings.history.records(e.kind) {
+            return;
+        }
+        e.t = now_secs();
+        if let Err(err) = self.history.add(e) {
+            self.toast(format!("history: {err}"), false);
+        }
     }
 
     fn toast(&mut self, msg: impl Into<String>, ok: bool) {
