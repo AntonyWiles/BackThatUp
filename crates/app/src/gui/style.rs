@@ -123,15 +123,13 @@ pub mod icon {
     pub const MORE: &str = "\u{E712}";
     pub const LINK: &str = "\u{E71B}";
     pub const PIN: &str = "\u{E718}";
-    pub const MONITOR: &str = "\u{E7F4}";
-    pub const DOWNLOAD: &str = "\u{E896}";
-    pub const DOCUMENT: &str = "\u{E8A5}";
     pub const UNPIN: &str = "\u{E77A}";
     pub const UP_SMALL: &str = "\u{E70E}";
     pub const DOWN_SMALL: &str = "\u{E70D}";
     pub const BACK: &str = "\u{E72B}";
     pub const SPLIT: &str = "\u{E8A0}";
     pub const UNSPLIT: &str = "\u{E89F}";
+    pub const CAMERA: &str = "\u{E722}";
 }
 
 /// Text in the semibold face, for titles.

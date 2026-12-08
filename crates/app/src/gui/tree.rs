@@ -20,6 +20,13 @@ pub struct Tree {
     hidden: bool,
     /// Just opened down to a folder: scroll its row into view once it shows.
     scroll: Option<Instant>,
+    /// "Expand all" at work: (root, folder) whose every subfolder opens as
+    /// it is read, and how many more folders may still open.
+    grow: Vec<(String, String)>,
+    grow_left: usize,
+    /// Folders (as [`open_key`]) whose subfolders "Expand all" has opened
+    /// already: one closed by hand afterwards stays closed.
+    grown: HashSet<String>,
     tx: Sender<(String, Kids)>,
     rx: Receiver<(String, Kids)>,
 }
@@ -78,6 +85,9 @@ impl Tree {
             stale: HashSet::new(),
             hidden,
             scroll: None,
+            grow: Vec::new(),
+            grow_left: 0,
+            grown: HashSet::new(),
             tx,
             rx,
         }
@@ -175,6 +185,28 @@ impl Tree {
         }
     }
 
+    /// Open `path` (under `root`) and every folder below it, as each is
+    /// read. Stops after [`Tree::EXPAND_MAX`] folders, so a whole drive
+    /// can't flood the window.
+    pub fn expand_all(&mut self, root: &str, path: &str, ctx: &egui::Context) {
+        self.grow.push((root.to_string(), path.to_string()));
+        self.grow_left = Tree::EXPAND_MAX;
+        self.grown.clear();
+        if !self.is_open(root, path) {
+            self.expand(root, path, ctx);
+        }
+    }
+
+    pub const EXPAND_MAX: usize = 2000;
+
+    /// Close `path` (under `root`) and every folder opened below it.
+    pub fn collapse_all(&mut self, root: &str, path: &str) {
+        let (r, p) = (key(root), key(path));
+        self.grow.retain(|(gr, gp)| key(gr) != r || !(key(gp) == p || key(gp).starts_with(&format!("{p}\\"))));
+        self.close_below(root, path);
+        self.open.remove(&open_key(root, path));
+    }
+
     /// Forget the folders opened below `path` under `root`.
     fn close_below(&mut self, root: &str, path: &str) {
         let (r, under) = (key(root), format!("{}\\", key(path)));
@@ -230,7 +262,45 @@ impl Tree {
         if self.stale.remove(&key(path)) || !self.kids.contains_key(&key(path)) {
             self.read(path, ctx);
         }
+        self.grow_from(path, ctx);
         self.kids.get(&key(path)).and_then(|o| o.as_ref())
+    }
+
+    /// "Expand all": open the subfolders of `path` once they are read, if it
+    /// is open in a copy being expanded.
+    fn grow_from(&mut self, path: &str, ctx: &egui::Context) {
+        if self.grow.is_empty() {
+            return;
+        }
+        let Some(Some(kids)) = self.kids.get(&key(path)) else { return };
+        let k = key(path);
+        let roots: Vec<String> = self
+            .grow
+            .iter()
+            .filter(|(r, base)| {
+                let b = key(base);
+                (k == b || k.starts_with(&format!("{b}\\"))) && self.is_open(r, path)
+            })
+            .map(|(r, _)| r.clone())
+            .collect();
+        let roots: Vec<String> = roots.into_iter().filter(|r| !self.grown.contains(&open_key(r, path))).collect();
+        if roots.is_empty() {
+            return;
+        }
+        let kids = kids.clone();
+        for r in roots {
+            self.grown.insert(open_key(&r, path));
+            for (_, p) in &kids {
+                if self.grow_left == 0 {
+                    self.grow.clear();
+                    return;
+                }
+                if !self.is_open(&r, p) {
+                    self.grow_left -= 1;
+                    self.expand(&r, p, ctx);
+                }
+            }
+        }
     }
 }
 

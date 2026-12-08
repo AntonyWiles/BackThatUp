@@ -241,6 +241,10 @@ pub struct App {
     /// The address bar while a path is being typed.
     address_edit: Option<String>,
     search_focus: bool,
+    /// A pinned tab being renamed: which, and the name typed so far.
+    tab_rename: Option<(usize, String)>,
+    /// The name typed for a new tab snapshot.
+    snap_name: String,
     /// Sidebar sections folded away.
     collapsed: std::collections::HashSet<String>,
     /// The sidebar's width as last drawn.
@@ -358,6 +362,8 @@ impl App {
             paste_key: false,
             address_edit: None,
             search_focus: false,
+            tab_rename: None,
+            snap_name: String::new(),
             collapsed: Default::default(),
             sidebar_w: 0.0,
             layout_gen: 0,
@@ -453,6 +459,9 @@ impl App {
         s.folders = self.settings.folders.clone();
         s.layout = self.settings.layout.clone();
         s.history = self.settings.history;
+        s.drive_colors = self.settings.drive_colors.clone();
+        s.tab_drive = self.settings.tab_drive;
+        s.snapshots = self.settings.snapshots.clone();
         if let Err(e) = s.save(&self.store) {
             self.toast(e, false);
         }

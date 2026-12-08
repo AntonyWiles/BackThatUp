@@ -35,12 +35,91 @@ pub struct Entry {
     pub size: u64,
     /// Unix seconds.
     pub modified: u64,
+    /// Unix seconds.
+    pub created: u64,
     pub hidden: bool,
     /// Lower-case name: selection and type-ahead use it.
     key: String,
 }
 
-pub use crate::settings::{ExplorerPrefs as Prefs, FolderView, SortCol as Col};
+pub use crate::settings::{ExplorerPrefs as Prefs, FolderView, SortCol as Col, ViewMode, cols};
+
+/// A column of the details view besides Name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Column {
+    Modified,
+    Created,
+    Type,
+    Size,
+}
+
+impl Column {
+    const ALL: [Column; 4] = [Column::Modified, Column::Created, Column::Type, Column::Size];
+
+    fn bit(self) -> u8 {
+        match self {
+            Column::Modified => cols::MODIFIED,
+            Column::Created => cols::CREATED,
+            Column::Type => cols::TYPE,
+            Column::Size => cols::SIZE,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Column::Modified => "Date modified",
+            Column::Created => "Date created",
+            Column::Type => "Type",
+            Column::Size => "Size",
+        }
+    }
+
+    fn sort(self) -> Col {
+        match self {
+            Column::Modified => Col::Modified,
+            Column::Created => Col::Created,
+            Column::Type => Col::Type,
+            Column::Size => Col::Size,
+        }
+    }
+
+    fn width(self, v: &FolderView) -> u16 {
+        match self {
+            Column::Modified => v.col_w[1],
+            Column::Created => v.created_w,
+            Column::Type => v.col_w[2],
+            Column::Size => v.col_w[3],
+        }
+    }
+
+    fn set_width(self, v: &mut FolderView, w: u16) {
+        match self {
+            Column::Modified => v.col_w[1] = w,
+            Column::Created => v.created_w = w,
+            Column::Type => v.col_w[2] = w,
+            Column::Size => v.col_w[3] = w,
+        }
+    }
+
+    fn default_width(self) -> u16 {
+        Column::width(self, &FolderView::default())
+    }
+}
+
+/// Ticks for the columns shown; true if one was ticked or unticked.
+fn column_checks(ui: &mut egui::Ui, shown: &mut u8) -> bool {
+    let mut changed = false;
+    let mut name = true;
+    ui.add_enabled(false, egui::Checkbox::new(&mut name, "Name"));
+    for c in Column::ALL {
+        let mut on = *shown & c.bit() != 0;
+        if ui.checkbox(&mut on, c.label()).changed() {
+            *shown ^= c.bit();
+            changed = true;
+        }
+    }
+    changed
+}
 
 /// `C:` is the current directory on C:; the drive itself is `C:\`.
 pub fn norm_dir(d: &str) -> String {
@@ -65,6 +144,7 @@ fn read(dir: &str) -> Result<Vec<Entry>, String> {
         let attrs = md.file_attributes();
         let name = e.file_name().to_string_lossy().into_owned();
         let ft = md.last_write_time();
+        let ct = md.creation_time();
         out.push(Entry {
             key: name.to_lowercase(),
             // Built from `dir`, not `e.path()`, which carries `\\?\` when
@@ -73,6 +153,7 @@ fn read(dir: &str) -> Result<Vec<Entry>, String> {
             dir: attrs & ATTR_DIR != 0,
             size: md.file_size(),
             modified: (ft / 10_000_000).saturating_sub(11_644_473_600),
+            created: (ct / 10_000_000).saturating_sub(11_644_473_600),
             hidden: attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0,
             name,
         });
@@ -169,6 +250,12 @@ pub struct View {
     read_once: bool,
     /// A folder whose subfolders may have changed, for the sidebar tree.
     pub changed: Option<String>,
+    /// Items across (1 in details), and items a page holds, as last drawn:
+    /// the arrow keys and Page Up/Down move by these.
+    cols: usize,
+    page: usize,
+    /// Ctrl+wheel turned less than a notch so far.
+    wheel: f32,
 }
 
 impl Default for View {
@@ -198,6 +285,9 @@ impl Default for View {
             select_after: None,
             read_once: false,
             changed: None,
+            cols: 1,
+            page: 20,
+            wheel: 0.0,
         }
     }
 }
@@ -366,6 +456,7 @@ impl View {
             let o = match prefs.sort {
                 Col::Name => natural(&x.name, &y.name),
                 Col::Modified => x.modified.cmp(&y.modified),
+                Col::Created => x.created.cmp(&y.created),
                 Col::Type => ext(&x.name).cmp(&ext(&y.name)),
                 Col::Size => bytes(a).cmp(&bytes(b)),
             }
@@ -504,6 +595,28 @@ impl View {
         }
     }
 
+    /// The grid's selection rectangle spans `[x0, y0, x1, y1]` (from the
+    /// grid's top left): select the cells it touches, plus what was kept.
+    fn marquee_cells(&mut self, r: [f32; 4], cell: egui::Vec2, cols: usize) {
+        let Some(m) = &self.marquee else { return };
+        let mut sel = m.base.clone();
+        let n = self.order.len();
+        let [x0, y0, x1, y1] = r;
+        if x1 > x0 && y1 > y0 {
+            let (c0, c1) = ((x0 / cell.x).floor().max(0.0) as usize, ((x1 / cell.x).ceil() as usize).min(cols));
+            let (r0, r1) = ((y0 / cell.y).floor().max(0.0) as usize, (y1 / cell.y).ceil() as usize);
+            for row in r0..r1 {
+                for c in c0..c1 {
+                    let i = row * cols + c;
+                    if i < n {
+                        sel.insert(self.row(i).key.clone());
+                    }
+                }
+            }
+        }
+        self.sel = sel;
+    }
+
     fn select_all(&mut self) {
         self.sel = (0..self.order.len()).map(|i| self.row(i).key.clone()).collect();
     }
@@ -598,6 +711,10 @@ pub enum Act {
     DefaultView(String),
     /// Show this folder the default way again.
     ResetView(String),
+    /// Open (root, folder) in the sidebar tree and everything below it.
+    ExpandAll(String, String),
+    /// Close (root, folder) in the sidebar tree and everything below it.
+    CollapseAll(String, String),
 }
 
 /// Windows' own right-click menu, to show once the frame is drawn.
@@ -927,6 +1044,14 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
             app.save_settings();
             Ok(None)
         }
+        Act::ExpandAll(root, dir) => {
+            app.tree.expand_all(&root, &dir, ctx);
+            Ok(None)
+        }
+        Act::CollapseAll(root, dir) => {
+            app.tree.collapse_all(&root, &dir);
+            Ok(None)
+        }
     }
 }
 
@@ -961,6 +1086,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     egui::CentralPanel::default()
         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 0)))
         .show(ui, |ui| {
+            if !v.dir.is_empty()
+                && let Some(m) = wheel_mode(&mut v, ui, new_prefs.mode)
+            {
+                new_prefs.mode = m;
+            }
             list(&mut v, app, ui, &mut acts, salt);
         });
     if app.pane_focus && !ctx.egui_wants_keyboard_input() && v.rename.is_none() && !was_renaming {
@@ -983,7 +1113,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 fn keys(v: &mut View, app: &mut App, ctx: &egui::Context, acts: &mut Vec<Act>) {
     let paste_key = std::mem::take(&mut app.paste_key);
     let (events, m) = ctx.input(|i| (i.events.clone(), i.modifiers));
-    let page = 20;
+    let page = v.page.max(1) as isize;
+    let across = v.cols.max(1) as isize;
     let n = v.order.len();
     let fi = v.focus_index();
     for e in events {
@@ -996,8 +1127,10 @@ fn keys(v: &mut View, app: &mut App, ctx: &egui::Context, acts: &mut Vec<Act>) {
             egui::Event::Key { key, pressed: true, modifiers: m, .. } => {
                 let next = |d: isize| fi.map_or(0, |i| (i as isize + d).clamp(0, n.saturating_sub(1) as isize) as usize);
                 match key {
-                    Key::ArrowDown if !m.alt => v.set_focus(next(1), m.shift, m.command),
-                    Key::ArrowUp if !m.alt => v.set_focus(next(-1), m.shift, m.command),
+                    Key::ArrowDown if !m.alt => v.set_focus(next(across), m.shift, m.command),
+                    Key::ArrowUp if !m.alt => v.set_focus(next(-across), m.shift, m.command),
+                    Key::ArrowRight if !m.alt && across > 1 => v.set_focus(next(1), m.shift, m.command),
+                    Key::ArrowLeft if !m.alt && across > 1 => v.set_focus(next(-1), m.shift, m.command),
                     Key::PageDown => v.set_focus(next(page), m.shift, m.command),
                     Key::PageUp => v.set_focus(next(-page), m.shift, m.command),
                     Key::Home => v.set_focus(0, m.shift, m.command),
@@ -1090,15 +1223,6 @@ fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Ac
                     acts.push(Act::NewFolder(v.dir.clone()));
                 }
                 ui.add(egui::Separator::default().vertical().spacing(10.0));
-                if bar_button(ui, any, icon::CUT, "", "Cut (Ctrl+X)").clicked() {
-                    acts.push(Act::Clip(sel.clone(), true));
-                }
-                if bar_button(ui, any, icon::COPY, "", "Copy (Ctrl+C)").clicked() {
-                    acts.push(Act::Clip(sel.clone(), false));
-                }
-                if bar_button(ui, here, icon::PASTE, "", "Paste (Ctrl+V)").clicked() {
-                    acts.push(Act::Paste(v.dir.clone()));
-                }
                 if bar_button(ui, sel.len() == 1, icon::RENAME, "", "Rename (F2)").clicked() {
                     acts.push(Act::StartRename);
                 }
@@ -1107,7 +1231,7 @@ fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Ac
                 }
                 ui.add(egui::Separator::default().vertical().spacing(10.0));
                 ui.menu_button(RichText::new(format!("{}  Sort", icon::SORT)), |ui| {
-                    for (c, name) in [(Col::Name, "Name"), (Col::Modified, "Date modified"), (Col::Type, "Type"), (Col::Size, "Size")] {
+                    for (c, name) in [(Col::Name, "Name"), (Col::Modified, "Date modified"), (Col::Created, "Date created"), (Col::Type, "Type"), (Col::Size, "Size")] {
                         if ui.radio(prefs.sort == c, name).clicked() {
                             prefs.sort = c;
                         }
@@ -1121,12 +1245,21 @@ fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Ac
                     }
                 });
                 ui.menu_button(RichText::new(format!("{}  View", icon::EYE)), |ui| {
+                    for m in ViewMode::ALL {
+                        if ui.radio(prefs.mode == m, m.name()).on_hover_text("Ctrl+mouse wheel steps through these").clicked() {
+                            prefs.mode = m;
+                        }
+                    }
+                    ui.separator();
+                    ui.menu_button("Columns", |ui| {
+                        column_checks(ui, &mut prefs.cols);
+                    });
                     ui.checkbox(&mut prefs.show_hidden, "Hidden items");
                     ui.separator();
                     let here = !v.dir.is_empty();
                     if ui
                         .add_enabled(here, egui::Button::new("Use this view for all folders"))
-                        .on_hover_text("Sort, hidden items and column widths, for every folder not set differently")
+                        .on_hover_text("Layout, sort, columns and hidden items, for every folder not set differently")
                         .clicked()
                     {
                         acts.push(Act::DefaultView(v.dir.clone()));
@@ -1178,39 +1311,38 @@ fn status_bar(v: &View, ui: &mut egui::Ui, salt: (usize, usize)) -> egui::Rect {
         .rect
 }
 
-/// The list's column widths: Name, Date modified, Type, Size.
-fn col_widths(prefs: Prefs, width: f32) -> [f32; 4] {
-    let w = prefs.col_w.map(f32::from);
-    let name = if w[0] > 0.0 { w[0] } else { (width - w[1] - w[2] - w[3] - 16.0).max(200.0) };
-    [name, w[1], w[2], w[3]]
+/// The details view's column widths: Name, then each column shown.
+fn col_widths(prefs: Prefs, width: f32) -> (f32, Vec<(Column, f32)>) {
+    let v = prefs.view();
+    let shown: Vec<(Column, f32)> = Column::ALL.into_iter().filter(|c| prefs.cols & c.bit() != 0).map(|c| (c, f32::from(c.width(&v)))).collect();
+    let rest: f32 = shown.iter().map(|c| c.1).sum();
+    let name = if v.col_w[0] > 0 { f32::from(v.col_w[0]) } else { (width - rest - 16.0).max(200.0) };
+    (name, shown)
 }
 
-/// What the header was asked: sort by a column, or new column widths
-/// (`save` once a resize ends).
+/// What the header was asked: sort by a column, new column widths (`save`
+/// once a resize ends), or other columns shown.
 struct Head {
     sort: Option<Col>,
-    widths: Option<[u16; 4]>,
+    view: Option<FolderView>,
     save: bool,
+    cols: Option<u8>,
 }
 
-fn header(ui: &mut egui::Ui, prefs: Prefs, cw: [f32; 4], salt: (usize, usize)) -> Head {
-    let mut out = Head { sort: None, widths: None, save: false };
-    let mut edges = [0.0f32; 4];
+fn header(ui: &mut egui::Ui, prefs: Prefs, name_w: f32, shown: &[(Column, f32)], salt: (usize, usize)) -> Head {
+    let mut out = Head { sort: None, view: None, save: false, cols: None };
+    let mut edges: Vec<(f32, Option<Column>, f32)> = Vec::new();
     let mut y = egui::Rangef::NOTHING;
+    let cells: Vec<(Option<Column>, f32)> = std::iter::once((None, name_w)).chain(shown.iter().map(|&(c, w)| (Some(c), w))).collect();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        for (i, (col, label, right)) in [
-            (Col::Name, "Name", false),
-            (Col::Modified, "Date modified", false),
-            (Col::Type, "Type", false),
-            (Col::Size, "Size", true),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let w = cw[i];
+        for &(c, w) in &cells {
+            let (col, label, right) = match c {
+                None => (Col::Name, "Name", false),
+                Some(c) => (c.sort(), c.label(), c == Column::Size),
+            };
             let (rect, r) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
-            edges[i] = rect.right();
+            edges.push((rect.right(), c, w));
             y = rect.y_range();
             if r.hovered() {
                 ui.painter().rect_filled(rect.shrink(2.0), 4, SURFACE());
@@ -1224,47 +1356,61 @@ fn header(ui: &mut egui::Ui, prefs: Prefs, cw: [f32; 4], salt: (usize, usize)) -
             let (pos, align) = if right {
                 (rect.right_center() - vec2(10.0, 0.0), egui::Align2::RIGHT_CENTER)
             } else {
-                (rect.left_center() + vec2(if col == Col::Name { 34.0 } else { 8.0 }, 0.0), egui::Align2::LEFT_CENTER)
+                (rect.left_center() + vec2(if c.is_none() { 34.0 } else { 8.0 }, 0.0), egui::Align2::LEFT_CENTER)
             };
-            ui.painter().text(pos, align, text, egui::FontId::proportional(12.5), MUTED());
+            ui.painter().with_clip_rect(rect).text(pos, align, text, egui::FontId::proportional(12.5), MUTED());
             if r.clicked() {
                 out.sort = Some(col);
             }
+            // Right-click a heading to pick the columns, as in Explorer.
+            r.context_menu(|ui| {
+                ui.set_min_width(170.0);
+                let mut cols = prefs.cols;
+                if column_checks(ui, &mut cols) {
+                    out.cols = Some(cols);
+                }
+            });
         }
         // Drag a column's right edge to resize it; double-click resets it.
         // The grips go after every cell so they sit on top of them.
-        for (i, x) in edges.into_iter().enumerate() {
+        let last = edges.len();
+        for (k, &(x, c, cur)) in edges.iter().enumerate() {
             let grip = Rect::from_x_y_ranges(x - 4.0..=x + 4.0, y);
-            let h = ui.interact(grip, egui::Id::unique(("ex_col_grip", i, salt)), Sense::click_and_drag());
+            let id = egui::Id::unique(("ex_col_grip", c.map_or(0, |c| c.bit()), salt));
+            let h = ui.interact(grip, id, Sense::click_and_drag());
             let lit = h.hovered() || h.dragged();
             if lit {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
-            if lit || i < 3 {
+            if lit || k + 1 < last {
                 ui.painter().line_segment(
                     [egui::pos2(x - 0.5, y.min + 7.0), egui::pos2(x - 0.5, y.max - 7.0)],
                     Stroke::new(1.0, if lit { ACCENT() } else { BORDER() }),
                 );
             }
-            let mut w = prefs.col_w;
+            let mut v = out.view.unwrap_or_else(|| prefs.view());
+            let set = |v: &mut FolderView, w: u16| match c {
+                None => v.col_w[0] = w,
+                Some(c) => c.set_width(v, w),
+            };
             if h.double_clicked() {
-                w[i] = Prefs::COL_W[i];
-                out.widths = Some(w);
+                set(&mut v, c.map_or(Prefs::COL_W[0], |c| c.default_width()));
+                out.view = Some(v);
                 out.save = true;
             } else if h.drag_started() {
                 // From here on Name keeps its width, so only the dragged edge moves.
-                if w[0] == 0 {
-                    w[0] = cw[0].round() as u16;
-                    out.widths = Some(w);
+                if v.col_w[0] == 0 {
+                    v.col_w[0] = name_w.round() as u16;
+                    out.view = Some(v);
                 }
-                ui.ctx().data_mut(|d| d.insert_temp(h.id, cw[i]));
+                ui.ctx().data_mut(|d| d.insert_temp(h.id, cur));
             } else if h.dragged()
                 && let Some(start) = ui.ctx().data(|d| d.get_temp::<f32>(h.id))
                 && let (Some(from), Some(at)) = ui.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()))
             {
-                let min = if i == 0 { 120.0 } else { 40.0 };
-                w[i] = (start + at.x - from.x).clamp(min, 2000.0).round() as u16;
-                out.widths = Some(w);
+                let min = if c.is_none() { 120.0 } else { 40.0 };
+                set(&mut v, (start + at.x - from.x).clamp(min, 2000.0).round() as u16);
+                out.view = Some(v);
             }
             if h.drag_stopped() {
                 out.save = true;
@@ -1274,9 +1420,39 @@ fn header(ui: &mut egui::Ui, prefs: Prefs, cw: [f32; 4], salt: (usize, usize)) -
     out
 }
 
+/// Ctrl+wheel over the folder: the next layout up or down, one step per
+/// notch of the wheel.
+fn wheel_mode(v: &mut View, ui: &egui::Ui, mode: ViewMode) -> Option<ViewMode> {
+    if !ui.rect_contains_pointer(ui.max_rect()) {
+        return None;
+    }
+    let notches: f32 = ui.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::MouseWheel { unit, delta, modifiers, .. } if modifiers.command => Some(match unit {
+                    egui::MouseWheelUnit::Point => delta.y / 50.0,
+                    _ => delta.y,
+                }),
+                _ => None,
+            })
+            .sum()
+    });
+    if notches == 0.0 {
+        return None;
+    }
+    v.wheel += notches;
+    if v.wheel.abs() < 1.0 {
+        return None;
+    }
+    let bigger = v.wheel > 0.0;
+    v.wheel = 0.0;
+    let m = mode.step(bigger);
+    (m != mode).then_some(m)
+}
+
 fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, salt: (usize, usize)) {
     let prefs = app.settings.prefs_for(&v.dir);
-    let row_h = prefs.row_height();
     if let Some(e) = &v.error {
         ui.add_space(30.0);
         ui.vertical_centered(|ui| {
@@ -1286,11 +1462,158 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
         });
         return;
     }
-    let cw = col_widths(prefs, ui.available_width());
-    let [name_w, mod_w, type_w, size_w] = cw;
-    let head = header(ui, prefs, cw, salt);
-    if let Some(w) = head.widths {
-        app.settings.set_view(&v.dir, FolderView { col_w: w, ..prefs.view() });
+    let inner = if prefs.mode == ViewMode::Details {
+        details(v, app, ui, acts, salt, prefs)
+    } else {
+        grid(v, app, ui, acts, salt, prefs)
+    };
+    if v.order.is_empty() && v.loading.is_none() {
+        ui.put(
+            Rect::from_center_size(inner.center_top() + vec2(0.0, 60.0), vec2(300.0, 30.0)),
+            egui::Label::new(RichText::new(if v.filter.is_empty() { "This folder is empty." } else { "No items match your search." }).color(MUTED())),
+        );
+    }
+}
+
+/// The text box renaming `e`, in `at`.
+fn rename_box(v: &mut View, ui: &mut egui::Ui, at: Rect, e: &Entry, acts: &mut Vec<Act>, salt: (usize, usize)) {
+    let rn = v.rename.as_mut().expect("renaming");
+    let id = egui::Id::unique(("ex_rename", &e.path, salt));
+    let resp = ui.put(at, egui::TextEdit::singleline(&mut rn.text).id(id).margin(vec2(4.0, 2.0)));
+    if !rn.started {
+        rn.started = true;
+        resp.request_focus();
+        // Select the name without its extension, as Explorer does.
+        let stem = if e.dir { rn.text.chars().count() } else { rn.text.rfind('.').filter(|&k| k > 0).map_or(rn.text.chars().count(), |k| rn.text[..k].chars().count()) };
+        if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(stem))));
+            st.store(ui.ctx(), id);
+        }
+    } else {
+        let esc = ui.input(|i| i.key_pressed(Key::Escape));
+        if esc {
+            v.rename = None;
+        } else if resp.lost_focus() {
+            let text = rn.text.clone();
+            v.rename = None;
+            if text != e.name {
+                acts.push(Act::Rename(e.path.clone(), text));
+            }
+        }
+    }
+}
+
+/// What every item does with the pointer, in any layout: select, open,
+/// drag, take dropped files, its menu.
+#[allow(clippy::too_many_arguments)]
+fn item_events(v: &mut View, app: &App, ui: &egui::Ui, r: &egui::Response, rect: Rect, i: usize, e: &Entry, acts: &mut Vec<Act>) {
+    let selected = v.sel.contains(&e.key);
+    if r.clicked() {
+        v.click(i, ui.input(|inp| inp.modifiers));
+    }
+    if r.drag_started() && !selected && v.marquee.is_none() {
+        v.set_focus(i, false, false);
+        v.scroll_to_focus = false;
+    }
+    if r.dragged() && v.marquee.is_none() {
+        let paths = if v.sel.contains(&e.key) { v.selected() } else { vec![e.path.clone()] };
+        r.dnd_set_drag_payload(DragFiles(paths));
+    }
+    if e.dir {
+        let hover = r.dnd_hover_payload::<DragFiles>().is_some_and(|d| !d.0.contains(&e.path));
+        if hover {
+            ui.painter().rect_stroke(rect, 4, Stroke::new(1.5, ACCENT()), egui::StrokeKind::Inside);
+        }
+        if let Some(d) = r.dnd_release_payload::<DragFiles>()
+            && !d.0.contains(&e.path)
+        {
+            acts.push(Act::DropInto(d.0.clone(), e.path.clone()));
+        }
+    }
+    if r.secondary_clicked() && !selected {
+        v.set_focus(i, false, false);
+        v.scroll_to_focus = false;
+    }
+    if r.double_clicked() {
+        acts.push(Act::Open(vec![e.path.clone()]));
+    }
+    if r.middle_clicked() && e.dir {
+        acts.push(Act::NewTab(e.path.clone()));
+    }
+    let sel_paths = if v.sel.contains(&e.key) { v.selected() } else { vec![e.path.clone()] };
+    item_menu(r, e, sel_paths, &v.dir, &app.settings.pins, acts);
+}
+
+/// Dropped anywhere in the list but on a folder: into this folder.
+fn drop_here(v: &View, ui: &egui::Ui, inner: Rect, acts: &mut Vec<Act>) {
+    let released_here = ui.input(|i| i.pointer.any_released() && i.pointer.interact_pos().is_some_and(|p| inner.contains(p)));
+    if released_here
+        && let Some(d) = egui::DragAndDrop::take_payload::<DragFiles>(ui.ctx())
+        && !v.dir.is_empty()
+    {
+        acts.push(Act::DropInto(d.0.clone(), v.dir.clone()));
+    }
+}
+
+/// The empty space: click to clear, drag a selection rectangle, right-click
+/// for the folder's own menu. `y` turns a screen y into one from the top of
+/// the items.
+fn background(v: &mut View, ui: &egui::Ui, r: &egui::Response, acts: &mut Vec<Act>, y: impl Fn(f32) -> f32) {
+    if r.clicked() && !ui.input(|i| i.modifiers.command) {
+        v.sel.clear();
+    }
+    if r.drag_started()
+        && let Some(o) = ui.input(|i| i.pointer.press_origin())
+    {
+        v.marquee_start(egui::pos2(o.x, y(o.y)), ui.input(|i| i.modifiers));
+    }
+    background_menu(r, &v.dir, acts);
+}
+
+/// Scroll while the selection rectangle is dragged past the top or bottom,
+/// faster the further out. `height`: of everything in the list.
+fn marquee_scroll(v: &View, ui: &egui::Ui, mut area: egui::ScrollArea, height: f32) -> egui::ScrollArea {
+    let pointer = ui.input(|i| i.pointer.latest_pos());
+    if v.marquee.is_some()
+        && let Some(p) = pointer
+        && v.list_rect.is_positive()
+    {
+        let lr = v.list_rect;
+        let past = if p.y < lr.top() { p.y - lr.top() } else if p.y > lr.bottom() { p.y - lr.bottom() } else { 0.0 };
+        if past != 0.0 {
+            let max = (height - lr.height()).max(0.0);
+            area = area.vertical_scroll_offset((v.scroll_y + past.clamp(-60.0, 60.0) * 0.4).clamp(0.0, max));
+            ui.ctx().request_repaint();
+        }
+    }
+    area
+}
+
+/// Draw the selection rectangle from its start to the pointer.
+fn paint_marquee(v: &View, ui: &egui::Ui, inner: Rect, p: egui::Pos2) {
+    let m = v.marquee.as_ref().expect("marquee");
+    let a = egui::pos2(m.start.x, m.start.y + inner.top() - v.scroll_y);
+    let b = egui::pos2(p.x.clamp(inner.left(), inner.right()), p.y);
+    let shown = Rect::from_two_pos(a, b);
+    let paint = ui.painter().with_clip_rect(inner);
+    paint.rect_filled(shown, 0, ACCENT().gamma_multiply(0.15));
+    paint.rect_stroke(shown, 0, Stroke::new(1.0, ACCENT()), egui::StrokeKind::Inside);
+    ui.ctx().request_repaint();
+}
+
+/// The details view: a row per item, with columns. Returns the list's area.
+fn details(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, salt: (usize, usize), prefs: Prefs) -> Rect {
+    let row_h = prefs.row_height();
+    let (name_w, shown) = col_widths(prefs, ui.available_width());
+    let head = header(ui, prefs, name_w, &shown, salt);
+    if let Some(fv) = head.view {
+        app.settings.set_view(&v.dir, fv);
+    }
+    if let Some(c) = head.cols {
+        let mut p = app.settings.prefs_for(&v.dir).view();
+        p.cols = c;
+        app.settings.set_view(&v.dir, p);
+        app.save_settings();
     }
     if head.save {
         app.save_settings();
@@ -1309,23 +1632,12 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
     ui.painter().hline(ui.min_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, BORDER()));
 
     let n = v.order.len();
+    v.cols = 1;
+    v.page = ((v.list_rect.height() / row_h) as usize).max(1);
     let scroll_to = v.scroll_to_focus.then(|| v.focus_index()).flatten();
     v.scroll_to_focus = false;
-    let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+    let mut area = marquee_scroll(v, ui, egui::ScrollArea::vertical().auto_shrink([false, false]), n as f32 * row_h);
     let pointer = ui.input(|i| i.pointer.latest_pos());
-    if v.marquee.is_some()
-        && let Some(p) = pointer
-        && v.list_rect.is_positive()
-    {
-        // Dragged past the top or bottom: scroll, faster the further out.
-        let lr = v.list_rect;
-        let past = if p.y < lr.top() { p.y - lr.top() } else if p.y > lr.bottom() { p.y - lr.bottom() } else { 0.0 };
-        if past != 0.0 {
-            let max = (n as f32 * row_h - lr.height()).max(0.0);
-            area = area.vertical_scroll_offset((v.scroll_y + past.clamp(-60.0, 60.0) * 0.4).clamp(0.0, max));
-            ui.ctx().request_repaint();
-        }
-    }
     if let Some(i) = scroll_to {
         // Keep the focused row on screen, as Explorer does when keys move it.
         let top = i as f32 * row_h;
@@ -1334,7 +1646,6 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
         let off = if top < cur { top } else if top + row_h > cur + view_h { top + row_h - view_h } else { cur };
         area = area.vertical_scroll_offset(off.max(0.0));
     }
-    let now = super::now_secs();
     // show_rows spaces rows by the height plus item spacing: no spacing.
     ui.spacing_mut().item_spacing.y = 0.0;
     let out = area.show_rows(ui, row_h, n, |ui, range| {
@@ -1361,71 +1672,44 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
                 p.rect_filled(icon_rect, 0, style::BG().gamma_multiply(0.5));
             }
             let text_col = if dim { MUTED() } else { TEXT() };
-            let renaming = v.rename.as_ref().is_some_and(|rn| rn.path == e.path);
-            if renaming {
-                let rn = v.rename.as_mut().expect("renaming");
+            if v.rename.as_ref().is_some_and(|rn| rn.path == e.path) {
                 let edit_h = (row_h - 6.0).max(20.0);
                 let edit_rect = Rect::from_min_size(rect.left_top() + vec2(32.0, (row_h - edit_h) / 2.0), vec2(name_w - 40.0, edit_h));
-                let id = egui::Id::unique(("ex_rename", &e.path, salt));
-                let resp = ui.put(edit_rect, egui::TextEdit::singleline(&mut rn.text).id(id).margin(vec2(4.0, 2.0)));
-                if !rn.started {
-                    rn.started = true;
-                    resp.request_focus();
-                    // Select the name without its extension, as Explorer does.
-                    let stem = if e.dir { rn.text.chars().count() } else { rn.text.rfind('.').filter(|&k| k > 0).map_or(rn.text.chars().count(), |k| rn.text[..k].chars().count()) };
-                    if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
-                        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(stem))));
-                        st.store(ui.ctx(), id);
-                    }
-                } else {
-                    let esc = ui.input(|i| i.key_pressed(Key::Escape));
-                    if esc {
-                        v.rename = None;
-                    } else if resp.lost_focus() {
-                        let text = rn.text.clone();
-                        v.rename = None;
-                        if text != e.name {
-                            acts.push(Act::Rename(e.path.clone(), text));
-                        }
-                    }
-                }
+                rename_box(v, ui, edit_rect, &e, acts, salt);
             } else {
                 let name_rect = Rect::from_min_max(rect.left_top() + vec2(34.0, 0.0), egui::pos2(rect.left() + name_w - 8.0, rect.bottom()));
                 let galley = ui.painter().layout(e.name.clone(), egui::FontId::proportional(13.0), text_col, f32::INFINITY);
                 let p = ui.painter().with_clip_rect(name_rect);
                 p.galley(egui::pos2(name_rect.left(), rect.center().y - galley.size().y / 2.0), galley, text_col);
             }
+            let type_name = if prefs.cols & cols::TYPE != 0 { app.icons.type_name(&e.name, e.dir).to_string() } else { String::new() };
             let p = ui.painter();
             let mut x = rect.left() + name_w;
-            let cell = |x: f32, s: String, right: bool, w: f32| {
+            let cell = |x: f32, s: String, right: bool, w: f32, c: egui::Color32| {
                 let (pos, al) = if right {
                     (egui::pos2(x + w - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER)
                 } else {
                     (egui::pos2(x + 8.0, rect.center().y), egui::Align2::LEFT_CENTER)
                 };
                 p.with_clip_rect(Rect::from_min_size(egui::pos2(x, rect.top()), vec2(w, row_h)))
-                    .text(pos, al, s, egui::FontId::proportional(12.5), MUTED());
+                    .text(pos, al, s, egui::FontId::proportional(12.5), c);
             };
-            cell(x, short_date(e.modified, now), false, mod_w);
-            x += mod_w;
-            cell(x, app.icons.type_name(&e.name, e.dir).to_string(), false, type_w);
-            x += type_w;
-            if !e.dir {
-                cell(x, explorer_size(e.size), true, size_w);
-            } else if let Some(s) = super::sizes::get(&e.path) {
-                // A scanned folder: its total, coloured by how big it is.
-                p.with_clip_rect(Rect::from_min_size(egui::pos2(x, rect.top()), vec2(size_w, row_h))).text(
-                    egui::pos2(x + size_w - 10.0, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    explorer_size(s.bytes),
-                    egui::FontId::proportional(12.5),
-                    super::sizes::color(s.bytes),
-                );
+            for &(c, w) in &shown {
+                match c {
+                    Column::Modified => cell(x, short_date(e.modified), false, w, MUTED()),
+                    Column::Created => cell(x, short_date(e.created), false, w, MUTED()),
+                    Column::Type => cell(x, type_name.clone(), false, w, MUTED()),
+                    Column::Size if !e.dir => cell(x, explorer_size(e.size), true, w, MUTED()),
+                    // A scanned folder: its total, coloured by how big it is.
+                    Column::Size => {
+                        if let Some(s) = super::sizes::get(&e.path) {
+                            cell(x, explorer_size(s.bytes), true, w, super::sizes::color(s.bytes));
+                        }
+                    }
+                }
+                x += w;
             }
 
-            if r.clicked() {
-                v.click(i, ui.input(|inp| inp.modifiers));
-            }
             // Dragged from past the names (the other columns), as in
             // Explorer: a selection rectangle instead of moving files.
             let origin = ui.input(|inp| inp.pointer.press_origin());
@@ -1434,64 +1718,19 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
                 && o.x >= rect.left() + name_w
             {
                 v.marquee_start(egui::pos2(o.x, o.y - rect.top() + i as f32 * row_h), ui.input(|inp| inp.modifiers));
-            } else if r.drag_started() && !selected && v.marquee.is_none() {
-                v.set_focus(i, false, false);
-                v.scroll_to_focus = false;
             }
-            if r.dragged() && v.marquee.is_none() {
-                let paths = if v.sel.contains(&e.key) { v.selected() } else { vec![e.path.clone()] };
-                r.dnd_set_drag_payload(DragFiles(paths));
-            }
-            if e.dir {
-                let hover = r.dnd_hover_payload::<DragFiles>().is_some_and(|d| !d.0.contains(&e.path));
-                if hover {
-                    ui.painter().rect_stroke(rect.shrink2(vec2(0.0, 1.0)), 4, Stroke::new(1.5, ACCENT()), egui::StrokeKind::Inside);
-                }
-                if let Some(d) = r.dnd_release_payload::<DragFiles>()
-                    && !d.0.contains(&e.path)
-                {
-                    acts.push(Act::DropInto(d.0.clone(), e.path.clone()));
-                }
-            }
-            if r.secondary_clicked() && !selected {
-                v.set_focus(i, false, false);
-                v.scroll_to_focus = false;
-            }
-            if r.double_clicked() {
-                acts.push(Act::Open(vec![e.path.clone()]));
-            }
-            if r.middle_clicked() && e.dir {
-                acts.push(Act::NewTab(e.path.clone()));
-            }
-            let sel_paths = if v.sel.contains(&e.key) { v.selected() } else { vec![e.path.clone()] };
-            item_menu(&r, &e, sel_paths, &v.dir, &app.settings.pins, acts);
+            item_events(v, app, ui, &r, rect.shrink2(vec2(0.0, 1.0)), i, &e, acts);
         }
     });
     v.scroll_y = out.state.clamped_offset().y;
     v.list_rect = out.inner_rect;
-    // Dropped anywhere else in the list: into this folder.
-    let released_here = ui.input(|i| i.pointer.any_released() && i.pointer.interact_pos().is_some_and(|p| out.inner_rect.contains(p)));
-    if released_here
-        && let Some(d) = egui::DragAndDrop::take_payload::<DragFiles>(ui.ctx())
-        && !v.dir.is_empty()
-    {
-        acts.push(Act::DropInto(d.0.clone(), v.dir.clone()));
-    }
-    // The empty space below the rows: click to clear, right-click for the
-    // folder's own menu.
+    drop_here(v, ui, out.inner_rect, acts);
+    // The empty space below the rows.
     let rest = Rect::from_min_max(egui::pos2(out.inner_rect.left(), out.inner_rect.top() + (n as f32 * row_h - out.state.clamped_offset().y).max(0.0)), out.inner_rect.max);
     if rest.height() > 4.0 {
         let r = ui.interact(rest, egui::Id::unique(("ex_background", salt)), Sense::click_and_drag());
-        if r.clicked() && !ui.input(|i| i.modifiers.command) {
-            v.sel.clear();
-        }
-        if r.drag_started()
-            && let Some(o) = ui.input(|i| i.pointer.press_origin())
-        {
-            let y = o.y - out.inner_rect.top() + v.scroll_y;
-            v.marquee_start(egui::pos2(o.x, y), ui.input(|i| i.modifiers));
-        }
-        background_menu(&r, &v.dir, acts);
+        let (top, sy) = (out.inner_rect.top(), v.scroll_y);
+        background(v, ui, &r, acts, |y| y - top + sy);
     }
     if v.marquee.is_some() {
         if !ui.input(|i| i.pointer.primary_down()) {
@@ -1500,22 +1739,164 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
             let inner = out.inner_rect;
             let y = p.y.clamp(inner.top(), inner.bottom()) - inner.top() + v.scroll_y;
             v.marquee_to(y.clamp(0.0, (n as f32 * row_h).max(0.0) + row_h), row_h);
-            let m = v.marquee.as_ref().expect("marquee");
-            let a = egui::pos2(m.start.x, m.start.y + inner.top() - v.scroll_y);
-            let b = egui::pos2(p.x.clamp(inner.left(), inner.right()), p.y);
-            let shown = Rect::from_two_pos(a, b);
-            let paint = ui.painter().with_clip_rect(inner);
-            paint.rect_filled(shown, 0, ACCENT().gamma_multiply(0.15));
-            paint.rect_stroke(shown, 0, Stroke::new(1.0, ACCENT()), egui::StrokeKind::Inside);
-            ui.ctx().request_repaint();
+            paint_marquee(v, ui, inner, p);
         }
     }
-    if n == 0 && v.loading.is_none() {
-        ui.put(
-            Rect::from_center_size(out.inner_rect.center_top() + vec2(0.0, 60.0), vec2(300.0, 30.0)),
-            egui::Label::new(RichText::new(if v.filter.is_empty() { "This folder is empty." } else { "No items match your search." }).color(MUTED())),
-        );
+    out.inner_rect
+}
+
+/// Each layout's cell size and icon size.
+fn cell_size(mode: ViewMode, row_h: f32) -> (egui::Vec2, f32) {
+    match mode {
+        ViewMode::Details | ViewMode::List => (vec2(260.0, row_h), ICON),
+        ViewMode::Tiles => (vec2(300.0, 72.0), 48.0),
+        ViewMode::MediumIcons => (vec2(108.0, 104.0), 48.0),
+        ViewMode::LargeIcons => (vec2(148.0, 152.0), 96.0),
+        ViewMode::ExtraLargeIcons => (vec2(284.0, 312.0), 256.0),
     }
+}
+
+/// Every layout but details: the items in a grid of cells, left to right
+/// then down. Returns the list's area.
+fn grid(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, salt: (usize, usize), prefs: Prefs) -> Rect {
+    let mode = prefs.mode;
+    let (cell, icon_s) = cell_size(mode, prefs.row_height());
+    ui.add_space(4.0);
+    let n = v.order.len();
+    let width = ui.available_width() - 12.0;
+    let cols = ((width / cell.x).floor() as usize).max(1);
+    let rows = n.div_ceil(cols);
+    v.cols = cols;
+    v.page = ((v.list_rect.height() / cell.y) as usize).max(1) * cols;
+    let scroll_to = v.scroll_to_focus.then(|| v.focus_index()).flatten();
+    v.scroll_to_focus = false;
+    let mut area = marquee_scroll(v, ui, egui::ScrollArea::vertical().auto_shrink([false, false]), rows as f32 * cell.y);
+    if let Some(i) = scroll_to {
+        let top = (i / cols) as f32 * cell.y;
+        let view_h = ui.available_height();
+        let cur = v.scroll_y;
+        let off = if top < cur { top } else if top + cell.y > cur + view_h { top + cell.y - view_h } else { cur };
+        area = area.vertical_scroll_offset(off.max(0.0));
+    }
+    let pointer = ui.input(|i| i.pointer.latest_pos());
+    let out = area.show_viewport(ui, |ui, vp| {
+        let full_h = (rows as f32 * cell.y).max(vp.height());
+        let (full, _) = ui.allocate_exact_size(vec2(ui.available_width(), full_h), Sense::hover());
+        let origin = full.min;
+        // The empty space first, so the items on top of it get their own
+        // clicks.
+        let seen = Rect::from_min_size(origin + vp.min.to_vec2(), vp.size());
+        let bg = ui.interact(seen, egui::Id::unique(("ex_background", salt)), Sense::click_and_drag());
+        let first = (vp.min.y / cell.y).floor().max(0.0) as usize;
+        let last = ((vp.max.y / cell.y).ceil() as usize).min(rows);
+        for row in first..last {
+            for c in 0..cols {
+                let i = row * cols + c;
+                if i >= n {
+                    break;
+                }
+                let rect = Rect::from_min_size(origin + vec2(c as f32 * cell.x, row as f32 * cell.y), cell).shrink(2.0);
+                let e = v.row(i).clone();
+                let r = ui.interact(rect, egui::Id::unique(("ex_cell", &e.key, salt)), Sense::click_and_drag());
+                grid_item(v, app, ui, &r, rect, mode, icon_s, &e, acts, salt);
+                item_events(v, app, ui, &r, rect, i, &e, acts);
+            }
+        }
+        bg
+    });
+    v.scroll_y = out.state.clamped_offset().y;
+    v.list_rect = out.inner_rect;
+    let inner = out.inner_rect;
+    drop_here(v, ui, inner, acts);
+    let (top, sy) = (inner.top(), v.scroll_y);
+    background(v, ui, &out.inner, acts, |y| y - top + sy);
+    if v.marquee.is_some() {
+        if !ui.input(|i| i.pointer.primary_down()) {
+            v.marquee = None;
+        } else if let Some(p) = pointer {
+            let y = p.y.clamp(inner.top(), inner.bottom()) - inner.top() + v.scroll_y;
+            let x = p.x.clamp(inner.left(), inner.right());
+            let m = v.marquee.as_ref().expect("marquee");
+            let (x0, x1) = (m.start.x.min(x) - inner.left(), m.start.x.max(x) - inner.left());
+            let (y0, y1) = (m.start.y.min(y), m.start.y.max(y));
+            v.marquee_cells([x0, y0, x1, y1], cell, cols);
+            paint_marquee(v, ui, inner, p);
+        }
+    }
+    inner
+}
+
+/// One item of the grid: its icon and name (and, as tiles, its type and size).
+#[allow(clippy::too_many_arguments)]
+fn grid_item(v: &mut View, app: &mut App, ui: &mut egui::Ui, r: &egui::Response, rect: Rect, mode: ViewMode, icon_s: f32, e: &Entry, acts: &mut Vec<Act>, salt: (usize, usize)) {
+    let selected = v.sel.contains(&e.key);
+    let p = ui.painter().clone();
+    if selected {
+        p.rect_filled(rect, 4, ACCENT_BG());
+    } else if r.hovered() && v.marquee.is_none() {
+        p.rect_filled(rect, 4, HOVER().gamma_multiply(0.6));
+    }
+    if v.focus.as_deref() == Some(e.key.as_str()) && v.sel.len() > 1 {
+        p.rect_stroke(rect, 4, Stroke::new(1.0, ACCENT().gamma_multiply(0.7)), egui::StrokeKind::Inside);
+    }
+    let dim = e.hidden || app.cut.contains(&e.path.to_lowercase());
+    let text_col = if dim { MUTED() } else { TEXT() };
+    let renaming = v.rename.as_ref().is_some_and(|rn| rn.path == e.path);
+    let side = matches!(mode, ViewMode::List | ViewMode::Tiles);
+    let icon_rect = if side {
+        Rect::from_center_size(rect.left_center() + vec2(8.0 + icon_s / 2.0, 0.0), vec2(icon_s, icon_s))
+    } else {
+        let s = icon_s.min(rect.width() - 8.0);
+        Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 6.0 + s / 2.0), vec2(s, s))
+    };
+    app.icons.paint(&p, icon_rect, &e.path, e.dir, false);
+    if dim {
+        p.rect_filled(icon_rect, 0, style::BG().gamma_multiply(0.5));
+    }
+    let font = egui::FontId::proportional(if mode == ViewMode::List { 13.0 } else { 12.5 });
+    if side {
+        let tx = icon_rect.right() + 10.0;
+        let text_rect = Rect::from_min_max(egui::pos2(tx, rect.top()), egui::pos2(rect.right() - 6.0, rect.bottom()));
+        if renaming {
+            let edit = Rect::from_min_size(egui::pos2(tx - 4.0, rect.center().y - 12.0), vec2(text_rect.width() + 4.0, 24.0));
+            rename_box(v, ui, edit, e, acts, salt);
+            return;
+        }
+        let clip = p.with_clip_rect(text_rect);
+        if mode == ViewMode::List {
+            let g = p.layout_no_wrap(e.name.clone(), font, text_col);
+            clip.galley(egui::pos2(tx, rect.center().y - g.size().y / 2.0), g, text_col);
+        } else {
+            let mut lines = vec![(e.name.clone(), text_col, 13.0)];
+            lines.push((app.icons.type_name(&e.name, e.dir).to_string(), MUTED(), 12.0));
+            if !e.dir {
+                lines.push((explorer_size(e.size), MUTED(), 12.0));
+            }
+            let gs: Vec<_> = lines.into_iter().map(|(t, c, s)| (p.layout_no_wrap(t, egui::FontId::proportional(s), c), c)).collect();
+            let total: f32 = gs.iter().map(|g| g.0.size().y).sum();
+            let mut y = rect.center().y - total / 2.0;
+            for (g, c) in gs {
+                let h = g.size().y;
+                clip.galley(egui::pos2(tx, y), g, c);
+                y += h;
+            }
+        }
+        return;
+    }
+    let text_top = icon_rect.bottom() + 6.0;
+    let text_rect = Rect::from_min_max(egui::pos2(rect.left() + 4.0, text_top), egui::pos2(rect.right() - 4.0, rect.bottom() - 2.0));
+    if renaming {
+        let edit = Rect::from_min_size(egui::pos2(rect.left() + 2.0, text_top - 2.0), vec2(rect.width() - 4.0, 24.0));
+        rename_box(v, ui, edit, e, acts, salt);
+        return;
+    }
+    // Up to two lines, centred, cut short with an ellipsis.
+    let mut job = egui::text::LayoutJob::simple(e.name.clone(), font, text_col, text_rect.width());
+    job.wrap.max_rows = 2;
+    job.wrap.break_anywhere = true;
+    job.halign = egui::Align::Center;
+    let g = p.layout_job(job);
+    p.with_clip_rect(text_rect).galley(egui::pos2(text_rect.center().x, text_top), g, text_col);
 }
 
 pub(super) fn menu_item(ui: &mut egui::Ui, acts: &mut Vec<Act>, ic: &str, text: &str, a: Act) {
@@ -1626,7 +2007,7 @@ fn explorer_size(n: u64) -> String {
     format!("{out} KB")
 }
 
-fn short_date(t: u64, _now: u64) -> String {
+fn short_date(t: u64) -> String {
     if t == 0 {
         return String::new();
     }

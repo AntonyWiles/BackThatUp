@@ -29,8 +29,9 @@ pub struct Icons {
     types: HashMap<String, String>,
     tx: Sender<Req>,
     rx: Receiver<(String, Option<btu_shell::icons::Icon>)>,
-    /// Pixel size the cache holds; it is emptied when the scale changes.
-    size: i32,
+    /// Pixels per point the cache was made for; it is emptied when the
+    /// scale changes. Every key starts with the icon's size in pixels.
+    ppp: f32,
 }
 
 impl Icons {
@@ -53,18 +54,21 @@ impl Icons {
             types: HashMap::new(),
             tx,
             rx,
-            size: 0,
+            ppp: 0.0,
         }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok((key, icon)) = self.rx.try_recv() {
+            // Asked for before the scale changed: no longer wanted.
+            if !self.tex.contains_key(&key) {
+                continue;
+            }
             let slot = match icon {
-                Some(i) if i.size as i32 == self.size => {
+                Some(i) => {
                     let img = egui::ColorImage::from_rgba_premultiplied([i.size, i.size], &i.rgba);
                     Slot::Ready(ctx.load_texture(format!("icon:{key}"), img, TextureOptions::LINEAR))
                 }
-                Some(_) => continue, // drawn for an older scale
                 None => Slot::Missing,
             };
             self.tex.insert(key, slot);
@@ -74,19 +78,19 @@ impl Icons {
     /// Start of a frame: take finished icons, and start over if the scale
     /// changed.
     pub fn frame(&mut self, ctx: &egui::Context) {
-        let size = (16.0 * ctx.pixels_per_point()).round() as i32;
-        if size != self.size {
+        let ppp = ctx.pixels_per_point();
+        if ppp != self.ppp {
             self.tex.clear();
-            self.size = size;
+            self.ppp = ppp;
         }
         self.poll(ctx);
     }
 
     /// The icon for `path`. `own` asks for the item's own icon even for a
     /// folder (a pinned or known folder, a drive).
-    fn get(&mut self, path: &str, dir: bool, own: bool) -> Option<&TextureHandle> {
+    fn get(&mut self, path: &str, dir: bool, own: bool, px: i32) -> Option<&TextureHandle> {
         let by_type = !own && !(!dir && btu_shell::icons::own_icon(path));
-        let key = if !by_type {
+        let what = if !by_type {
             path.to_lowercase()
         } else if dir {
             "<folder>".to_string()
@@ -96,6 +100,7 @@ impl Icons {
                 None => "<file>".to_string(),
             }
         };
+        let key = format!("{px}|{what}");
         if !self.tex.contains_key(&key) {
             self.tex.insert(key.clone(), Slot::Pending);
             let _ = self.tx.send(Req {
@@ -103,7 +108,7 @@ impl Icons {
                 path: path.to_string(),
                 dir,
                 by_type,
-                size: self.size,
+                size: px,
             });
         }
         match self.tex.get(&key) {
@@ -115,7 +120,8 @@ impl Icons {
     /// Paint the icon for `path` in `rect`, or a Fluent glyph until it is
     /// ready (or if the shell has none).
     pub fn paint(&mut self, painter: &egui::Painter, rect: Rect, path: &str, dir: bool, own: bool) {
-        if let Some(t) = self.get(path, dir, own) {
+        let px = (rect.height() * self.ppp.max(1.0)).round() as i32;
+        if let Some(t) = self.get(path, dir, own, px) {
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             painter.image(t.id(), rect, uv, Color32::WHITE);
         } else {

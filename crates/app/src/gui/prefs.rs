@@ -310,6 +310,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut compact = app.settings.explorer.compact;
     let mut double = app.settings.explorer.tree_double_click;
     let mut light = app.settings.light;
+    let mut tab_drive = app.settings.tab_drive;
+    let mut colors = app.settings.drive_colors.clone();
     // Some(false): make the last folder's view the default; Some(true): reset.
     let mut view_act: Option<bool> = None;
 
@@ -350,6 +352,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             });
                         ui.label(RichText::new("Compact spaces files and the sidebar like File Explorer").color(MUTED()));
                     });
+                    style::switch_row(ui, &mut tab_drive, icon::DRIVE, "Show the drive in tab names");
                     ui.horizontal(|ui| {
                         ui.label("Expand folders");
                         egui::ComboBox::from_id_salt("view_expand")
@@ -396,6 +399,46 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         };
                         ui.label(RichText::new(text).color(MUTED()));
                     });
+                });
+                ui.add_space(10.0);
+                style::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    style::title(ui, icon::DRIVE, "Drive colours");
+                    ui.label(RichText::new("Pinned folders show their drive letter on their icon, in the drive's colour.").color(MUTED()));
+                    ui.add_space(4.0);
+                    // Every drive there now, and any a pin is on.
+                    let mut letters: Vec<char> = app
+                        .drives
+                        .iter()
+                        .filter_map(|d| d.root.chars().next())
+                        .chain(app.settings.pins.iter().filter_map(|p| p.chars().next()))
+                        .filter(char::is_ascii_alphabetic)
+                        .map(|c| c.to_ascii_uppercase())
+                        .collect();
+                    letters.sort_unstable();
+                    letters.dedup();
+                    for l in letters {
+                        ui.horizontal(|ui| {
+                            let key = l.to_string();
+                            let mut rgb = colors.get(&key).copied().unwrap_or_else(|| crate::settings::default_drive_color(l));
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 22.0), egui::Sense::hover());
+                            let c = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                            super::chrome::drive_badge(ui.painter(), egui::Rect::from_center_size(rect.center() - egui::vec2(4.0, 2.0), egui::vec2(18.0, 18.0)), l, c, style::SURFACE());
+                            let name = app
+                                .drives
+                                .iter()
+                                .find(|d| d.root.starts_with(l) || d.root.starts_with(l.to_ascii_lowercase()))
+                                .map(|d| super::explorer::folder_title(&d.root))
+                                .unwrap_or_else(|| format!("{l}:"));
+                            ui.add_sized(egui::vec2(220.0, 22.0), egui::Label::new(name).truncate());
+                            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                colors.insert(key.clone(), rgb);
+                            }
+                            if colors.contains_key(&key) && ui.button("Default").clicked() {
+                                colors.remove(&key);
+                            }
+                        });
+                    }
                 });
                 ui.add_space(10.0);
                 style::card(ui, |ui| {
@@ -644,6 +687,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         }
     }
 
+    if tab_drive != app.settings.tab_drive || colors != app.settings.drive_colors {
+        app.settings.tab_drive = tab_drive;
+        app.settings.drive_colors = colors;
+        app.save_settings();
+    }
     if compact != app.settings.explorer.compact || double != app.settings.explorer.tree_double_click {
         app.settings.explorer.compact = compact;
         app.settings.explorer.tree_double_click = double;

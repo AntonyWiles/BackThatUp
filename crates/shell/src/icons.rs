@@ -8,13 +8,15 @@ use windows_sys::Win32::Graphics::Gdi::{
     DeleteDC, DeleteObject, SelectObject,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+use windows_sys::Win32::UI::Controls::{HIMAGELIST, ILD_TRANSPARENT, ImageList_GetIcon};
 use windows_sys::Win32::UI::Shell::{
-    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_TYPENAME,
-    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_TYPENAME,
+    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList, SHIL_EXTRALARGE, SHIL_JUMBO,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, GetSystemMetrics, HICON, SM_CXSMICON,
+    DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, GetSystemMetrics, HICON, SM_CXICON, SM_CXSMICON,
 };
+use windows_sys::core::GUID;
 
 use crate::{com_init, from_wide, wide};
 
@@ -69,8 +71,13 @@ pub fn type_name(path: &str, dir: bool) -> String {
 /// The icon for `path` at `size` pixels. With `by_type` the file isn't
 /// read: the icon of its extension (or of any folder) is used.
 pub fn icon(path: &str, dir: bool, by_type: bool, size: i32) -> Option<Icon> {
-    // SAFETY: plain query.
-    let small = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    // SAFETY: plain queries.
+    let (small, large) = unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CXICON)) };
+    if size > large
+        && let Some(i) = big_icon(path, dir, by_type, size)
+    {
+        return Some(i);
+    }
     let which = if size <= small {
         SHGFI_SMALLICON
     } else {
@@ -86,6 +93,49 @@ pub fn icon(path: &str, dir: bool, by_type: bool, size: i32) -> Option<Icon> {
         DestroyIcon(sfi.hIcon);
     }
     out
+}
+
+/// Icons bigger than the standard large one, from the shell's 48-pixel or
+/// 256-pixel image list.
+fn big_icon(path: &str, dir: bool, by_type: bool, size: i32) -> Option<Icon> {
+    let sfi = info(path, dir, by_type, SHGFI_SYSICONINDEX)?;
+    let jumbo = size > 48;
+    let i = from_list(if jumbo { SHIL_JUMBO } else { SHIL_EXTRALARGE }, sfi.iIcon, size)?;
+    // A type with no 256-pixel image comes back small in the top-left
+    // corner: use the 48-pixel one stretched instead.
+    if jumbo && !fills(&i) {
+        return from_list(SHIL_EXTRALARGE, sfi.iIcon, size).or(Some(i));
+    }
+    Some(i)
+}
+
+/// Whether the drawn pixels reach past the middle of the square.
+fn fills(i: &Icon) -> bool {
+    let n = i.size;
+    i.rgba.as_chunks::<4>().0.iter().enumerate().any(|(k, p)| p[3] > 0 && (k % n > n / 2 || k / n > n / 2))
+}
+
+fn from_list(list: u32, index: i32, size: i32) -> Option<Icon> {
+    const IID_IIMAGELIST: GUID = GUID::from_u128(0x46eb5926_582e_4017_9fdf_e8998daa0950);
+    let mut ppv: *mut c_void = std::ptr::null_mut();
+    // SAFETY: SHGetImageList hands back an IImageList, which is documented
+    // to be usable as an HIMAGELIST; its reference is released through
+    // IUnknown::Release (the third vtable entry) once the icon is taken.
+    unsafe {
+        if SHGetImageList(list as i32, &IID_IIMAGELIST, &mut ppv) < 0 || ppv.is_null() {
+            return None;
+        }
+        let h = ImageList_GetIcon(ppv as HIMAGELIST, index, ILD_TRANSPARENT);
+        let vtbl = *(ppv as *const *const usize);
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+        release(ppv);
+        if h.is_null() {
+            return None;
+        }
+        let out = draw(h, size.clamp(8, 256));
+        DestroyIcon(h);
+        out
+    }
 }
 
 /// Draw `icon` into a 32-bit bitmap and read the pixels back.
@@ -155,6 +205,9 @@ mod tests {
         assert_eq!(i.rgba.len(), 20 * 20 * 4);
         assert!(i.rgba.chunks_exact(4).any(|p| p[3] > 0));
         assert!(!type_name("x.txt", false).is_empty());
+        let big = icon("C:\\Windows", true, true, 96).expect("big folder icon");
+        assert_eq!(big.size, 96);
+        assert!(fills(&big));
     }
 
     #[test]

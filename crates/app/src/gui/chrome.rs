@@ -55,6 +55,10 @@ pub struct BTab {
     pub active: usize,
     /// How much of the width the left pane takes.
     split: f32,
+    /// Pinned to the left of the strip: no close button, kept there.
+    pub pinned: bool,
+    /// A name given to it ("" for its place's own).
+    pub name: String,
 }
 
 impl BTab {
@@ -63,6 +67,8 @@ impl BTab {
             panes: vec![Pane::new(place)],
             active: 0,
             split: 0.5,
+            pinned: false,
+            name: String::new(),
         }
     }
 }
@@ -199,6 +205,8 @@ pub fn session(app: &App) -> Session {
             active: t.active,
             split: t.split,
             roots: t.panes.iter().map(|p| p.tree_root.clone()).collect(),
+            pinned: t.pinned,
+            name: t.name.clone(),
         })
         .collect();
     Session { tabs, current: app.cur }
@@ -222,15 +230,25 @@ pub fn restore_session(app: &mut App, s: &Session) {
                 active: t.active.min(panes.len() - 1),
                 panes,
                 split: if t.split.is_finite() { t.split.clamp(0.2, 0.8) } else { 0.5 },
+                pinned: t.pinned,
+                name: t.name.clone(),
             }
         })
         .collect();
     if tabs.is_empty() {
         return;
     }
-    app.cur = s.current.min(tabs.len() - 1);
-    app.tabs = tabs;
+    let mut tabs = tabs;
+    // Pinned tabs come first.
+    let cur = s.current.min(tabs.len() - 1);
+    let mut order: Vec<usize> = (0..tabs.len()).collect();
+    order.sort_by_key(|&k| !tabs[k].pinned);
+    app.cur = order.iter().position(|&k| k == cur).unwrap_or(0);
+    let mut slots: Vec<Option<BTab>> = tabs.drain(..).map(Some).collect();
+    app.tabs = order.into_iter().filter_map(|k| slots[k].take()).collect();
     app.tab = app.pane().page;
+    app.tab_rename = None;
+    app.address_edit = None;
 }
 
 /// Where things sit now, to save: the sidebar's width, the split for new
@@ -373,7 +391,8 @@ pub(super) fn new(app: &mut App, p: Place, behind: bool) {
 pub(super) fn new_at(app: &mut App, p: Place, at: usize, behind: bool) {
     let mut t = BTab::new(p);
     t.panes[0].tree_root = root_for_new(app);
-    let at = at.min(app.tabs.len());
+    let pinned = app.tabs.iter().filter(|t| t.pinned).count();
+    let at = at.clamp(pinned, app.tabs.len());
     app.tabs.insert(at, t);
     if at <= app.cur {
         // The tab in use moved one along.
@@ -500,6 +519,7 @@ pub fn split_view(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 }
 
 pub fn close(app: &mut App, i: usize) {
+    app.tab_rename = None;
     if app.tabs.len() == 1 {
         app.tabs[0] = BTab::new(Place::Page(Tab::Home));
         app.tab = Tab::Home;
@@ -514,13 +534,110 @@ pub fn close(app: &mut App, i: usize) {
     app.tab = app.pane().page;
 }
 
-fn tab_label(t: &BTab, page: Tab) -> (String, Option<String>, &'static str) {
-    if page == Tab::Files {
+/// A tab's title, the folder it shows and its glyph. `drive`: a folder's
+/// title says which drive it is on ("Documents (C:)").
+fn tab_label(t: &BTab, page: Tab, drive: bool) -> (String, Option<String>, &'static str) {
+    let (title, path, ic) = if page == Tab::Files {
         let ex = &t.panes[t.active].ex;
-        (ex.title(), Some(ex.dir.clone()), icon::FOLDER)
+        let mut title = ex.title();
+        // A drive's own title has its letter already.
+        if drive
+            && Path::new(&ex.dir).file_name().is_some()
+            && let Some(d) = drive_of(&ex.dir)
+        {
+            title = format!("{title} ({d})");
+        }
+        (title, Some(ex.dir.clone()), icon::FOLDER)
     } else {
         let (ic, name, _) = page_info(page);
         (name.to_string(), None, ic)
+    };
+    (if t.name.is_empty() { title } else { t.name.clone() }, path, ic)
+}
+
+/// `C:` for a path on drive C, `None` for a network path.
+fn drive_of(dir: &str) -> Option<String> {
+    let mut c = dir.chars();
+    match (c.next(), c.next()) {
+        (Some(l), Some(':')) if l.is_ascii_alphabetic() => Some(format!("{}:", l.to_ascii_uppercase())),
+        _ => None,
+    }
+}
+
+/// What a tab's right-click menu asked for.
+enum TabCmd {
+    Duplicate(usize),
+    Close(usize),
+    CloseOthers(usize),
+    CloseRight(usize),
+    Pin(usize, bool),
+    Rename(usize),
+    DriveNames,
+}
+
+/// Move tab `from` to `to` (an index once it is taken out), keeping the
+/// one in use in front.
+fn move_tab(app: &mut App, from: usize, to: usize) {
+    let t = app.tabs.remove(from);
+    let to = to.min(app.tabs.len());
+    app.tabs.insert(to, t);
+    let c = app.cur;
+    app.cur = if c == from {
+        to
+    } else if from < c && to >= c {
+        c - 1
+    } else if from > c && to <= c {
+        c + 1
+    } else {
+        c
+    };
+}
+
+/// Pin tab `i` (after the other pinned ones) or unpin it (just after them).
+pub fn pin_tab(app: &mut App, i: usize, on: bool) {
+    if i >= app.tabs.len() {
+        return;
+    }
+    app.tabs[i].pinned = on;
+    if !on {
+        app.tabs[i].name.clear();
+    }
+    let others = app.tabs.iter().enumerate().filter(|(k, t)| *k != i && t.pinned).count();
+    move_tab(app, i, others);
+    app.tab_rename = None;
+}
+
+/// Keep only the tabs `keep` says (by index); the one in use stays in front
+/// if kept, else tab `fallback` (which must be kept) comes to the front.
+fn keep_tabs(app: &mut App, keep: impl Fn(usize, &BTab) -> bool, fallback: usize) {
+    let page = app.tab;
+    app.pane_mut().page = page;
+    let kept: Vec<bool> = app.tabs.iter().enumerate().map(|(k, t)| keep(k, t)).collect();
+    let new_index = |k: usize| kept[..k].iter().filter(|&&x| x).count();
+    let cur = if kept[app.cur] { new_index(app.cur) } else { new_index(fallback) };
+    let mut k = 0;
+    app.tabs.retain(|_| {
+        let x = kept[k];
+        k += 1;
+        x
+    });
+    app.cur = cur.min(app.tabs.len() - 1);
+    app.tab = app.pane().page;
+    app.address_edit = None;
+    app.tab_rename = None;
+}
+
+/// Close every tab but `i` and the pinned ones.
+pub fn close_others(app: &mut App, i: usize) {
+    if i < app.tabs.len() {
+        keep_tabs(app, |k, t| k == i || t.pinned, i);
+    }
+}
+
+/// Close the tabs right of `i`, but pinned ones.
+pub fn close_right(app: &mut App, i: usize) {
+    if i < app.tabs.len() {
+        keep_tabs(app, |k, t| k <= i || t.pinned, i);
     }
 }
 
@@ -591,10 +708,12 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
                 let room = ui.available_width() - 40.0 - 3.0 * WIN_BUTTON - 56.0;
                 let w = (room / n as f32).clamp(90.0, 240.0);
                 let mut switch_to = None;
-                let mut close_it = None;
+                let mut cmd = None;
+                let drive = app.settings.tab_drive;
                 for i in 0..n {
                     let page = if i == app.cur { app.tab } else { app.tabs[i].panes[app.tabs[i].active].page };
-                    let (title, path, ic) = tab_label(&app.tabs[i], page);
+                    let (title, path, ic) = tab_label(&app.tabs[i], page, drive);
+                    let pinned = app.tabs[i].pinned;
                     let active = i == app.cur;
                     let (slot, _) = ui.allocate_exact_size(vec2(w, STRIP), Sense::hover());
                     let rect = Rect::from_min_max(slot.left_top() + vec2(0.0, 6.0), slot.right_bottom());
@@ -617,33 +736,58 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
                     let close_r = Rect::from_center_size(rect.right_center() - vec2(16.0, 0.0), vec2(22.0, 22.0));
                     let text_r = Rect::from_min_max(rect.left_top() + vec2(34.0, 0.0), egui::pos2(close_r.left() - 2.0, rect.bottom()));
                     let col = if active { TEXT() } else { MUTED() };
-                    let g = ui.painter().layout_no_wrap(title.clone(), egui::FontId::proportional(12.5), col);
-                    ui.painter().with_clip_rect(text_r).galley(egui::pos2(text_r.left(), rect.center().y - g.size().y / 2.0), g, col);
-                    let cr = ui.interact(close_r, egui::Id::unique(("tab_close", i)), Sense::click());
-                    if active || r.hovered() || cr.hovered() {
-                        if cr.hovered() {
-                            ui.painter().rect_filled(close_r, 4, HOVER());
-                        }
-                        ui.painter().text(close_r.center(), egui::Align2::CENTER_CENTER, icon::CLOSE, egui::FontId::proportional(10.0), MUTED());
+                    let renaming = app.tab_rename.as_ref().is_some_and(|(k, _)| *k == i);
+                    if renaming {
+                        rename_tab(app, ui, i, text_r);
+                    } else {
+                        let g = ui.painter().layout_no_wrap(title.clone(), egui::FontId::proportional(12.5), col);
+                        ui.painter().with_clip_rect(text_r).galley(egui::pos2(text_r.left(), rect.center().y - g.size().y / 2.0), g, col);
                     }
-                    if cr.clicked() || r.middle_clicked() {
-                        close_it = Some(i);
-                    } else if r.clicked() {
+                    if pinned {
+                        // Pinned: a pin where the close button would be.
+                        ui.painter().text(close_r.center(), egui::Align2::CENTER_CENTER, icon::PIN, egui::FontId::proportional(11.0), MUTED());
+                    } else {
+                        let cr = ui.interact(close_r, egui::Id::unique(("tab_close", i)), Sense::click());
+                        if active || r.hovered() || cr.hovered() {
+                            if cr.hovered() {
+                                ui.painter().rect_filled(close_r, 4, HOVER());
+                            }
+                            ui.painter().text(close_r.center(), egui::Align2::CENTER_CENTER, icon::CLOSE, egui::FontId::proportional(10.0), MUTED());
+                        }
+                        if cr.clicked() || r.middle_clicked() {
+                            cmd = Some(TabCmd::Close(i));
+                        }
+                    }
+                    if r.clicked() && cmd.is_none() {
                         switch_to = Some(i);
+                    }
+                    if r.double_clicked() && pinned {
+                        cmd = Some(TabCmd::Rename(i));
                     }
                     let r = r.on_hover_text(path.unwrap_or(title));
                     r.context_menu(|ui| {
-                        if ui.button("Duplicate tab").clicked() {
-                            let t = &app.tabs[i];
-                            let pl = if page == Tab::Files { Place::Folder(t.panes[t.active].ex.dir.clone()) } else { Place::Page(page) };
-                            app.tabs.insert(i + 1, BTab::new(pl));
-                            if app.cur > i {
-                                app.cur += 1;
+                        ui.set_min_width(200.0);
+                        let mut item = |ui: &mut egui::Ui, ic: &str, text: &str, c: TabCmd| {
+                            if ui.button(format!("{ic}   {text}")).clicked() {
+                                cmd = Some(c);
+                                ui.close();
                             }
-                            ui.close();
+                        };
+                        if pinned {
+                            item(ui, icon::UNPIN, "Unpin tab", TabCmd::Pin(i, false));
+                            item(ui, icon::RENAME, "Rename tab", TabCmd::Rename(i));
+                        } else {
+                            item(ui, icon::PIN, "Pin tab", TabCmd::Pin(i, true));
                         }
-                        if ui.button("Close tab").clicked() {
-                            close_it = Some(i);
+                        item(ui, icon::COPY, "Duplicate tab", TabCmd::Duplicate(i));
+                        ui.separator();
+                        item(ui, icon::CLOSE, "Close tab", TabCmd::Close(i));
+                        item(ui, icon::CLOSE, "Close other tabs", TabCmd::CloseOthers(i));
+                        item(ui, icon::CLOSE, "Close tabs to the right", TabCmd::CloseRight(i));
+                        ui.separator();
+                        let mut on = drive;
+                        if ui.checkbox(&mut on, "Show the drive in tab names").clicked() {
+                            cmd = Some(TabCmd::DriveNames);
                             ui.close();
                         }
                     });
@@ -659,14 +803,73 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
                 if r.on_hover_text("New tab (Ctrl+T)").clicked() {
                     new(app, Place::Page(Tab::Home), false);
                 }
-                if let Some(i) = close_it {
-                    close(app, i);
+                if let Some(c) = cmd {
+                    tab_cmd(app, c);
                 } else if let Some(i) = switch_to {
                     switch(app, i);
                 }
             });
             window_buttons(ui, full, &mut hot);
         });
+}
+
+fn tab_cmd(app: &mut App, c: TabCmd) {
+    match c {
+        TabCmd::Close(i) => close(app, i),
+        TabCmd::CloseOthers(i) => close_others(app, i),
+        TabCmd::CloseRight(i) => close_right(app, i),
+        TabCmd::Pin(i, on) => pin_tab(app, i, on),
+        TabCmd::Rename(i) => {
+            let page = if i == app.cur { app.tab } else { app.tabs[i].panes[app.tabs[i].active].page };
+            let (title, _, _) = tab_label(&app.tabs[i], page, app.settings.tab_drive);
+            app.tab_rename = Some((i, title));
+        }
+        TabCmd::Duplicate(i) => {
+            let page = if i == app.cur { app.tab } else { app.tabs[i].panes[app.tabs[i].active].page };
+            let t = &app.tabs[i];
+            let pl = if page == Tab::Files { Place::Folder(t.panes[t.active].ex.dir.clone()) } else { Place::Page(page) };
+            let pinned = app.tabs.iter().filter(|t| t.pinned).count();
+            let at = (i + 1).max(pinned);
+            app.tabs.insert(at, BTab::new(pl));
+            if app.cur >= at {
+                app.cur += 1;
+            }
+            app.tab_rename = None;
+        }
+        TabCmd::DriveNames => {
+            app.settings.tab_drive = !app.settings.tab_drive;
+            app.save_settings();
+        }
+    }
+}
+
+/// The text box renaming pinned tab `i`: Enter keeps the name (an empty
+/// one goes back to the place's own), Esc drops it.
+fn rename_tab(app: &mut App, ui: &mut egui::Ui, i: usize, at: Rect) {
+    let Some((_, text)) = app.tab_rename.as_mut() else { return };
+    let id = egui::Id::unique(("tab_rename", i));
+    let r = ui.put(
+        Rect::from_center_size(at.center(), vec2(at.width(), 22.0)),
+        egui::TextEdit::singleline(text).id(id).font(egui::FontId::proportional(12.5)).margin(vec2(4.0, 2.0)),
+    );
+    if !r.has_focus() && !r.lost_focus() {
+        // Just started: take the keyboard, with the whole name selected.
+        r.request_focus();
+        if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+            let n = text.chars().count();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+            st.store(ui.ctx(), id);
+        }
+        return;
+    }
+    let esc = ui.input(|inp| inp.key_pressed(Key::Escape));
+    if esc || r.lost_focus() {
+        let name = text.trim().to_string();
+        app.tab_rename = None;
+        if !esc && let Some(t) = app.tabs.get_mut(i) {
+            t.name = name;
+        }
+    }
 }
 
 /// Minimize, maximize and close at the strip's right end. Maximize is
@@ -759,13 +962,17 @@ pub fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 }
                 ui.add_space(6.0);
                 let search_w = if app.tab == Tab::Files { 260.0 } else { 0.0 };
-                let addr_w = (ui.available_width() - search_w - 52.0).max(200.0);
+                let addr_w = (ui.available_width() - search_w - 86.0).max(200.0);
                 address_bar(app, ui, addr_w);
                 if app.tab == Tab::Files {
                     ui.add_space(8.0);
                     search_box(app, ui, search_w);
                 }
                 ui.add_space(6.0);
+                let r = nav_button(ui, true, icon::CAMERA, "Snapshots: save the open tabs and open them again later");
+                egui::Popup::menu(&r)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| snapshots_menu(app, ui));
                 let split = app.tabs[app.cur].panes.len() > 1;
                 let (ic, hover) = if split {
                     (icon::UNSPLIT, "Close this pane (Ctrl+Shift+W)")
@@ -777,6 +984,86 @@ pub fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
         });
+}
+
+/// The snapshot button's menu: save the open tabs under a name, and open,
+/// overwrite or remove the snapshots saved before.
+fn snapshots_menu(app: &mut App, ui: &mut egui::Ui) {
+    ui.set_min_width(380.0);
+    ui.label(RichText::new("Tab snapshots").family(style::semibold()));
+    ui.label(RichText::new("Every tab and pane open now, to open again later.").size(11.5).color(MUTED()));
+    ui.add_space(4.0);
+    let mut save = false;
+    ui.horizontal(|ui| {
+        let r = ui.add(egui::TextEdit::singleline(&mut app.snap_name).desired_width(250.0));
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if ui.button(format!("{}  Save", icon::SAVE)).clicked() || enter {
+            save = true;
+        }
+    });
+    if save {
+        let typed = app.snap_name.trim().to_string();
+        let name = if typed.is_empty() {
+            (1..).map(|k| format!("Snapshot {k}")).find(|n| !app.settings.snapshots.iter().any(|s| &s.name == n)).unwrap_or_default()
+        } else {
+            typed
+        };
+        let snap = crate::settings::TabSnapshot { name: name.clone(), saved: now_secs(), session: session(app) };
+        // The same name again replaces the old one.
+        match app.settings.snapshots.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&name)) {
+            Some(s) => *s = snap,
+            None => app.settings.snapshots.push(snap),
+        }
+        app.snap_name.clear();
+        app.save_settings();
+        app.toast(format!("Saved the open tabs as '{name}'"), true);
+    }
+    if app.settings.snapshots.is_empty() {
+        return;
+    }
+    ui.separator();
+    let now = now_secs();
+    let mut act: Option<(usize, u8)> = None;
+    for (k, snap) in app.settings.snapshots.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(190.0);
+                ui.add(egui::Label::new(RichText::new(&snap.name).family(style::semibold())).truncate());
+                let tabs = snap.session.tabs.len();
+                let what = format!("{tabs} tab{}, saved {}", if tabs == 1 { "" } else { "s" }, btu_core::time::ago(snap.saved, now));
+                ui.label(RichText::new(what).size(11.0).color(MUTED()));
+            });
+            if ui.button("Open").on_hover_text("Close the open tabs and open these instead").clicked() {
+                act = Some((k, 0));
+            }
+            if ui.button("Overwrite").on_hover_text("Save the open tabs in place of these").clicked() {
+                act = Some((k, 1));
+            }
+            if ui.button(icon::DELETE).on_hover_text("Remove this snapshot").clicked() {
+                act = Some((k, 2));
+            }
+        });
+    }
+    let Some((k, what)) = act else { return };
+    let name = app.settings.snapshots[k].name.clone();
+    match what {
+        0 => {
+            let s = app.settings.snapshots[k].session.clone();
+            restore_session(app, &s);
+            ui.close();
+        }
+        1 => {
+            app.settings.snapshots[k].session = session(app);
+            app.settings.snapshots[k].saved = now;
+            app.save_settings();
+            app.toast(format!("'{name}' now holds the open tabs"), true);
+        }
+        _ => {
+            app.settings.snapshots.remove(k);
+            app.save_settings();
+            app.toast(format!("Removed '{name}'"), true);
+        }
+    }
 }
 
 fn field_frame() -> egui::Frame {
@@ -983,7 +1270,7 @@ fn section_head(ui: &mut egui::Ui, app: &mut App, key: &'static str, title: &str
 pub(super) enum Glyph<'a> {
     Font(&'a str),
     Shell(&'a str),
-    /// A pinned folder's own icon ([`pin_glyph`]).
+    /// A pinned folder's icon with its drive badge ([`pin_glyph`]).
     Pin(&'a str),
 }
 
@@ -1061,7 +1348,7 @@ pub(super) fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Opt
             } else {
                 NAV()
             };
-            pin_glyph(ui.painter(), ir, path, bg);
+            pin_glyph(app, ui.painter(), ir, path, bg);
         }
     }
     let mut right_edge = rect.right() - 6.0;
@@ -1089,7 +1376,8 @@ pub(super) fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Opt
 }
 
 /// `deletable`: offer Delete (not for a drive or a pinned folder itself).
-fn folder_menu(r: &egui::Response, path: &str, pinned: bool, deletable: bool) -> Option<explorer::Act> {
+/// `tree`: the sidebar root it shows under, to offer Expand and Collapse all.
+fn folder_menu(r: &egui::Response, path: &str, pinned: bool, deletable: bool, tree: Option<&str>) -> Option<explorer::Act> {
     if explorer::shift_right_click(r) {
         return Some(explorer::Act::ShellMenu(vec![path.to_string()]));
     }
@@ -1103,6 +1391,11 @@ fn folder_menu(r: &egui::Response, path: &str, pinned: bool, deletable: bool) ->
             explorer::menu_item(ui, &mut acts, icon::UNPIN, "Unpin from sidebar", explorer::Act::Unpin(p()));
         }
         explorer::menu_item(ui, &mut acts, icon::TERMINAL, "Open in Terminal", explorer::Act::Terminal(p()));
+        if let Some(root) = tree {
+            ui.separator();
+            explorer::menu_item(ui, &mut acts, icon::CHEVRON_DOWN, "Expand all", explorer::Act::ExpandAll(root.to_string(), p()));
+            explorer::menu_item(ui, &mut acts, icon::CHEVRON_RIGHT, "Collapse all", explorer::Act::CollapseAll(root.to_string(), p()));
+        }
         if deletable {
             ui.separator();
             explorer::delete_item(ui, &mut acts, vec![p()]);
@@ -1218,7 +1511,7 @@ impl Folders for Places<'_> {
         true
     }
 
-    /// A pin shows our own icon, not the shell's.
+    /// A pin shows its drive letter on its icon.
     fn glyph<'p>(&self, depth: usize, path: &'p str) -> Glyph<'p> {
         if depth == 0 && self.pinned { Glyph::Pin(path) } else { Glyph::Shell(path) }
     }
@@ -1254,7 +1547,7 @@ impl Folders for Places<'_> {
             self.acts.push(explorer::Act::DropInto(d, path.to_string()));
         }
         let r = row.r.on_hover_text(if root { self.hover.as_str() } else { path });
-        if let Some(a) = folder_menu(&r, path, root && self.pinned, !root) {
+        if let Some(a) = folder_menu(&r, path, root && self.pinned, !root, Some(&self.root)) {
             if matches!(a, explorer::Act::NewTab(_) | explorer::Act::OtherPane(_)) {
                 app.tree_pick = Some(self.root.clone());
             }
@@ -1397,6 +1690,33 @@ fn card_click(ui: &mut egui::Ui, size: egui::Vec2, add: impl FnOnce(&mut egui::U
     r
 }
 
+/// A Home section's heading, with an arrow to fold it away (kept with the
+/// sidebar's folded sections). True while it is open.
+fn home_head(ui: &mut egui::Ui, app: &mut App, key: &str, title: &str) -> bool {
+    let open = !app.collapsed.contains(key);
+    let r = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let chev = if open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT };
+            let a = ui.add(egui::Label::new(RichText::new(chev).size(11.0).color(MUTED())).sense(Sense::click()));
+            let b = ui.add(egui::Label::new(RichText::new(title).size(15.0).family(style::semibold())).sense(Sense::click()));
+            a.union(b)
+        })
+        .inner;
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if open { "Fold away" } else { "Show" });
+    if r.clicked() {
+        if open {
+            app.collapsed.insert(key.to_string());
+        } else {
+            app.collapsed.remove(key);
+        }
+    }
+    if open {
+        ui.add_space(6.0);
+    }
+    open
+}
+
 /// The Home page: pinned folders, drives and how the backups are doing
 /// above, the history filling the rest.
 pub fn home(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1404,10 +1724,9 @@ pub fn home(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let top = (ui.available_height() * 0.45).max(120.0);
     egui::ScrollArea::vertical().id_salt("home_top").max_height(top).auto_shrink([false, true]).show(ui, |ui| {
         ui.add_space(6.0);
-        ui.label(RichText::new("Quick access").size(15.0).family(style::semibold()));
-        ui.add_space(6.0);
-        let folders: Vec<(String, String)> = app.settings.pins.iter().map(|p| (folder_title(p), p.clone())).collect();
-        if folders.is_empty() {
+        let quick = home_head(ui, app, "home_quick", "Quick access");
+        let folders: Vec<(String, String)> = if quick { app.settings.pins.iter().map(|p| (folder_title(p), p.clone())).collect() } else { Vec::new() };
+        if quick && folders.is_empty() {
             ui.label(RichText::new("Nothing pinned. Right-click a folder and pick Pin to sidebar.").color(MUTED()));
         }
         ui.horizontal_wrapped(|ui| {
@@ -1416,7 +1735,7 @@ pub fn home(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 let r = card_click(ui, vec2(210.0, 62.0), |ui, rect| {
                     let ir = Rect::from_center_size(rect.left_center() + vec2(26.0, 0.0), vec2(24.0, 24.0));
                     let hovered = ui.rect_contains_pointer(rect);
-                    pin_glyph(ui.painter(), ir, path, if hovered { HOVER() } else { SURFACE() });
+                    pin_glyph(app, ui.painter(), ir, path, if hovered { HOVER() } else { SURFACE() });
                     ui.painter().text(rect.left_center() + vec2(50.0, -8.0), egui::Align2::LEFT_CENTER, name, egui::FontId::new(13.0, style::semibold()), TEXT());
                     let short = if path.chars().count() > 26 { format!("...{}", path.chars().rev().take(23).collect::<Vec<_>>().into_iter().rev().collect::<String>()) } else { path.clone() };
                     ui.painter().text(rect.left_center() + vec2(50.0, 10.0), egui::Align2::LEFT_CENTER, short, egui::FontId::proportional(11.0), MUTED());
@@ -1428,14 +1747,15 @@ pub fn home(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     acts.push(explorer::Act::NewTab(path.clone()));
                 }
                 let r = r.on_hover_text(path);
-                if let Some(a) = folder_menu(&r, path, true, false) {
+                if let Some(a) = folder_menu(&r, path, true, false, None) {
                     acts.push(a);
                 }
             }
         });
-        ui.add_space(14.0);
-        ui.label(RichText::new("Drives and backups").size(15.0).family(style::semibold()));
-        ui.add_space(6.0);
+        ui.add_space(if quick { 14.0 } else { 4.0 });
+        if !home_head(ui, app, "home_drives", "Drives and backups") {
+            return;
+        }
         let ds: Vec<drives::Drive> = app.drives.clone();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
@@ -1507,40 +1827,31 @@ pub fn standard_folders() -> Vec<String> {
     Known::PINNED.iter().filter_map(|k| k.path().filter(|p| Path::new(p).is_dir())).collect()
 }
 
-/// What a pinned folder is, by its name: its glyph and colour.
-fn pin_kind(path: &str) -> (&'static str, Color32) {
-    let name = path.trim_end_matches('\\').rsplit('\\').next().unwrap_or("").to_lowercase();
-    if name.len() == 2 && name.ends_with(':') {
-        return (icon::DRIVE, Color32::from_rgb(150, 160, 176));
-    }
-    match name.as_str() {
-        "desktop" => (icon::MONITOR, Color32::from_rgb(86, 156, 240)),
-        "downloads" => (icon::DOWNLOAD, Color32::from_rgb(64, 186, 128)),
-        "documents" => (icon::DOCUMENT, Color32::from_rgb(132, 150, 230)),
-        "pictures" => (icon::PHOTO, Color32::from_rgb(52, 186, 196)),
-        "music" => (icon::MUSIC, Color32::from_rgb(234, 104, 150)),
-        "videos" => (icon::VIDEO, Color32::from_rgb(170, 120, 236)),
-        _ => (icon::FOLDER, Color32::from_rgb(240, 186, 70)),
-    }
-}
-
-/// A pinned folder's own icon: a glyph for what it is, and its drive
-/// letter on a small badge at the bottom right corner. `bg` is what it is
-/// drawn on (it rings the badge).
-pub(super) fn pin_glyph(p: &egui::Painter, rect: Rect, path: &str, bg: Color32) {
-    let (g, c) = pin_kind(path);
-    let s = rect.height();
-    p.text(rect.center() - vec2(s * 0.1, s * 0.1), egui::Align2::CENTER_CENTER, g, egui::FontId::proportional(s * 0.86), c);
+/// A pinned folder's icon: Windows' own for it, with its drive letter on
+/// a small badge over the bottom right corner, in the drive's colour (set
+/// on the Settings page). `bg` is what it is drawn on (it rings the badge).
+pub(super) fn pin_glyph(app: &mut App, p: &egui::Painter, rect: Rect, path: &str, bg: Color32) {
+    app.icons.paint(p, rect, path, true, true);
     let letter = path.chars().next().filter(|l| l.is_ascii_alphabetic() && path[1..].starts_with(':'));
     let Some(l) = letter else { return };
-    let font = egui::FontId::new((s * 0.52).max(8.0), style::semibold());
-    let gal = p.layout_no_wrap(l.to_ascii_uppercase().to_string(), font, Color32::WHITE);
-    let size = vec2(gal.size().x + s * 0.22, gal.size().y.min(s * 0.62)).max(vec2(s * 0.56, 0.0));
-    let badge = Rect::from_min_size(rect.right_bottom() + vec2(s * 0.2, s * 0.15) - size, size);
-    // Cut out of the glyph by a ring of the background.
+    let [r, g, b] = app.settings.drive_color(l);
+    drive_badge(p, rect, l, Color32::from_rgb(r, g, b), bg);
+}
+
+/// Drive letter `l` on a badge of colour `c` over `rect`'s bottom right
+/// corner, cut out of what is under it by a ring of `bg`.
+pub(super) fn drive_badge(p: &egui::Painter, rect: Rect, l: char, c: Color32, bg: Color32) {
+    let s = rect.height();
+    let font = egui::FontId::new((s * 0.5).max(8.0), style::semibold());
+    // Dark text on light colours, white on the rest.
+    let lum = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+    let ink = if lum > 160.0 { Color32::from_rgb(20, 20, 20) } else { Color32::WHITE };
+    let gal = p.layout_no_wrap(l.to_ascii_uppercase().to_string(), font, ink);
+    let size = vec2(gal.size().x + s * 0.2, gal.size().y.min(s * 0.6)).max(vec2(s * 0.55, 0.0));
+    let badge = Rect::from_min_size(rect.right_bottom() + vec2(s * 0.3, s * 0.15) - size, size);
     p.rect_filled(badge.expand(1.0), 3, bg);
-    p.rect_filled(badge, 3, c.gamma_multiply(0.85));
-    p.galley(badge.center() - gal.size() / 2.0, gal, Color32::WHITE);
+    p.rect_filled(badge, 3, c);
+    p.galley(badge.center() - gal.size() / 2.0, gal, ink);
 }
 
 #[cfg(test)]

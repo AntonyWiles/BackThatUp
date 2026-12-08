@@ -44,6 +44,48 @@ pub struct Settings {
     pub layout: Layout,
     /// What the Home page's history records, and for how long.
     pub history: crate::history::Prefs,
+    /// Colours of the drive-letter badges on pinned folders, by drive
+    /// letter (`C`); a drive without one gets [`default_drive_color`].
+    pub drive_colors: std::collections::BTreeMap<String, [u8; 3]>,
+    /// Tabs showing a folder name its drive too: "Documents (C:)".
+    pub tab_drive: bool,
+    /// Saved sets of tabs, to open again later.
+    pub snapshots: Vec<TabSnapshot>,
+}
+
+/// A named set of tabs and their panes, saved to open again.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+#[serde(default)]
+pub struct TabSnapshot {
+    pub name: String,
+    /// When it was saved (Unix seconds).
+    pub saved: u64,
+    pub session: Session,
+}
+
+/// A drive letter's badge colour when none was picked: one of a set of
+/// colours that tell drives apart, by letter.
+pub fn default_drive_color(letter: char) -> [u8; 3] {
+    const PALETTE: [[u8; 3]; 8] = [
+        [59, 130, 246],
+        [16, 185, 129],
+        [245, 158, 11],
+        [239, 68, 68],
+        [168, 85, 247],
+        [236, 72, 153],
+        [20, 184, 166],
+        [132, 204, 22],
+    ];
+    let i = (letter.to_ascii_uppercase() as u32).wrapping_sub('C' as u32) as usize;
+    PALETTE[i % PALETTE.len()]
+}
+
+impl Settings {
+    /// The badge colour for drive `letter`.
+    pub fn drive_color(&self, letter: char) -> [u8; 3] {
+        let l = letter.to_ascii_uppercase();
+        self.drive_colors.get(&l.to_string()).copied().unwrap_or_else(|| default_drive_color(l))
+    }
 }
 
 /// Where a new tab goes in the tab strip.
@@ -57,7 +99,7 @@ pub enum NewTabPlace {
     End,
 }
 
-/// How one folder is shown: its sort, hidden items and column widths.
+/// How one folder is shown: its sort, hidden items, layout and columns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FolderView {
@@ -66,6 +108,66 @@ pub struct FolderView {
     pub show_hidden: bool,
     /// Column widths: Name (0 fills the space left), Date modified, Type, Size.
     pub col_w: [u16; 4],
+    /// Width of the Date created column.
+    pub created_w: u16,
+    /// The columns shown besides Name ([`cols`] bits).
+    pub cols: u8,
+    /// Details, list, tiles or icons.
+    pub mode: ViewMode,
+}
+
+/// The columns a folder view can show besides Name, as bits of
+/// [`FolderView::cols`].
+pub mod cols {
+    pub const MODIFIED: u8 = 1;
+    pub const CREATED: u8 = 2;
+    pub const TYPE: u8 = 4;
+    pub const SIZE: u8 = 8;
+    /// As File Explorer starts: everything but Date created.
+    pub const DEFAULT: u8 = MODIFIED | TYPE | SIZE;
+}
+
+/// How a folder view lays out its items, smallest first (Ctrl+wheel steps
+/// through them).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewMode {
+    #[default]
+    Details,
+    List,
+    Tiles,
+    MediumIcons,
+    LargeIcons,
+    ExtraLargeIcons,
+}
+
+impl ViewMode {
+    pub const ALL: [ViewMode; 6] = [
+        ViewMode::Details,
+        ViewMode::List,
+        ViewMode::Tiles,
+        ViewMode::MediumIcons,
+        ViewMode::LargeIcons,
+        ViewMode::ExtraLargeIcons,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ViewMode::Details => "Details",
+            ViewMode::List => "List",
+            ViewMode::Tiles => "Tiles",
+            ViewMode::MediumIcons => "Medium icons",
+            ViewMode::LargeIcons => "Large icons",
+            ViewMode::ExtraLargeIcons => "Extra large icons",
+        }
+    }
+
+    /// The next layout up (`bigger`) or down, stopping at the ends.
+    pub fn step(self, bigger: bool) -> ViewMode {
+        let i = ViewMode::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        let j = if bigger { (i + 1).min(ViewMode::ALL.len() - 1) } else { i.saturating_sub(1) };
+        ViewMode::ALL[j]
+    }
 }
 
 impl Default for FolderView {
@@ -84,7 +186,8 @@ pub struct Layout {
     pub split: f32,
     /// Sidebar folders opened (as shown, not lowercased).
     pub tree_open: Vec<String>,
-    /// Sidebar sections folded away (`pinned`, `drives`, `backup`, `tools`).
+    /// Sidebar sections folded away (`pinned`, `drives`, `backup`, `tools`),
+    /// and Home's (`home_quick`, `home_drives`).
     pub closed: Vec<String>,
 }
 
@@ -124,6 +227,12 @@ pub struct SavedTab {
     pub split: f32,
     /// The sidebar root each pane is browsed under ("" for none yet).
     pub roots: Vec<String>,
+    /// Pinned to the left of the strip.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// A name given to it (pinned tabs can be renamed); "" for none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
 }
 
 /// Which column folder views are sorted by.
@@ -134,6 +243,7 @@ pub enum SortCol {
     Modified,
     Type,
     Size,
+    Created,
 }
 
 /// How every folder view is shown.
@@ -149,18 +259,41 @@ pub struct ExplorerPrefs {
     pub tree_double_click: bool,
     /// Column widths: Name (0 fills the space left), Date modified, Type, Size.
     pub col_w: [u16; 4],
+    /// Width of the Date created column.
+    pub created_w: u16,
+    /// The columns shown besides Name ([`cols`] bits).
+    pub cols: u8,
+    pub mode: ViewMode,
 }
 
 impl ExplorerPrefs {
     pub const COL_W: [u16; 4] = [0, 150, 170, 96];
+    pub const CREATED_W: u16 = 150;
 
     /// The view part (what can differ per folder).
     pub fn view(&self) -> FolderView {
-        FolderView { sort: self.sort, ascending: self.ascending, show_hidden: self.show_hidden, col_w: self.col_w }
+        FolderView {
+            sort: self.sort,
+            ascending: self.ascending,
+            show_hidden: self.show_hidden,
+            col_w: self.col_w,
+            created_w: self.created_w,
+            cols: self.cols,
+            mode: self.mode,
+        }
     }
 
     pub fn with_view(self, v: FolderView) -> ExplorerPrefs {
-        ExplorerPrefs { sort: v.sort, ascending: v.ascending, show_hidden: v.show_hidden, col_w: v.col_w, ..self }
+        ExplorerPrefs {
+            sort: v.sort,
+            ascending: v.ascending,
+            show_hidden: v.show_hidden,
+            col_w: v.col_w,
+            created_w: v.created_w,
+            cols: v.cols,
+            mode: v.mode,
+            ..self
+        }
     }
 }
 
@@ -173,6 +306,9 @@ impl Default for ExplorerPrefs {
             compact: false,
             tree_double_click: false,
             col_w: ExplorerPrefs::COL_W,
+            created_w: ExplorerPrefs::CREATED_W,
+            cols: cols::DEFAULT,
+            mode: ViewMode::Details,
         }
     }
 }
@@ -228,6 +364,9 @@ impl Default for Settings {
             folders: Default::default(),
             layout: Layout::default(),
             history: crate::history::Prefs::default(),
+            drive_colors: Default::default(),
+            tab_drive: false,
+            snapshots: Vec::new(),
         }
     }
 }
@@ -350,9 +489,19 @@ mod tests {
             folders: [(folder_key("D:\\Projects"), FolderView { show_hidden: true, ..FolderView::default() })].into(),
             layout: Layout { sidebar_w: 300.0, split: 0.3, tree_open: vec!["C:\\".into()], closed: vec!["tools".into()] },
             session: Some(Session {
-                tabs: vec![SavedTab { panes: vec!["page:home".into(), "C:\\Users".into()], active: 1, split: 0.4, roots: vec![String::new(), "C:\\".into()] }],
+                tabs: vec![SavedTab {
+                    panes: vec!["page:home".into(), "C:\\Users".into()],
+                    active: 1,
+                    split: 0.4,
+                    roots: vec![String::new(), "C:\\".into()],
+                    pinned: true,
+                    name: "Work".into(),
+                }],
                 current: 0,
             }),
+            drive_colors: [("D".to_string(), [1, 2, 3])].into(),
+            tab_drive: true,
+            snapshots: vec![TabSnapshot { name: "Evening".into(), saved: 5, session: Session::default() }],
             ..Settings::default()
         };
         s.save(&st).unwrap();
@@ -361,6 +510,36 @@ mod tests {
         Settings::default().save(&st).unwrap();
         assert!(!Settings::load(&st).always_admin);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_from_before_columns_and_layouts_still_load() {
+        let old = r#"{"pins":["D:\\Projects"],"explorer":{"sort":"Size","ascending":false,"col_w":[0,150,170,96]},
+            "folders":{"d:\\projects":{"sort":"Name","ascending":true,"show_hidden":true,"col_w":[300,150,170,96]}}}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.pins, ["D:\\Projects"]);
+        assert_eq!(s.explorer.sort, SortCol::Size);
+        assert_eq!(s.explorer.cols, cols::DEFAULT);
+        assert_eq!(s.explorer.mode, ViewMode::Details);
+        let f = s.folders["d:\\projects"];
+        assert_eq!((f.col_w[0], f.created_w, f.cols, f.mode), (300, ExplorerPrefs::CREATED_W, cols::DEFAULT, ViewMode::Details));
+    }
+
+    #[test]
+    fn layouts_step_and_stop_at_the_ends() {
+        assert_eq!(ViewMode::Details.step(false), ViewMode::Details);
+        assert_eq!(ViewMode::Details.step(true), ViewMode::List);
+        assert_eq!(ViewMode::LargeIcons.step(true), ViewMode::ExtraLargeIcons);
+        assert_eq!(ViewMode::ExtraLargeIcons.step(true), ViewMode::ExtraLargeIcons);
+    }
+
+    #[test]
+    fn drive_colours_default_by_letter() {
+        let mut s = Settings::default();
+        assert_eq!(s.drive_color('c'), default_drive_color('C'));
+        assert_ne!(s.drive_color('C'), s.drive_color('D'));
+        s.drive_colors.insert("E".into(), [9, 9, 9]);
+        assert_eq!(s.drive_color('e'), [9, 9, 9]);
     }
 
     #[test]
