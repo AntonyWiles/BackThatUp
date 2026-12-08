@@ -8,6 +8,7 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use btu_core::archive::{Archive, Part, Version};
@@ -84,27 +85,47 @@ pub fn disks() -> Result<Vec<DiskSpace>, String> {
 ///
 /// PowerShell takes a second or more to start, so the answer is kept for a
 /// minute; callers at the same time wait for one read instead of each
-/// starting their own. [`prefetch_disk_ids`] reads it ahead of time.
+/// starting their own. [`disk_ids_now`] never waits.
 pub fn disk_ids() -> Vec<(u32, String)> {
-    type Ids = Vec<(u32, String)>;
-    static CACHE: Mutex<Option<(Instant, Ids)>> = Mutex::new(None);
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, ids)) = c.as_ref()
-        && at.elapsed() < Duration::from_secs(60)
-    {
-        return ids.clone();
+    let mut c = IDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ids) = fresh(&c) {
+        return ids;
     }
     let ids = read_disk_ids();
     *c = Some((Instant::now(), ids.clone()));
     ids
 }
 
-/// Start reading the disk ids in the background, so [`disk_ids`] answers
-/// at once later.
+/// The disk ids if they are known, without waiting: otherwise `None`, and
+/// they are read in the background (ask again shortly).
+pub fn disk_ids_now() -> Option<Vec<(u32, String)>> {
+    if let Ok(c) = IDS.try_lock()
+        && let Some(ids) = fresh(&c)
+    {
+        return Some(ids);
+    }
+    prefetch_disk_ids();
+    None
+}
+
+/// Start reading the disk ids in the background (unless that is already
+/// happening), so [`disk_ids`] answers at once later.
 pub fn prefetch_disk_ids() {
+    if READING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     std::thread::spawn(|| {
         let _ = disk_ids();
+        READING.store(false, Ordering::SeqCst);
     });
+}
+
+type Ids = Vec<(u32, String)>;
+static IDS: Mutex<Option<(Instant, Ids)>> = Mutex::new(None);
+static READING: AtomicBool = AtomicBool::new(false);
+
+fn fresh(c: &Option<(Instant, Ids)>) -> Option<Ids> {
+    c.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(60)).map(|(_, ids)| ids.clone())
 }
 
 fn read_disk_ids() -> Vec<(u32, String)> {

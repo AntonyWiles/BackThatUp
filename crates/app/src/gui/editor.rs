@@ -104,6 +104,8 @@ pub struct Editor {
     /// Disk numbers and their ids (`disk:<id>` sources), for disks whose
     /// partition table could be read.
     disk_ids: Vec<(u32, String)>,
+    /// The disk ids are being read in the background.
+    ids_wait: bool,
     /// Virtual disk files shown in the partition picker (picked or not).
     vdisks: Vec<String>,
     enabled: bool,
@@ -194,6 +196,7 @@ impl Editor {
                 },
                 disks: Vec::new(),
                 disk_ids: Vec::new(),
+                ids_wait: false,
                 vdisks: btu_jobs::vdisk::disk_files(&j.sources),
                 enabled: j.enabled,
                 error: None,
@@ -259,6 +262,7 @@ impl Editor {
                 partitions: Vec::new(),
                 disks: Vec::new(),
                 disk_ids: Vec::new(),
+                ids_wait: false,
                 vdisks: Vec::new(),
                 enabled: true,
                 error: None,
@@ -727,10 +731,24 @@ impl Editor {
                 .filter_map(|d| partitions::layout(d.number).filter(|l| !l.id.is_empty()).map(|l| (d.number, l.id)))
                 .collect();
             if self.disk_ids.len() < self.disks.len() {
-                // Not elevated: Windows' storage service still knows the ids.
-                self.disk_ids = btu_jobs::newpart::disk_ids();
+                // Not elevated: Windows' storage service still knows the
+                // ids, but asking it is slow, so it is done in the background.
+                self.ids_wait = true;
             }
         }
+        self.poll_disk_ids();
+    }
+
+    /// Take the disk ids if the background read has them. True if they
+    /// are still on the way.
+    fn poll_disk_ids(&mut self) -> bool {
+        if self.ids_wait
+            && let Some(ids) = btu_jobs::newpart::disk_ids_now()
+        {
+            self.disk_ids = ids;
+            self.ids_wait = false;
+        }
+        self.ids_wait
     }
 
     /// The selection as folders: a whole disk (`disk:<id>`) becomes the
@@ -979,6 +997,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         .filter_map(|j| Some((j.name.clone(), j.shared_options.clone()?)))
         .collect();
     let Some(ed) = app.editor.as_mut() else { return };
+    if ed.poll_disk_ids() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
     ed.load_shared(&app.cfg.shared);
     ed.update_count(&app.cfg.skip, ctx);
 
@@ -1260,7 +1281,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ed.load_disks();
                 }
                 let fsel = ed.folder_sel();
-                if !ed.excl_seen {
+                if !ed.excl_seen && !ed.ids_wait {
                     ed.tree.open_sources(&fsel);
                     ed.excl_seen = true;
                 }
