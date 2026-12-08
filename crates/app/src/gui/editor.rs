@@ -1662,7 +1662,6 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
     style::card(ui, |ui| {
         ui.set_width(ui.available_width());
         style::title(ui, icon::SLIDERS, "Type of backup");
-        // Up to 3 cards per row.
         let kinds = [
             Kind::Folders,
             Kind::Versioned,
@@ -1672,9 +1671,11 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
             Kind::Sync,
             Kind::Git,
         ];
+        // Up to 4 one-line cards per row.
         let gap = ui.spacing().item_spacing.x;
-        let per_row = (((ui.available_width() + gap) / (220.0 + 30.0 + gap)) as usize).clamp(1, 3);
-        let card_w = (ui.available_width() + gap) / per_row as f32 - gap - 30.0;
+        let pad = 24.0;
+        let per_row = (((ui.available_width() + gap) / (190.0 + pad + gap)) as usize).clamp(1, 4);
+        let card_w = (ui.available_width() + gap) / per_row as f32 - gap - pad;
         for row in kinds.chunks(per_row) {
           ui.horizontal(|ui| {
             for &k in row {
@@ -1686,20 +1687,17 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
                         if sel { 2.0 } else { 1.0 },
                         if sel { ACCENT() } else { style::BORDER() },
                     ))
-                    .corner_radius(10)
-                    .inner_margin(Margin::same(14))
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_width(card_w);
-                        ui.set_min_height(118.0);
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(ic).size(20.0).color(if sel {
-                                    style::ON_TINT()
-                                } else {
-                                    ACCENT()
-                                }));
-                            });
-                            ui.label(RichText::new(title).family(style::semibold()).size(14.5));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(ic).size(16.0).color(if sel {
+                                style::ON_TINT()
+                            } else {
+                                ACCENT()
+                            }));
+                            ui.label(RichText::new(title).family(style::semibold()).size(14.0));
                         });
                     })
                     .response
@@ -1707,7 +1705,7 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
                 if r.hovered() && !sel {
                     ui.painter().rect_stroke(
                         r.rect,
-                        10,
+                        8,
                         Stroke::new(1.0, MUTED()),
                         egui::StrokeKind::Inside,
                     );
@@ -2295,8 +2293,8 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
             egui::Frame::new()
                 .fill(style::BG())
                 .stroke(Stroke::new(1.0, style::BORDER()))
-                .corner_radius(12)
-                .inner_margin(Margin::same(12))
+                .corner_radius(10)
+                .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let whole_on = num.filter(|n| ed.disk_id(*n).is_some()).map(|n| whole.contains(&n));
@@ -2304,7 +2302,7 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
                         pick_disk = *num;
                     }
                     if let Some(n) = num {
-                        ui.add_space(8.0);
+                        ui.add_space(4.0);
                         let total = disk
                             .map(|d| d.size)
                             .filter(|&s| s > 0)
@@ -2315,15 +2313,15 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
                             pick = Some(r);
                         }
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
                     for p in parts {
                         if partition_row(ui, p, is_sel(p)).clicked() {
                             pick = Some(p.root.clone());
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(3.0);
                     }
                 });
-            ui.add_space(10.0);
+            ui.add_space(6.0);
         }
 
         // Virtual disks: .vhd/.vhdx files, read from a shadow copy.
@@ -2390,8 +2388,8 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
                                 let r = egui::Frame::new()
                                     .fill(if on { ACCENT_BG() } else { SURFACE() })
                                     .stroke(Stroke::new(if on { 2.0 } else { 1.0 }, if on { ACCENT() } else { style::BORDER() }))
-                                    .corner_radius(10)
-                                    .inner_margin(Margin::same(10))
+                                    .corner_radius(8)
+                                    .inner_margin(Margin::symmetric(10, 5))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.label(RichText::new(btu_jobs::vdisk::part_title(p)).size(14.0));
@@ -2401,7 +2399,7 @@ fn pick_partition(ed: &mut Editor, ui: &mut egui::Ui) {
                                 if r.clicked() {
                                     vpick = Some((file.clone(), p.key.clone(), keys.clone()));
                                 }
-                                ui.add_space(6.0);
+                                ui.add_space(3.0);
                             }
                             for n in &l.notes {
                                 ui.label(RichText::new(n).color(style::AMBER()));
@@ -2458,12 +2456,12 @@ fn disk_header(
 ) -> bool {
     let mut clicked = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(icon::DRIVE).size(20.0).color(ACCENT()));
+        ui.label(RichText::new(icon::DRIVE).size(16.0).color(ACCENT()));
         let name = match num {
             Some(n) => format!("Disk {n}"),
             None => "Other volumes".to_string(),
         };
-        ui.label(RichText::new(name).family(style::semibold()).size(16.5));
+        ui.label(RichText::new(name).family(style::semibold()).size(14.5));
         if let Some(d) = disk {
             if !d.model.is_empty() {
                 ui.label(RichText::new(&d.model).size(14.0).color(MUTED()));
@@ -2520,7 +2518,7 @@ fn disk_map(
         return None;
     }
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 22.0), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 6, style::FIELD());
     let mut x = rect.left();
@@ -2646,17 +2644,17 @@ fn partition_row(ui: &mut egui::Ui, p: &Partition, is_sel: bool) -> egui::Respon
             if is_sel { 2.0 } else { 1.0 },
             if is_sel { ACCENT() } else { style::BORDER() },
         ))
-        .corner_radius(10)
-        .inner_margin(Margin::same(12))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(icon::DISC).size(18.0).color(if is_sel {
+                ui.label(RichText::new(icon::DISC).size(15.0).color(if is_sel {
                     style::ON_TINT()
                 } else {
                     ACCENT()
                 }));
-                ui.label(RichText::new(p.name()).family(style::semibold()).size(15.0));
+                ui.label(RichText::new(p.name()).family(style::semibold()).size(14.0));
                 let name = if !p.label.is_empty() {
                     p.label.as_str()
                 } else if p.lettered() {
@@ -2702,28 +2700,26 @@ fn partition_row(ui: &mut egui::Ui, p: &Partition, is_sel: bool) -> egui::Respon
                             style::RED_BG(),
                         );
                     }
+                    // Space used, right of the badges, on the same line.
+                    let space = match (p.free, p.total) {
+                        (Some(f), Some(t)) => format!(
+                            "{} free of {}",
+                            btu_scan::human_bytes(f),
+                            btu_scan::human_bytes(t)
+                        ),
+                        _ => btu_scan::human_bytes(p.size),
+                    };
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(space).size(11.5).color(MUTED()));
+                    style::bar(ui, 120.0, frac, if frac > 0.9 { RED() } else { ACCENT() });
                 });
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                style::bar(ui, 240.0, frac, if frac > 0.9 { RED() } else { ACCENT() });
-                let space = match (p.free, p.total) {
-                    (Some(f), Some(t)) => format!(
-                        "{} used · {} free of {}",
-                        btu_scan::human_bytes(t.saturating_sub(f)),
-                        btu_scan::human_bytes(f),
-                        btu_scan::human_bytes(t)
-                    ),
-                    _ => btu_scan::human_bytes(p.size),
-                };
-                ui.label(RichText::new(space).size(11.5).color(MUTED()));
             });
         })
         .response
         .interact(Sense::click());
     if resp.hovered() && !is_sel {
         ui.painter()
-            .rect_stroke(resp.rect, 10, Stroke::new(1.0, MUTED()), egui::StrokeKind::Inside);
+            .rect_stroke(resp.rect, 8,Stroke::new(1.0, MUTED()), egui::StrokeKind::Inside);
     }
     resp
 }
