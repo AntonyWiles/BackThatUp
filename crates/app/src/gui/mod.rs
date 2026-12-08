@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use btu_core::Snapshot;
 use btu_core::time;
-use btu_jobs::{Config, Job, Schedule, State, Store, TypeStat, runner};
+use btu_jobs::{Config, Job, RunRecord, Schedule, State, Store, TypeStat, runner};
 use btu_scan::map::{Node, ScanProgress};
 use btu_scan::{drives, human_bytes};
 
@@ -250,6 +250,16 @@ pub enum Done {
     /// A disk change (or a fresh look): its outcome and every disk now.
     Disks(Option<Result<String, String>>, Vec<btu_jobs::diskmgmt::DiskView>),
     Types(TypesFor, Vec<TypeStat>),
+    /// Jobs run: the full result (for the API) and the toast's link to
+    /// their entries in the Log page.
+    Jobs(Result<String, String>, LogLink),
+}
+
+/// A toast about job runs: a short headline, and the runs it reports
+/// (job name, start time) for its View log link.
+pub struct LogLink {
+    headline: String,
+    runs: Vec<(String, u64)>,
 }
 
 /// Where a file-type count goes.
@@ -282,6 +292,8 @@ pub struct App {
     loaded: Instant,
     task: Option<Task>,
     toast: Option<(String, bool, Instant)>,
+    /// The toast's View log link, when it reports job runs.
+    toast_link: Option<LogLink>,
     /// The right-most folder status bar drawn this frame; messages show
     /// at its right end.
     status_rect: Option<egui::Rect>,
@@ -295,6 +307,13 @@ pub struct App {
     log_text: String,
     /// The Log tab has been shown (its first job's log read).
     log_opened: bool,
+    /// The Log page shows the repository's own log instead of job runs.
+    log_repo_view: bool,
+    /// Every job's runs, newest first, and when they were read.
+    log_runs: Option<(Vec<(String, RunRecord)>, Instant)>,
+    /// Runs to highlight in the Log page, and whether to scroll to them.
+    log_focus: Vec<(String, u64)>,
+    log_scroll: bool,
     drives: Vec<drives::Drive>,
     /// Background agent run by this window: stop flag and recent lines.
     agent: Option<Agent>,
@@ -432,6 +451,7 @@ impl App {
             loaded: Instant::now(),
             task: None,
             toast: None,
+            toast_link: None,
             status_rect: None,
             editor: None,
             picker: None,
@@ -442,6 +462,10 @@ impl App {
             log_repo: String::new(),
             log_text: String::new(),
             log_opened: false,
+            log_repo_view: false,
+            log_runs: None,
+            log_focus: Vec::new(),
+            log_scroll: false,
             drives: drives::list(),
             agent: None,
             api: None,
@@ -637,6 +661,16 @@ impl App {
 
     fn toast(&mut self, msg: impl Into<String>, ok: bool) {
         self.toast = Some((msg.into(), ok, Instant::now()));
+        self.toast_link = None;
+    }
+
+    /// Open the Log page at `runs`' entries, highlighted.
+    fn view_runs(&mut self, runs: Vec<(String, u64)>) {
+        self.log_repo_view = false;
+        self.log_runs = None;
+        self.log_focus = runs;
+        self.log_scroll = true;
+        chrome::open_page(self, Tab::Log);
     }
 
     pub fn busy(&self) -> bool {
@@ -698,6 +732,14 @@ impl App {
         match done {
             Done::Message(Ok(m)) => self.toast(m, true),
             Done::Message(Err(m)) => self.toast(m, false),
+            Done::Jobs(r, link) => {
+                match r {
+                    Ok(m) => self.toast(m, true),
+                    Err(m) => self.toast(m, false),
+                }
+                self.toast_link = Some(link);
+                self.log_runs = None;
+            }
             Done::Snapshots(repo, r) => match r {
                 Ok(s) => self.restore.set_snapshots(repo, s),
                 Err(e) => self.toast(e, false),
@@ -751,6 +793,7 @@ impl App {
         self.spawn(ctx, title, None, move |set, cancel| {
             let mut lines = Vec::new();
             let mut all_ok = true;
+            let (mut failed, mut incomplete, mut runs) = (0, 0, Vec::new());
             for j in &jobs {
                 if cancel.load(Ordering::Relaxed) {
                     break;
@@ -760,6 +803,12 @@ impl App {
                 // Missing files are worth a red toast even though the run
                 // itself counts as ok.
                 all_ok &= rec.ok && rec.unreadable == 0;
+                if !rec.ok {
+                    failed += 1;
+                } else if rec.unreadable > 0 {
+                    incomplete += 1;
+                }
+                runs.push((j.name.clone(), rec.started));
                 lines.push(format!(
                     "{} '{}': {}",
                     if !rec.ok {
@@ -774,11 +823,38 @@ impl App {
                 ));
             }
             let text = lines.join("\n");
-            Done::Message(if all_ok { Ok(text) } else { Err(text) })
+            let headline = jobs_headline(&jobs, runs.len(), failed, incomplete);
+            Done::Jobs(if all_ok { Ok(text) } else { Err(text) }, LogLink { headline, runs })
         });
         if let Some(t) = self.task.as_mut() {
             t.jobs = true;
         }
+    }
+}
+
+/// The toast's one line about a run of `jobs`, `ran` of which ran.
+fn jobs_headline(jobs: &[Job], ran: usize, failed: usize, incomplete: usize) -> String {
+    if ran == 1 {
+        let name = &jobs[0].name;
+        return if failed > 0 {
+            format!("'{name}' failed")
+        } else if incomplete > 0 {
+            format!("'{name}' finished, but some files couldn't be read")
+        } else {
+            format!("'{name}' finished")
+        };
+    }
+    let mut bad = Vec::new();
+    if failed > 0 {
+        bad.push(format!("{failed} failed"));
+    }
+    if incomplete > 0 {
+        bad.push(format!("{incomplete} missed files"));
+    }
+    match (ran, bad.is_empty()) {
+        (0, _) => "Stopped before any job ran".into(),
+        (_, true) => format!("{ran} jobs finished"),
+        _ => format!("{ran} jobs ran: {}", bad.join(", ")),
     }
 }
 
@@ -856,8 +932,11 @@ impl App {
             return;
         }
         let color = if *ok { GREEN() } else { RED() };
-        let (msg, mut close) = (msg.clone(), false);
+        let (msg, mut close, mut view) = (msg.clone(), false, false);
+        let headline = self.toast_link.as_ref().map(|l| l.headline.clone());
         let area = egui::Area::new(egui::Id::unique("toast"));
+        // Room for the text: most of the status bar, or a fixed width.
+        let text_w = self.status_rect.map_or(480.0, |r| (r.width() * 0.6).clamp(160.0, 560.0));
         let (area, in_bar) = match self.status_rect {
             Some(r) => (area.fixed_pos(r.right_center() - egui::vec2(6.0, 0.0)).pivot(egui::Align2::RIGHT_CENTER), true),
             None => (area.anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -14.0)), false),
@@ -875,10 +954,25 @@ impl App {
             };
             frame.show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let first = msg.lines().next().unwrap_or_default().to_string();
-                    let r = ui.label(RichText::new(first).size(12.0).color(color));
-                    if msg.lines().count() > 1 {
+                    // One short line: a job run's headline, or the message's
+                    // first line cut to fit, the whole of it on hover.
+                    let (text, linked) = match &headline {
+                        Some(h) => (h.clone(), true),
+                        None => (msg.lines().next().unwrap_or_default().to_string(), false),
+                    };
+                    let mark = if *ok { icon::DONE } else { icon::ERROR };
+                    ui.label(RichText::new(mark).size(12.0).color(color));
+                    let r = ui
+                        .scope(|ui| {
+                            ui.set_max_width(text_w);
+                            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).truncate())
+                        })
+                        .inner;
+                    if !linked {
                         r.on_hover_text(msg.clone());
+                    }
+                    if linked && ui.link(RichText::new("View log").size(12.0)).clicked() {
+                        view = true;
                     }
                     if ui.small_button(icon::CLOSE).clicked() {
                         close = true;
@@ -886,8 +980,13 @@ impl App {
                 });
             });
         });
+        if view && let Some(l) = self.toast_link.take() {
+            self.view_runs(l.runs);
+            close = true;
+        }
         if close {
             self.toast = None;
+            self.toast_link = None;
         }
     }
 }
@@ -1445,7 +1544,97 @@ impl App {
     }
 
     fn log_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        style::page_header(ui, icon::LIST, "Log", |_| {});
+        let mut repo_view = self.log_repo_view;
+        style::page_header(ui, icon::LIST, "Log", |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new(style::label(icon::LIBRARY, "Repository log")).selected(repo_view)).clicked() {
+                    repo_view = true;
+                }
+                if ui.add(egui::Button::new(style::label(icon::HISTORY, "Job runs")).selected(!repo_view)).clicked() {
+                    repo_view = false;
+                }
+            });
+        });
+        self.log_repo_view = repo_view;
+        if repo_view {
+            self.repo_log(ui, ctx);
+        } else {
+            self.runs_log(ui);
+        }
+    }
+
+    /// Every job's runs, newest first, one readable entry each; the ones a
+    /// toast's View log link points at highlighted and scrolled to.
+    fn runs_log(&mut self, ui: &mut egui::Ui) {
+        if self.log_runs.as_ref().is_none_or(|(_, at)| at.elapsed() > Duration::from_secs(5)) {
+            let mut all: Vec<(String, RunRecord)> = Vec::new();
+            for j in &self.cfg.jobs {
+                all.extend(self.store.runs(&j.name).into_iter().map(|r| (j.name.clone(), r)));
+            }
+            all.sort_by_key(|r| std::cmp::Reverse(r.1.started));
+            all.truncate(300);
+            self.log_runs = Some((all, Instant::now()));
+        }
+        let runs = self.log_runs.as_ref().map(|r| &r.0).cloned().unwrap_or_default();
+        if runs.is_empty() {
+            ui.add_space(10.0);
+            ui.label(RichText::new("No job has run yet").color(MUTED()));
+            return;
+        }
+        let mut scroll = std::mem::take(&mut self.log_scroll);
+        egui::ScrollArea::vertical().id_salt("runs_log").auto_shrink([false, false]).show(ui, |ui| {
+            for (name, r) in &runs {
+                let focused = self.log_focus.iter().any(|(n, t)| n == name && *t == r.started);
+                let text = if focused { style::ON_TINT() } else { style::TEXT() };
+                let resp = egui::Frame::new()
+                    .fill(if focused { style::ACCENT_BG() } else { SURFACE() })
+                    .stroke(Stroke::new(if focused { 2.0 } else { 1.0 }, if focused { style::ACCENT() } else { style::BORDER() }))
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (mark, word, color) = if !r.ok {
+                                (icon::ERROR, "Failed", RED())
+                            } else if r.unreadable > 0 {
+                                (icon::WARNING, "Missed files", style::AMBER())
+                            } else {
+                                (icon::DONE, "Finished", GREEN())
+                            };
+                            ui.label(RichText::new(style::label(mark, word)).strong().color(color));
+                            ui.label(RichText::new(name).size(14.0).family(style::semibold()).color(text));
+                            let mut when = vec![
+                                btu_core::time::format(r.started),
+                                rules::took(r.finished.saturating_sub(r.started)),
+                            ];
+                            if let Some(k) = r.kind {
+                                when.push(editor::kind_word(k).1.to_string());
+                            }
+                            ui.label(RichText::new(when.join("  ·  ")).color(if focused { text } else { MUTED() }));
+                        });
+                        ui.add_space(4.0);
+                        for part in r.summary.split("; ").map(str::trim).filter(|p| !p.is_empty()) {
+                            let bad = part.contains("FAILED") || part.contains("failed") || part.contains("couldn't");
+                            ui.horizontal_top(|ui| {
+                                ui.label(RichText::new("•").color(MUTED()));
+                                ui.add(
+                                    egui::Label::new(RichText::new(part).size(12.5).color(if bad { RED() } else { text }))
+                                        .wrap(),
+                                );
+                            });
+                        }
+                    })
+                    .response;
+                if focused && std::mem::take(&mut scroll) {
+                    resp.scroll_to_me(Some(egui::Align::Center));
+                }
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    /// The raw log a repository keeps in its `logs` folder.
+    fn repo_log(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let repos: Vec<(String, String)> = self
             .cfg
             .jobs

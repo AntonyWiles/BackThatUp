@@ -196,7 +196,11 @@ fn arg_str<'a>(body: &'a Value, key: &str) -> Result<&'a str, String> {
 
 fn toast_json(app: &App) -> Value {
     match &app.toast {
-        Some((text, ok, _)) => json!({ "text": text, "ok": ok }),
+        Some((text, ok, _)) => json!({
+            "text": text,
+            "ok": ok,
+            "headline": app.toast_link.as_ref().map(|l| l.headline.clone()),
+        }),
         None => Value::Null,
     }
 }
@@ -278,7 +282,7 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "menu path= action=open|reveal|copy|map|sizes|skip|unskip", "menu job= action=run|edit|toggle|open_dest", "menu_items path=",
             "clean_scan [drives=C,D]", "clean_select id= on=", "clean_page page=overview|browse|results",
             "clean_delete confirm=true",
-            "log_show repo=", "agent on=",
+            "log_show repo=", "toast_view_log (the message's View log link)", "agent on=",
             "dest_select job=", "dest_pick ids=[...]", "dest_act act=read|check|full_check|delete|reclaim",
             "commander_open [path=]", "commander_rows", "commander_select paths=[...]",
             "commander_key key=up|down|pageup|pagedown|home|end|enter|backspace|back|all|escape|f5 [shift=]",
@@ -931,7 +935,14 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             }
             clean::start_delete(app, ctx).map(Value::from)
         }
+        "toast_view_log" => {
+            let link = app.toast_link.take().ok_or("the message has no View log link")?;
+            app.toast = None;
+            app.view_runs(link.runs);
+            Ok(json!("log"))
+        }
         "log_show" => {
+            app.log_repo_view = true;
             app.log_repo = arg_str(body, "repo")?.to_string();
             app.tab = Tab::Log;
             let repo = PathBuf::from(&app.log_repo);
@@ -1110,7 +1121,7 @@ fn state(app: &App) -> Value {
                 "piece_mb": j.piece_mb,
                 "vss": j.vss.as_str(),
                 "health": health,
-                "last": app.state.last.get(&j.name).map(|r| json!({"ok": r.ok, "summary": r.summary, "finished": r.finished, "warnings": r.warnings, "unreadable": r.unreadable})),
+                "last": app.state.last.get(&j.name).map(|r| json!({"ok": r.ok, "summary": r.summary, "started": r.started, "finished": r.finished, "warnings": r.warnings, "unreadable": r.unreadable})),
             })
         })
         .collect();
@@ -1223,6 +1234,8 @@ fn state(app: &App) -> Value {
         "map": map,
         "clean": clean,
         "log_chars": app.log_text.len(),
+        "log_repo_view": app.log_repo_view,
+        "log_focus": app.log_focus.iter().map(|(n, t)| json!({ "job": n, "started": t })).collect::<Vec<_>>(),
         "perf": {
             "renderer": app.perf.renderer,
             "ui_ms": app.perf.ui_ms,

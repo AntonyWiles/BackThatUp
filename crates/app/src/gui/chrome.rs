@@ -329,6 +329,11 @@ fn go(app: &mut App, p: Place) {
     go_here(app, p);
 }
 
+/// Show page `t` (a pinned tab opens it in a new tab next to it).
+pub(super) fn open_page(app: &mut App, t: Tab) {
+    go(app, Place::Page(t));
+}
+
 /// Show `p` in the tab in use, pinned or not (back and forward).
 fn go_here(app: &mut App, p: Place) {
     match p {

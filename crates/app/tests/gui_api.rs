@@ -405,6 +405,41 @@ fn versioned_job_backs_up_restores_byte_for_byte_and_checks_out() {
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
 }
 
+/// Save a screenshot; with `BTU_SHOTS` set, a copy goes to that folder too.
+fn shot(w: &Win, name: &str) {
+    let png = w.path(name);
+    w.ok("screenshot", json!({ "path": png.to_string_lossy() }));
+    assert_eq!(&fs::read(&png).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
+    if let Some(d) = std::env::var_os("BTU_SHOTS") {
+        fs::copy(&png, Path::new(&d).join(name)).unwrap();
+    }
+}
+
+#[test]
+fn job_toast_is_one_short_line_and_view_log_opens_the_run() {
+    let w = Win::open("toastlog");
+    let src = w.path("src");
+    make_source(&src);
+    w.add_job("Docs", "versioned", &src, &w.path("repo"), json!({}));
+    w.ok("run_job", json!({ "name": "Docs" }));
+    let t = w.wait();
+    // The full result stays there for scripts; the window shows a headline.
+    assert!(t["text"].as_str().unwrap().contains("OK 'Docs'"), "{t}");
+    assert_eq!(t["headline"], json!("'Docs' finished"));
+    shot(&w, "toast.png");
+
+    w.ok("toast_view_log", json!({}));
+    let st = w.state();
+    assert_eq!(st["tab"], json!("log"));
+    assert_eq!(st["log_repo_view"], json!(false));
+    let started = w.job("Docs")["last"]["started"].clone();
+    assert_eq!(st["log_focus"], json!([{ "job": "Docs", "started": started }]));
+    assert!(st["toast"].is_null());
+    shot(&w, "log.png");
+    // Used up: a second click has nothing to open.
+    assert!(w.err("toast_view_log", json!({})).contains("no View log"));
+}
+
 #[test]
 fn verify_finds_a_damaged_repository() {
     let w = Win::open("damaged");
