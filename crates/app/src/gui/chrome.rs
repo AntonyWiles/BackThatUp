@@ -293,7 +293,18 @@ pub(super) fn current(app: &App) -> Place {
     }
 }
 
+/// Show `p`. A pinned tab keeps its place: anything else it is sent to
+/// (a page or another folder) opens in a new tab right next to it.
 fn go(app: &mut App, p: Place) {
+    if app.tabs[app.cur].pinned && current(app) != p {
+        insert_tab(app, p, app.cur + 1, false);
+        return;
+    }
+    go_here(app, p);
+}
+
+/// Show `p` in the tab in use, pinned or not (back and forward).
+fn go_here(app: &mut App, p: Place) {
     match p {
         Place::Page(t) => app.tab = t,
         Place::Folder(d) => {
@@ -305,6 +316,18 @@ fn go(app: &mut App, p: Place) {
 
 /// End of a frame: wherever the tab went, remember where it came from.
 pub fn track(app: &mut App) {
+    // A pinned tab keeps its place: whatever sent it elsewhere (a page's own
+    // button, a menu) gets a new tab next to it instead.
+    if app.tabs[app.cur].pinned
+        && let Some(l) = app.pane().last.clone()
+        && l != current(app)
+        // Its folder deleted, it moved up by itself: let it.
+        && !matches!(&l, Place::Folder(d) if !std::path::Path::new(d).exists())
+    {
+        let now = current(app);
+        go_here(app, l);
+        insert_tab(app, now, app.cur + 1, false);
+    }
     let now = current(app);
     let page = app.tab;
     let started = app.perf.frames > 1;
@@ -345,7 +368,7 @@ pub fn back(app: &mut App) {
         if let Place::Folder(d) = &p {
             app.record(crate::history::Entry::new(0, crate::history::Kind::Folder, d.clone(), None, true));
         }
-        go(app, p);
+        go_here(app, p);
     }
 }
 
@@ -358,7 +381,7 @@ pub fn forward(app: &mut App) {
         if let Place::Folder(d) = &p {
             app.record(crate::history::Entry::new(0, crate::history::Kind::Folder, d.clone(), None, true));
         }
-        go(app, p);
+        go_here(app, p);
     }
 }
 
