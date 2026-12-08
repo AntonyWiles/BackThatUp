@@ -24,6 +24,9 @@ use crate::{com_init, from_wide, wide};
 pub struct Icon {
     pub size: usize,
     pub rgba: Vec<u8>,
+    /// Its place in the shell's image list, when known: icons of the same
+    /// size and index look the same (most folders share one).
+    pub index: Option<i32>,
 }
 
 /// Files whose icon is their own, not their type's: these need the file
@@ -87,7 +90,7 @@ pub fn icon(path: &str, dir: bool, by_type: bool, size: i32) -> Option<Icon> {
     if sfi.hIcon.is_null() {
         return None;
     }
-    let out = draw(sfi.hIcon, size.clamp(8, 256));
+    let out = draw(sfi.hIcon, size.clamp(8, 256)).map(|i| Icon { index: Some(sfi.iIcon), ..i });
     // SAFETY: the shell gave us this icon to destroy.
     unsafe {
         DestroyIcon(sfi.hIcon);
@@ -103,10 +106,8 @@ fn big_icon(path: &str, dir: bool, by_type: bool, size: i32) -> Option<Icon> {
     let i = from_list(if jumbo { SHIL_JUMBO } else { SHIL_EXTRALARGE }, sfi.iIcon, size)?;
     // A type with no 256-pixel image comes back small in the top-left
     // corner: use the 48-pixel one stretched instead.
-    if jumbo && !fills(&i) {
-        return from_list(SHIL_EXTRALARGE, sfi.iIcon, size).or(Some(i));
-    }
-    Some(i)
+    let i = if jumbo && !fills(&i) { from_list(SHIL_EXTRALARGE, sfi.iIcon, size).unwrap_or(i) } else { i };
+    Some(Icon { index: Some(sfi.iIcon), ..i })
 }
 
 /// Whether the drawn pixels reach past the middle of the square.
@@ -156,7 +157,7 @@ fn draw(icon: HICON, size: i32) -> Option<Icon> {
     for p in px.chunks_exact_mut(4) {
         p.swap(0, 2);
     }
-    Some(Icon { size: n, rgba: px })
+    Some(Icon { size: n, rgba: px, index: None })
 }
 
 fn paint(icon: HICON, size: i32, flags: u32) -> Option<Vec<u8>> {
@@ -199,8 +200,13 @@ fn paint(icon: HICON, size: i32, flags: u32) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// The shell can fail an icon asked for on two threads at once (the
+    /// program asks from one): the tests take turns.
+    static SHELL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn folder_icon_and_type() {
+        let _turn = SHELL.lock().unwrap_or_else(|e| e.into_inner());
         let i = icon("C:\\Windows", true, true, 20).expect("folder icon");
         assert_eq!(i.rgba.len(), 20 * 20 * 4);
         assert!(i.rgba.chunks_exact(4).any(|p| p[3] > 0));
@@ -208,6 +214,16 @@ mod tests {
         let big = icon("C:\\Windows", true, true, 96).expect("big folder icon");
         assert_eq!(big.size, 96);
         assert!(fills(&big));
+    }
+
+    #[test]
+    fn plain_folders_share_an_icon() {
+        let _turn = SHELL.lock().unwrap_or_else(|e| e.into_inner());
+        let a = icon("C:\\Windows", true, false, 16).expect("own folder icon");
+        let b = icon("C:\\Windows\\System32", true, false, 16).expect("own folder icon");
+        assert!(a.index.is_some());
+        assert_eq!(a.index, b.index);
+        assert_eq!(a.rgba, b.rgba);
     }
 
     #[test]

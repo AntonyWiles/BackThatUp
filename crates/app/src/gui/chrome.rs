@@ -1475,6 +1475,9 @@ pub(super) trait Folders {
     }
     /// The folder shown, highlighted.
     fn selected(&self, app: &App, path: &str) -> bool;
+    /// The folder shown, if it is in this tree (its row is drawn even out
+    /// of view while the tree waits to scroll to it).
+    fn shown(&self, app: &App) -> Option<String>;
     /// Before the row is drawn: what it shows besides its name.
     fn deco(&mut self, app: &mut App, ui: &egui::Ui, depth: usize, name: &str, path: &str) -> Deco;
     /// The row's icon: the shell's for the folder, unless the tree has its
@@ -1491,12 +1494,36 @@ pub(super) trait Folders {
     fn row(&mut self, app: &mut App, ui: &mut egui::Ui, depth: usize, path: &str, sel: bool, row: Row);
 }
 
+/// Room for `n` sidebar rows `step` apart, drawn as nothing.
+fn skip_rows(ui: &mut egui::Ui, n: usize, step: f32) {
+    if n > 0 {
+        // The gap after the last row is added by the layout.
+        let gap = ui.spacing().item_spacing.y;
+        ui.allocate_space(vec2(ui.available_width(), n as f32 * step - gap));
+        // Each row takes one id: the rows drawn keep theirs however far the
+        // tree is scrolled (a click or an open menu stays on its row).
+        ui.skip_ahead_auto_ids(n - 1);
+    }
+}
+
 /// A folder of a sidebar tree, with its subfolders below it when opened.
 /// A click on the row opens the folder and expands it; on the folder
 /// already shown it folds and unfolds it. With double click set, a click
 /// only opens the folder and a double click folds and unfolds it.
+///
+/// Only the rows in view are drawn; the others just take their room (a
+/// drive opened all the way down can have tens of thousands).
 pub(super) fn folder_tree(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, f: &mut impl Folders, depth: usize, name: &str, path: &str) {
     let root = f.root().to_string();
+    let step = app.settings.explorer.side_row_height() + ui.spacing().item_spacing.y;
+    let rows = f.tree(app).rows(&root, path);
+    // The folder shown, under this one, still to be scrolled to.
+    let find = if f.tree(app).wants_scroll() { f.shown(app).filter(|s| btu_jobs::selection::within(s, path)) } else { None };
+    let (top, clip) = (ui.cursor().top(), ui.clip_rect());
+    if find.is_none() && (top >= clip.bottom() || top + rows as f32 * step <= clip.top()) {
+        skip_rows(ui, rows, step);
+        return;
+    }
     let open = f.tree(app).is_open(&root, path);
     let sel = f.selected(app, path);
     // A folder known to have no subfolders gets no arrow.
@@ -1515,15 +1542,43 @@ pub(super) fn folder_tree(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context,
     };
     if row.toggled || (expand && arrow.is_some()) {
         f.tree(app).toggle(&root, path, ctx);
+        ctx.request_repaint();
     }
     f.row(app, ui, depth, path, sel, row);
-    // Subfolders still being read show nothing (no placeholder row to jump
-    // in and out); they appear when they are in.
-    if open && let Some(kids) = f.tree(app).children(path, ctx).cloned() {
-        for (n, p) in kids {
-            folder_tree(ui, app, ctx, f, depth + 1, &n, &p);
-        }
+    if !open || !f.tree(app).is_open(&root, path) {
+        return;
     }
+    // Subfolders still being read show nothing (no placeholder row to jump
+    // in and out); they appear when they are in. Of those in, only the ones
+    // whose rows reach into view are drawn (and the one holding the folder
+    // to scroll to).
+    let base = ui.cursor().top();
+    let Some((todo, all)) = f.tree(app).children(&root, path, ctx).map(|(kids, starts)| {
+        let n = kids.len();
+        let y = |row: usize| base + row as f32 * step;
+        // Subfolder `i` takes rows `starts[i]..starts[i + 1]`.
+        let from = starts[1..].partition_point(|&end| y(end) <= clip.top());
+        let to = starts[..n].partition_point(|&start| y(start) < clip.bottom());
+        let mut pick: Vec<usize> = (from..to.max(from)).collect();
+        if let Some(s) = &find
+            && let Some(i) = kids.iter().position(|(_, p)| btu_jobs::selection::within(s, p))
+            && !pick.contains(&i)
+        {
+            pick.push(i);
+            pick.sort_unstable();
+        }
+        let todo: Vec<(usize, usize, String, String)> = pick.into_iter().map(|i| (starts[i], starts[i + 1], kids[i].0.clone(), kids[i].1.clone())).collect();
+        (todo, starts[n])
+    }) else {
+        return;
+    };
+    let mut done = 0;
+    for (start, end, n, p) in todo {
+        skip_rows(ui, start - done, step);
+        folder_tree(ui, app, ctx, f, depth + 1, &n, &p);
+        done = end;
+    }
+    skip_rows(ui, all - done, step);
 }
 
 /// The sidebar's own tree: pinned folders and drives, opened in the
@@ -1557,6 +1612,13 @@ impl Folders for Places<'_> {
     /// Only under the root the pane is browsed under, not in another copy.
     fn selected(&self, app: &App, path: &str) -> bool {
         matches!(self.here, Place::Folder(d) if same_dir(d, path)) && same_dir(&app.pane().tree_root, &self.root)
+    }
+
+    fn shown(&self, app: &App) -> Option<String> {
+        match self.here {
+            Place::Folder(d) if same_dir(&app.pane().tree_root, &self.root) => Some(d.clone()),
+            _ => None,
+        }
     }
 
     fn deco(&mut self, _: &mut App, _: &egui::Ui, _: usize, _: &str, _: &str) -> Deco {
@@ -1954,6 +2016,7 @@ pub(super) fn drive_badge(p: &egui::Painter, rect: Rect, l: char, c: Color32, bg
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn breadcrumbs_from_the_drive_down() {
@@ -1961,6 +2024,147 @@ mod tests {
         let paths: Vec<_> = c.iter().map(|x| x.1.as_str()).collect();
         assert_eq!(paths, ["C:\\", "C:\\Users", "C:\\Users\\me"]);
         assert_eq!(c[2].0, "me");
+    }
+
+    /// A folder tree that notes which rows it drew, and where.
+    struct Probe {
+        root: String,
+        shown: Option<String>,
+        drawn: Vec<(String, f32)>,
+        /// Each row's id the first time it was drawn.
+        ids: std::collections::HashMap<String, egui::Id>,
+    }
+
+    impl Folders for Probe {
+        fn tree<'a>(&self, app: &'a mut App) -> &'a mut tree::Tree {
+            &mut app.tree
+        }
+        fn root(&self) -> &str {
+            &self.root
+        }
+        fn selected(&self, _: &App, path: &str) -> bool {
+            self.shown.as_deref() == Some(path)
+        }
+        fn shown(&self, _: &App) -> Option<String> {
+            self.shown.clone()
+        }
+        fn deco(&mut self, _: &mut App, _: &egui::Ui, _: usize, _: &str, _: &str) -> Deco {
+            Deco::default()
+        }
+        fn row(&mut self, _: &mut App, _: &mut egui::Ui, _: usize, path: &str, _: bool, row: Row) {
+            self.drawn.push((path.to_string(), row.r.rect.top()));
+            // The same however far the tree is scrolled.
+            let id = *self.ids.entry(path.to_string()).or_insert(row.r.id);
+            assert_eq!(id, row.r.id, "{path} changed its id");
+        }
+    }
+
+    /// Draw the tree `frames` times scrolled down by `offset` in a
+    /// 300-point-high view: the rows drawn in the last frame (as indexes
+    /// into `all`, checking each sits where its index puts it), and how tall
+    /// the whole tree is.
+    fn draw_tree(app: &mut App, ctx: &egui::Context, probe: &mut Probe, offset: f32, frames: usize, all: &[String]) -> (Vec<usize>, f32) {
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 600.0))),
+            ..Default::default()
+        };
+        let step = app.settings.explorer.side_row_height() + 1.0;
+        let (mut top, mut height) = (0.0, 0.0);
+        for _ in 0..frames {
+            probe.drawn.clear();
+            let root = probe.root.clone();
+            let mut out = ctx.run_ui(input(), |ui| {
+                let out = egui::ScrollArea::vertical().max_height(300.0).vertical_scroll_offset(offset).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    top = ui.cursor().top();
+                    folder_tree(ui, app, &ui.ctx().clone(), probe, 0, "root", &root);
+                });
+                height = out.content_size.y;
+            });
+            // No renderer takes the fonts' texture here.
+            out.textures_delta.clear();
+        }
+        let rows = probe
+            .drawn
+            .iter()
+            .map(|(p, y)| {
+                let i = all.iter().position(|a| a == p).unwrap_or_else(|| panic!("{p} drawn but not in the tree"));
+                assert!((y - (top + i as f32 * step)).abs() < 0.5, "{p} drawn at {y}, not row {i}");
+                i
+            })
+            .collect();
+        (rows, height)
+    }
+
+    #[test]
+    fn only_the_rows_in_view_are_drawn_where_they_belong() {
+        let base = std::env::temp_dir().join(format!("btu-sidetree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let d = base.join("tree");
+        for a in 0..40 {
+            for b in 0..5 {
+                std::fs::create_dir_all(d.join(format!("a{a}")).join(format!("b{b}"))).unwrap();
+            }
+        }
+        let root = d.to_string_lossy().into_owned();
+        let ctx = egui::Context::default();
+        let mut app = App::new(btu_jobs::Store { config_path: base.join("cfg").join("config.json") }, &ctx, false, false);
+        // Expand all opens every folder as its list comes in, drawn or not.
+        app.tree.expand_all(&root, &root, &ctx);
+        let start = Instant::now();
+        while app.tree.rows(&root, &root) < 1 + 40 + 40 * 5 {
+            assert!(start.elapsed().as_secs() < 20, "the folders were never all read");
+            app.tree.poll(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut all = vec![root.clone()];
+        for (_, a) in tree::subfolders(&root, false) {
+            all.push(a.clone());
+            all.extend(tree::subfolders(&a, false).into_iter().map(|(_, b)| b));
+        }
+        assert_eq!(all.len(), 241);
+        let step = app.settings.explorer.side_row_height() + 1.0;
+        let mut probe = Probe { root: root.clone(), shown: None, drawn: Vec::new(), ids: Default::default() };
+
+        // At the top: the first rows only, and room for all of them.
+        // (The second frame scrolls as far as the first one's height allows.)
+        let (rows, height) = draw_tree(&mut app, &ctx, &mut probe, 0.0, 2, &all);
+        assert!((height - (241.0 * step - 1.0)).abs() < 0.5, "tree is {height} high");
+        let in_view = (300.0 / step).ceil() as usize;
+        assert_eq!(rows, (0..in_view).collect::<Vec<_>>());
+
+        // Scrolled into the middle: the rows there, from part way down one
+        // folder's subfolders.
+        let offset = 100.0 * step + 7.0;
+        let (rows, _) = draw_tree(&mut app, &ctx, &mut probe, offset, 2, &all);
+        let first = (offset / step).floor() as usize;
+        let last = ((offset + 300.0) / step).ceil() as usize;
+        // With the folders they are in (just above the view: one per level).
+        let mut want: Vec<usize> = (first..last).collect();
+        for i in first..last {
+            let mut up = std::path::Path::new(&all[i]).parent();
+            while let Some(p) = up {
+                want.extend(all.iter().position(|a| std::path::Path::new(a) == p));
+                up = p.parent();
+            }
+        }
+        want.sort_unstable();
+        want.dedup();
+        assert_eq!(rows, want);
+        assert!(rows.len() < last - first + 3);
+        // Rows drawn before, drawn again further up or down.
+        draw_tree(&mut app, &ctx, &mut probe, offset - 3.5 * step, 2, &all);
+        draw_tree(&mut app, &ctx, &mut probe, 2.0 * step, 2, &all);
+
+        // A folder waiting to be scrolled to is drawn where it is, out of
+        // view: its row is what scrolls the tree.
+        let deep = all[240].clone();
+        probe.shown = Some(deep.clone());
+        app.tree.reveal(&deep, &root, std::slice::from_ref(&root), true, &ctx);
+        let (rows, _) = draw_tree(&mut app, &ctx, &mut probe, 0.0, 1, &all);
+        assert!(rows.contains(&240), "{rows:?}");
+        assert!(!app.tree.wants_scroll());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

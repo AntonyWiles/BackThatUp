@@ -1,6 +1,10 @@
 //! A folder tree (the sidebar's, and the Backup commander's): which folders
 //! are opened, and their subfolders, read on a worker thread the first time
 //! a folder is opened (so a slow network drive never stalls the window).
+//!
+//! It also knows how many rows each open folder takes, so only the rows in
+//! view need drawing: a drive opened all the way down can show tens of
+//! thousands of folders.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -27,8 +31,24 @@ pub struct Tree {
     /// Folders (as [`open_key`]) whose subfolders "Expand all" has opened
     /// already: one closed by hand afterwards stays closed.
     grown: HashSet<String>,
+    /// The rows of the open folders shown, by [`open_key`]: worked out when
+    /// needed, forgotten when something on their line changes.
+    spans: HashMap<String, Span>,
     tx: Sender<(String, Kids)>,
     rx: Receiver<(String, Kids)>,
+}
+
+/// The rows an open folder takes below its own: the row each subfolder's
+/// rows start at, and after them (the last entry) how many there are in all.
+struct Span {
+    starts: Vec<usize>,
+}
+
+impl Span {
+    /// Its own row and all those below it.
+    fn rows(&self) -> usize {
+        1 + self.starts.last().copied().unwrap_or(0)
+    }
 }
 
 fn key(p: &str) -> String {
@@ -38,6 +58,38 @@ fn key(p: &str) -> String {
 /// `path` as opened under `root` (`|` can't be in a path).
 fn open_key(root: &str, path: &str) -> String {
     format!("{}|{}", key(root), key(path))
+}
+
+/// Whether the [`key`] `a` is a folder inside `b`.
+fn below(a: &str, b: &str) -> bool {
+    a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'\\'
+}
+
+/// The rows `path` takes under `root`: its own, and when it is open, those
+/// of the subfolders read so far and of every folder open below them.
+fn span(open: &HashMap<String, (String, String)>, kids: &HashMap<String, Option<Kids>>, spans: &mut HashMap<String, Span>, root: &str, path: &str) -> usize {
+    let ok = open_key(root, path);
+    if !open.contains_key(&ok) {
+        return 1;
+    }
+    if let Some(s) = spans.get(&ok) {
+        return s.rows();
+    }
+    let list = match kids.get(&key(path)) {
+        Some(Some(v)) => v.as_slice(),
+        _ => &[],
+    };
+    let mut starts = Vec::with_capacity(list.len() + 1);
+    let mut at = 0;
+    for (_, p) in list {
+        starts.push(at);
+        at += span(open, kids, spans, root, p);
+    }
+    starts.push(at);
+    let s = Span { starts };
+    let n = s.rows();
+    spans.insert(ok, s);
+    n
 }
 
 /// Subfolders of `dir` in Explorer's order, hidden and system ones only
@@ -88,15 +140,35 @@ impl Tree {
             grow: Vec::new(),
             grow_left: 0,
             grown: HashSet::new(),
+            spans: HashMap::new(),
             tx,
             rx,
         }
     }
 
-    pub fn poll(&mut self) {
+    /// Take the lists read since the last frame ("Expand all" opens their
+    /// subfolders as they come in, shown or not).
+    pub fn poll(&mut self, ctx: &egui::Context) {
         while let Ok((k, v)) = self.rx.try_recv() {
-            self.kids.insert(k, Some(v));
+            self.kids.insert(k.clone(), Some(v));
+            self.changed(&k);
+            self.grow_from(&k, ctx);
         }
+    }
+
+    /// Something about `path` changed (opened, closed or read): forget the
+    /// rows of the folders it is in, its own and those below it.
+    fn changed(&mut self, path: &str) {
+        let k = key(path);
+        self.spans.retain(|ok, _| {
+            let p = ok.split_once('|').map_or(ok.as_str(), |x| x.1);
+            !(p == k || below(&k, p) || below(p, &k))
+        });
+    }
+
+    /// The rows `path` takes under `root` (see [`span`]).
+    pub fn rows(&mut self, root: &str, path: &str) -> usize {
+        span(&self.open, &self.kids, &mut self.spans, root, path)
     }
 
     /// Whether `path` has been read and has no subfolders (so its row needs
@@ -146,13 +218,14 @@ impl Tree {
             .filter(|(_, p)| !matches!(self.kids.get(&key(p)), Some(Some(v)) if v.is_empty()))
             .map(|(r, p)| if r.is_empty() { p.clone() } else { format!("{r}|{p}") })
             .collect();
-        v.sort_by_key(|p| p.to_lowercase());
+        v.sort_by_cached_key(|p| p.to_lowercase());
         v
     }
 
     /// Open these folders again (as saved by [`Tree::open_paths`]). Each is
     /// read when it first shows, so folders under closed ones cost nothing.
     pub fn set_open(&mut self, saved: &[String]) {
+        self.spans.clear();
         self.open = saved
             .iter()
             .map(|s| {
@@ -166,6 +239,9 @@ impl Tree {
     /// deepest of `roots` that holds it, as it showed opened there.
     pub fn adopt(&mut self, roots: &[String]) {
         let loose: Vec<String> = self.open.iter().filter(|(_, (r, _))| r.is_empty()).map(|(k, _)| k.clone()).collect();
+        if !loose.is_empty() {
+            self.spans.clear();
+        }
         for k in loose {
             let (_, p) = self.open.remove(&k).unwrap_or_default();
             if let Some(r) = deepest_root(&p, roots) {
@@ -192,7 +268,9 @@ impl Tree {
         self.grow.push((root.to_string(), path.to_string()));
         self.grow_left = Tree::EXPAND_MAX;
         self.grown.clear();
-        if !self.is_open(root, path) {
+        if self.is_open(root, path) {
+            self.grow_from(path, ctx);
+        } else {
             self.expand(root, path, ctx);
         }
     }
@@ -211,10 +289,12 @@ impl Tree {
     fn close_below(&mut self, root: &str, path: &str) {
         let (r, under) = (key(root), format!("{}\\", key(path)));
         self.open.retain(|_, (or, op)| key(or) != r || !key(op).starts_with(&under));
+        self.changed(path);
     }
 
     fn expand(&mut self, root: &str, path: &str, ctx: &egui::Context) {
         self.open.insert(open_key(root, path), (root.to_string(), path.to_string()));
+        self.changed(path);
         self.read(path, ctx);
     }
 
@@ -256,18 +336,29 @@ impl Tree {
         self.scroll.take().is_some_and(|t| t.elapsed().as_secs() < 3)
     }
 
-    /// The subfolders of an opened folder; `None` while they are read.
-    pub fn children(&mut self, path: &str, ctx: &egui::Context) -> Option<&Kids> {
+    /// The folder revealed last is still to be scrolled to: its row must be
+    /// drawn even when it is out of view.
+    pub fn wants_scroll(&self) -> bool {
+        self.scroll.is_some_and(|t| t.elapsed().as_secs() < 3)
+    }
+
+    /// The subfolders of a folder open under `root`, each with the row its
+    /// own rows start at below the folder's, and after them how many rows
+    /// they take in all; `None` while they are first read.
+    pub fn children(&mut self, root: &str, path: &str, ctx: &egui::Context) -> Option<(&Kids, &[usize])> {
         // Read when stale, or opened from the saved layout and not read yet.
         if self.stale.remove(&key(path)) || !self.kids.contains_key(&key(path)) {
             self.read(path, ctx);
         }
-        self.grow_from(path, ctx);
-        self.kids.get(&key(path)).and_then(|o| o.as_ref())
+        self.rows(root, path);
+        let kids = self.kids.get(&key(path))?.as_ref()?;
+        let span = self.spans.get(&open_key(root, path))?;
+        Some((kids, &span.starts))
     }
 
     /// "Expand all": open the subfolders of `path` once they are read, if it
-    /// is open in a copy being expanded.
+    /// is open in a copy being expanded; those open already, the same below
+    /// them.
     fn grow_from(&mut self, path: &str, ctx: &egui::Context) {
         if self.grow.is_empty() {
             return;
@@ -298,6 +389,11 @@ impl Tree {
                 if !self.is_open(&r, p) {
                     self.grow_left -= 1;
                     self.expand(&r, p, ctx);
+                } else if self.kids.contains_key(&key(p)) {
+                    // Read (or being read: it carries on when it is in).
+                    self.grow_from(p, ctx);
+                } else {
+                    self.read(p, ctx);
                 }
             }
         }
@@ -366,6 +462,30 @@ mod tests {
     }
 
     #[test]
+    fn rows_follow_what_is_open_and_read() {
+        let ctx = egui::Context::default();
+        let kid = |p: &str| (p.rsplit('\\').next().unwrap().to_string(), p.to_string());
+        let mut t = Tree::new();
+        t.set_open(&[r"C:\|C:\".into(), r"C:\|C:\a".into(), r"C:\|C:\a\x".into()]);
+        t.kids.insert(key(r"C:\"), Some(vec![kid(r"C:\a"), kid(r"C:\b")]));
+        t.kids.insert(key(r"C:\a"), Some(vec![kid(r"C:\a\x"), kid(r"C:\a\y")]));
+        // C:\, a, x (open, not read yet: no rows below it), y, b.
+        assert_eq!(t.rows(r"C:\", r"C:\"), 5);
+        assert_eq!(t.children(r"C:\", r"C:\", &ctx).unwrap().1, [0, 3, 4]);
+        // Another root's copy of a folder is closed there.
+        assert_eq!(t.rows(r"C:\a", r"C:\a"), 1);
+        // A list coming in counts at once, up to the drive.
+        t.tx.send((key(r"C:\a\x"), vec![kid(r"C:\a\x\1"), kid(r"C:\a\x\2")])).unwrap();
+        t.poll(&ctx);
+        assert_eq!(t.rows(r"C:\", r"C:\"), 7);
+        assert_eq!(t.children(r"C:\", r"C:\a", &ctx).unwrap().1, [0, 3, 4]);
+        // Closing hides everything below.
+        t.toggle(r"C:\", r"C:\a", &ctx);
+        assert_eq!(t.rows(r"C:\", r"C:\"), 3);
+        assert_eq!(t.children(r"C:\", r"C:\", &ctx).unwrap().1, [0, 1, 2]);
+    }
+
+    #[test]
     fn a_deleted_folder_reads_its_parent_again() {
         let d = std::env::temp_dir().join(format!("btu-tree-del-{}", std::process::id()));
         let sub = d.join("gone");
@@ -373,11 +493,12 @@ mod tests {
         let ctx = egui::Context::default();
         let mut t = Tree::new();
         let dir = d.to_string_lossy().into_owned();
+        t.set_open(std::slice::from_ref(&dir));
         let wait = |t: &mut Tree| {
             let start = Instant::now();
             loop {
-                t.poll();
-                if let Some(k) = t.children(&dir, &ctx) {
+                t.poll(&ctx);
+                if let Some((k, _)) = t.children("", &dir, &ctx) {
                     return k.clone();
                 }
                 assert!(start.elapsed().as_secs() < 10, "never read");

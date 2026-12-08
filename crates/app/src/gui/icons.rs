@@ -26,6 +26,9 @@ struct Req {
 
 pub struct Icons {
     tex: HashMap<String, Slot>,
+    /// One texture per distinct icon, by size and the shell's image index:
+    /// thousands of folders asked for one by one share the folder icon.
+    shared: HashMap<(usize, i32), TextureHandle>,
     types: HashMap<String, String>,
     tx: Sender<Req>,
     rx: Receiver<(String, Option<btu_shell::icons::Icon>)>,
@@ -51,6 +54,7 @@ impl Icons {
         });
         Icons {
             tex: HashMap::new(),
+            shared: HashMap::new(),
             types: HashMap::new(),
             tx,
             rx,
@@ -66,8 +70,19 @@ impl Icons {
             }
             let slot = match icon {
                 Some(i) => {
-                    let img = egui::ColorImage::from_rgba_premultiplied([i.size, i.size], &i.rgba);
-                    Slot::Ready(ctx.load_texture(format!("icon:{key}"), img, TextureOptions::LINEAR))
+                    let same = i.index.map(|n| (i.size, n));
+                    let t = match same.and_then(|s| self.shared.get(&s)) {
+                        Some(t) => t.clone(),
+                        None => {
+                            let img = egui::ColorImage::from_rgba_premultiplied([i.size, i.size], &i.rgba);
+                            let t = ctx.load_texture(format!("icon:{key}"), img, TextureOptions::LINEAR);
+                            if let Some(s) = same {
+                                self.shared.insert(s, t.clone());
+                            }
+                            t
+                        }
+                    };
+                    Slot::Ready(t)
                 }
                 None => Slot::Missing,
             };
@@ -81,6 +96,7 @@ impl Icons {
         let ppp = ctx.pixels_per_point();
         if ppp != self.ppp {
             self.tex.clear();
+            self.shared.clear();
             self.ppp = ppp;
         }
         self.poll(ctx);

@@ -973,8 +973,8 @@ impl App {
             recovery::nav(self, ui);
         } else {
             self.icons.frame(&ctx);
-            self.tree.poll();
-            self.commander.tree.poll();
+            self.tree.poll(&ctx);
+            self.commander.tree.poll(&ctx);
             explorer::poll_ops(self);
             chrome::keys(self, &ctx);
             chrome::tab_strip(self, ui);

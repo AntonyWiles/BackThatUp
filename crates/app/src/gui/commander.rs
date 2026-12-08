@@ -1559,6 +1559,10 @@ impl chrome::Folders for Rail {
         self.page_open && app.commander.folder.as_deref().is_some_and(|f| same(f, path))
     }
 
+    fn shown(&self, app: &App) -> Option<String> {
+        app.commander.folder.clone().filter(|_| self.page_open)
+    }
+
     fn deco(&mut self, app: &mut App, ui: &egui::Ui, _: usize, name: &str, path: &str) -> chrome::Deco {
         let right = sizes::get(path).map(|s| (human_bytes(s.bytes), sizes::color(s.bytes)));
         self.look = app.commander.cov.as_ref().map(|c| c.1.clone()).map(|cov| {
