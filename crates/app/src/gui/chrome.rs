@@ -372,12 +372,16 @@ pub fn up(app: &mut App) {
     }
 }
 
-/// Open a folder here or in a new tab.
+/// Open a folder here or in a new tab. A pinned tab keeps its folder: what
+/// it opens goes in a new tab right next to it.
 pub fn open_folder(app: &mut App, dir: &str, new_tab: bool) {
-    if new_tab {
-        new(app, Place::Folder(dir.to_string()), false);
+    let place = Place::Folder(dir.to_string());
+    if app.tabs[app.cur].pinned && current(app) != place {
+        insert_tab(app, place, app.cur + 1, false);
+    } else if new_tab {
+        new(app, place, false);
     } else {
-        go(app, Place::Folder(dir.to_string()));
+        go(app, place);
     }
 }
 
@@ -386,13 +390,19 @@ pub(super) fn new(app: &mut App, p: Place, behind: bool) {
     new_at(app, p, app.cur + 1, behind);
 }
 
-/// Open a page (or folder) in a new tab at `at` (clamped to the end),
-/// switching to it unless `behind`.
+/// Open a page (or folder) in a new tab at `at` (after the pinned tabs,
+/// clamped to the end), switching to it unless `behind`.
 pub(super) fn new_at(app: &mut App, p: Place, at: usize, behind: bool) {
+    let pinned = app.tabs.iter().filter(|t| t.pinned).count();
+    insert_tab(app, p, at.max(pinned), behind);
+}
+
+/// Open a page (or folder) in a new tab at `at` (clamped to the end), even
+/// among the pinned tabs, switching to it unless `behind`.
+fn insert_tab(app: &mut App, p: Place, at: usize, behind: bool) {
     let mut t = BTab::new(p);
     t.panes[0].tree_root = root_for_new(app);
-    let pinned = app.tabs.iter().filter(|t| t.pinned).count();
-    let at = at.clamp(pinned, app.tabs.len());
+    let at = at.min(app.tabs.len());
     app.tabs.insert(at, t);
     if at <= app.cur {
         // The tab in use moved one along.
