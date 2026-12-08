@@ -749,15 +749,33 @@ pub fn folder_title(dir: &str) -> String {
             if root.is_empty() {
                 return "This PC".into();
             }
-            let label = btu_scan::drives::list()
-                .into_iter()
-                .find(|d| d.root.trim_end_matches('\\').eq_ignore_ascii_case(root))
-                .map(|d| d.label)
-                .filter(|l| !l.is_empty())
-                .unwrap_or_else(|| "Local disk".into());
-            format!("{label} ({root})")
+            let b = root.as_bytes();
+            let letter = b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+            let label = letter.then(|| drive_label(root)).filter(|l| !l.is_empty());
+            format!("{} ({root})", label.as_deref().unwrap_or("Local disk"))
         }
     }
+}
+
+/// The name drive `root` ("D:") was given, or "" for none (or no such
+/// drive). Kept for a few seconds: the sidebar names every drive every
+/// frame, and asking Windows each time (for every drive) took ~2 ms a frame.
+fn drive_label(root: &str) -> String {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    const KEEP: Duration = Duration::from_secs(5);
+    static LABELS: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(None);
+    let key = root.to_ascii_uppercase();
+    let mut labels = LABELS.lock().unwrap_or_else(|e| e.into_inner());
+    let labels = labels.get_or_insert_with(HashMap::new);
+    if let Some((at, l)) = labels.get(&key)
+        && at.elapsed() < KEEP
+    {
+        return l.clone();
+    }
+    let l = btu_scan::drives::info(format!("{key}\\")).label;
+    labels.insert(key, (Instant::now(), l.clone()));
+    l
 }
 
 /// Something the folder view asks the window to do.

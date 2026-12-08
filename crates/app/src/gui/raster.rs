@@ -10,6 +10,10 @@
 //! Most of a UI is flat-coloured rectangles, so triangles with one colour
 //! and one texture coordinate are filled without per-pixel maths. The
 //! window is split into bands drawn on separate threads.
+//!
+//! Most frames change little or nothing (the pointer moved within a row, or
+//! from one row to the next): `changed` finds the rectangle where they
+//! differ from the last one, and `render_area` draws only that.
 
 use std::collections::HashMap;
 
@@ -86,8 +90,129 @@ impl Canvas {
     }
 }
 
+/// Pixel rectangle `[x0, x1) x [y0, y1)` of the canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Area {
+    pub x0: usize,
+    pub y0: usize,
+    pub x1: usize,
+    pub y1: usize,
+}
+
+impl Area {
+    /// The whole of a `w` x `h` canvas.
+    pub fn all(w: usize, h: usize) -> Self {
+        Area { x0: 0, y0: 0, x1: w, y1: h }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+
+    /// The smallest area holding both.
+    pub fn union(self, o: Area) -> Area {
+        if self.is_empty() {
+            return o;
+        }
+        if o.is_empty() {
+            return self;
+        }
+        Area {
+            x0: self.x0.min(o.x0),
+            y0: self.y0.min(o.y0),
+            x1: self.x1.max(o.x1),
+            y1: self.y1.max(o.y1),
+        }
+    }
+
+    /// The part inside a `w` x `h` canvas.
+    pub fn within(self, w: usize, h: usize) -> Area {
+        Area { x0: self.x0.min(w), y0: self.y0.min(h), x1: self.x1.min(w), y1: self.y1.min(h) }
+    }
+}
+
+/// One triangle as drawn: where it is clipped, what it samples, its corners.
+#[derive(Clone, Copy, PartialEq)]
+struct Tri {
+    clip: epaint::Rect,
+    tex: TextureId,
+    v: [epaint::Vertex; 3],
+}
+
+/// Every triangle of `prims`, in drawing order.
+fn tris(prims: &[ClippedPrimitive]) -> impl DoubleEndedIterator<Item = Tri> + '_ {
+    prims.iter().flat_map(|p| {
+        let mesh = match &p.primitive {
+            Primitive::Mesh(m) => Some(m),
+            Primitive::Callback(_) => None,
+        };
+        mesh.into_iter().flat_map(move |m| {
+            m.indices.as_chunks::<3>().0.iter().map(move |t| Tri {
+                clip: p.clip_rect,
+                tex: m.texture_id,
+                v: t.map(|i| m.vertices.get(i as usize).copied().unwrap_or_default()),
+            })
+        })
+    })
+}
+
+/// Where a frame drawing `new` differs from one that drew `old`, on a
+/// `w` x `h` canvas: `None` when every pixel would come out the same.
+///
+/// Triangles the two have in common at the start and at the end are the
+/// same and drawn in the same order, so pixels that only they cover are
+/// unchanged. The rest (the ones removed, added or changed in between)
+/// bound the area to draw again.
+pub fn changed(old: &[ClippedPrimitive], new: &[ClippedPrimitive], ppp: f32, w: usize, h: usize) -> Option<Area> {
+    let count = |p: &[ClippedPrimitive]| -> usize {
+        p.iter()
+            .map(|p| match &p.primitive {
+                Primitive::Mesh(m) => m.indices.len() / 3,
+                Primitive::Callback(_) => 0,
+            })
+            .sum()
+    };
+    let (n_old, n_new) = (count(old), count(new));
+    let same_start = tris(old).zip(tris(new)).take_while(|(a, b)| a == b).count();
+    let room = n_old.min(n_new) - same_start;
+    let same_end = tris(old).rev().zip(tris(new).rev()).take(room).take_while(|(a, b)| a == b).count();
+    let differ = |n: usize| n - same_start - same_end;
+    let mut area: Option<Area> = None;
+    let gone = tris(old).skip(same_start).take(differ(n_old));
+    let added = tris(new).skip(same_start).take(differ(n_new));
+    for t in gone.chain(added) {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for v in &t.v {
+            x0 = x0.min(v.pos.x);
+            y0 = y0.min(v.pos.y);
+            x1 = x1.max(v.pos.x);
+            y1 = y1.max(v.pos.y);
+        }
+        let (x0, y0) = (x0.max(t.clip.min.x) * ppp, y0.max(t.clip.min.y) * ppp);
+        let (x1, y1) = (x1.min(t.clip.max.x) * ppp, y1.min(t.clip.max.y) * ppp);
+        if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+            return Some(Area::all(w, h)); // no telling where it lands
+        }
+        if x0 >= x1 || y0 >= y1 {
+            continue; // clipped away entirely
+        }
+        // A pixel to spare each way, for rounding.
+        let px = |v: f32| v.max(0.0) as usize;
+        let a = Area {
+            x0: px(x0.floor() - 1.0),
+            y0: px(y0.floor() - 1.0),
+            x1: px(x1.ceil() + 1.0),
+            y1: px(y1.ceil() + 1.0),
+        }
+        .within(w, h);
+        area = Some(area.map_or(a, |b| b.union(a)));
+    }
+    area.filter(|a| !a.is_empty())
+}
+
 /// Clear the canvas to `clear` and draw `prims`, using up to `threads`
 /// threads (each draws a horizontal band).
+#[cfg(test)]
 pub fn render(
     canvas: &mut Canvas,
     prims: &[ClippedPrimitive],
@@ -96,36 +221,55 @@ pub fn render(
     clear: Color32,
     threads: usize,
 ) {
-    let (w, h) = (canvas.w, canvas.h);
-    if w == 0 || h == 0 {
+    let all = Area::all(canvas.w, canvas.h);
+    render_area(canvas, prims, textures, pixels_per_point, clear, threads, all);
+}
+
+/// `render`, for the pixels in `area` only; the rest of the canvas is kept.
+pub fn render_area(
+    canvas: &mut Canvas,
+    prims: &[ClippedPrimitive],
+    textures: &Textures,
+    pixels_per_point: f32,
+    clear: Color32,
+    threads: usize,
+    area: Area,
+) {
+    let w = canvas.w;
+    let area = area.within(canvas.w, canvas.h);
+    if area.is_empty() {
         return;
     }
     let clear = pack(clear.r(), clear.g(), clear.b());
     // Bands of at least 32 rows: thinner ones cost more in set-up than they save.
+    let h = area.y1 - area.y0;
     let bands = threads.clamp(1, (h / 32).max(1));
     let rows = h.div_ceil(bands);
     let draw = |y0: usize, px: &mut [u32]| {
-        px.fill(clear);
         let mut band = Band {
             w,
+            x0: area.x0,
+            x1: area.x1,
             y0,
             y1: y0 + px.len() / w,
             px,
         };
+        band.clear(clear);
         for p in prims {
             if let Primitive::Mesh(mesh) = &p.primitive {
                 band.mesh(mesh, p.clip_rect, textures, pixels_per_point);
             }
         }
     };
+    let px = &mut canvas.px[area.y0 * w..area.y1 * w];
     if bands == 1 {
-        draw(0, &mut canvas.px);
+        draw(area.y0, px);
         return;
     }
     std::thread::scope(|s| {
-        for (i, px) in canvas.px.chunks_mut(rows * w).enumerate() {
+        for (i, px) in px.chunks_mut(rows * w).enumerate() {
             let draw = &draw;
-            s.spawn(move || draw(i * rows, px));
+            s.spawn(move || draw(area.y0 + i * rows, px));
         }
     });
 }
@@ -180,9 +324,11 @@ impl Texture {
     }
 }
 
-/// Rows `y0..y1` of the canvas.
+/// Rows `y0..y1` of the canvas, drawn between columns `x0..x1`.
 struct Band<'a> {
     w: usize,
+    x0: usize,
+    x1: usize,
     y0: usize,
     y1: usize,
     px: &'a mut [u32],
@@ -198,6 +344,16 @@ struct Clip {
 }
 
 impl Band<'_> {
+    fn clear(&mut self, clear: u32) {
+        if self.x0 == 0 && self.x1 == self.w {
+            self.px.fill(clear);
+        } else {
+            for row in self.px.chunks_mut(self.w) {
+                row[self.x0..self.x1].fill(clear);
+            }
+        }
+    }
+
     fn mesh(
         &mut self,
         mesh: &epaint::Mesh,
@@ -211,9 +367,9 @@ impl Band<'_> {
         // Rounded the way egui's GPU renderers round their scissor rectangle.
         let r = |v: f32| (v * ppp).round() as i32;
         let clip = Clip {
-            x0: r(clip.min.x).max(0),
+            x0: r(clip.min.x).max(self.x0 as i32),
             y0: r(clip.min.y).max(self.y0 as i32),
-            x1: r(clip.max.x).min(self.w as i32),
+            x1: r(clip.max.x).min(self.x1 as i32),
             y1: r(clip.max.y).min(self.y1 as i32),
         };
         if clip.x0 >= clip.x1 || clip.y0 >= clip.y1 {
@@ -267,6 +423,7 @@ impl Band<'_> {
         if flat.is_some_and(|c| c[3] == 0 && c[0] == 0 && c[1] == 0 && c[2] == 0) {
             return;
         }
+        let inv_area = 1.0 / area;
 
         for y in ys..ye {
             let yc = y as f32 + 0.5;
@@ -300,11 +457,13 @@ impl Band<'_> {
                 }
                 continue;
             }
-            // Barycentric weights at the first pixel centre, then per step.
-            let xc = lo as f32 + 0.5;
-            let mut w = edges.map(|(a, b, ox, oy)| (a * (xc - ox) + b * (yc - oy)) / area);
-            let dw = edges.map(|(a, ..)| a / area);
-            for d in span {
+            // Barycentric weights at each pixel centre, worked out afresh
+            // rather than stepped from the span's start: a pixel comes out
+            // the same whether the whole span is drawn or part of it.
+            let row_w = edges.map(|(_, b, _, oy)| b * (yc - oy));
+            for (x, d) in (lo..hi).zip(span) {
+                let xc = x as f32 + 0.5;
+                let w: [f32; 3] = std::array::from_fn(|k| (edges[k].0 * (xc - edges[k].2) + row_w[k]) * inv_area);
                 let c = if flat_color {
                     cols[0]
                 } else {
@@ -324,9 +483,6 @@ impl Band<'_> {
                 let src = modulate(c, t);
                 if src[3] != 0 || src[0] != 0 || src[1] != 0 || src[2] != 0 {
                     *d = blend(*d, src);
-                }
-                for k in 0..3 {
-                    w[k] += dw[k];
                 }
             }
         }
@@ -414,5 +570,76 @@ mod tests {
         render(&mut c, &[p], &t, 1.0, Color32::BLUE, 1);
         assert_eq!(&c.px[..4], &[0; 4], "left half samples the black texel");
         assert_eq!(&c.px[4..], &[0xffffff; 4], "right half the white one");
+    }
+
+    /// A list as egui batches it: one mesh of row backgrounds, the hovered
+    /// row lit, with a shaded, textured strip across all the rows (like
+    /// text), and a scroll area's clip; `tip` adds a tooltip on top.
+    fn list(hovered: usize, tip: bool) -> Vec<ClippedPrimitive> {
+        let mut mesh = Mesh::default();
+        for row in 0..10 {
+            let y = 4.0 + row as f32 * 7.5;
+            let c = if row == hovered { Color32::from_rgb(40, 60, 120) } else { Color32::from_rgb(20, 20, 24) };
+            mesh.add_colored_rect(Rect::from_min_max(pos2(2.0, y), pos2(90.0, y + 7.0)), c);
+            let half = Color32::from_rgba_premultiplied(30, 30, 30, 128);
+            mesh.add_colored_rect(Rect::from_min_max(pos2(10.3, y + 1.2), pos2(50.7, y + 5.9)), half);
+        }
+        let mut text = Mesh::with_texture(TextureId::Managed(1));
+        let r = Rect::from_min_max(pos2(5.5, 3.0), pos2(80.25, 70.0));
+        text.add_rect_with_uv(r, Rect::from_min_max(pos2(0.1, 0.0), pos2(0.9, 1.0)), Color32::from_rgba_premultiplied(200, 180, 90, 200));
+        let mut shaded = Mesh::default();
+        let base = shaded.vertices.len() as u32;
+        for (p, c) in [((3.0, 60.0), Color32::RED), ((95.0, 62.0), Color32::GREEN), ((40.0, 79.0), Color32::BLUE)] {
+            shaded.vertices.push(epaint::Vertex { pos: pos2(p.0, p.1), uv: epaint::WHITE_UV, color: c });
+        }
+        shaded.add_triangle(base, base + 1, base + 2);
+        let clip = Rect::from_min_max(pos2(0.0, 2.0), pos2(100.0, 78.0));
+        let mut prims: Vec<ClippedPrimitive> = [mesh, text, shaded]
+            .into_iter()
+            .map(|m| ClippedPrimitive { clip_rect: clip, primitive: Primitive::Mesh(m) })
+            .collect();
+        if tip {
+            prims.push(rect(60.0, 30.0, 85.0, 40.0, Color32::from_rgb(250, 250, 200)));
+        }
+        prims
+    }
+
+    fn list_setup() -> (Canvas, Textures) {
+        let (c, mut t) = setup(150, 125);
+        t.0.insert(
+            TextureId::Managed(1),
+            Texture { w: 2, h: 1, px: vec![[0, 0, 0, 255], [255; 4]], linear: true },
+        );
+        (c, t)
+    }
+
+    #[test]
+    fn unchanged_frames_need_no_drawing() {
+        assert_eq!(changed(&list(3, false), &list(3, false), 1.5, 150, 125), None);
+        assert_eq!(changed(&[], &[], 1.0, 10, 10), None);
+    }
+
+    #[test]
+    fn drawing_what_changed_matches_drawing_everything() {
+        let ppp = 1.5;
+        let cases = [((2, false), (3, false)), ((3, false), (7, false)), ((3, false), (3, true)), ((5, true), (1, false))];
+        for (a, b) in cases {
+            let (mut part, t) = list_setup();
+            let (mut whole, _) = list_setup();
+            let (a, b) = (list(a.0, a.1), list(b.0, b.1));
+            render(&mut part, &a, &t, ppp, Color32::BLACK, 4);
+            let area = changed(&a, &b, ppp, 150, 125).expect("something changed");
+            assert_ne!(area, Area::all(150, 125), "only part of it");
+            render_area(&mut part, &b, &t, ppp, Color32::BLACK, 4, area);
+            render(&mut whole, &b, &t, ppp, Color32::BLACK, 4);
+            assert!(part.px == whole.px, "frame drawn in part differs, area {area:?}");
+        }
+    }
+
+    #[test]
+    fn hovering_the_next_row_redraws_about_two_rows() {
+        let area = changed(&list(3, false), &list(4, false), 1.0, 150, 125).expect("changed");
+        // Rows 3 and 4 span y 26.5..41.5 (points = pixels here).
+        assert!(area.y0 >= 24 && area.y1 <= 44, "{area:?}");
     }
 }

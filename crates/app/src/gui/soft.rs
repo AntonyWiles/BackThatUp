@@ -6,11 +6,17 @@
 //! over Remote Desktop that took 50-95 ms per frame with ~10 cores busy.
 //! Drawing egui's few thousand triangles ourselves and handing Windows a
 //! finished bitmap is far cheaper, and needs no graphics driver at all.
+//!
+//! Each frame draws and shows only the part that changed since the last
+//! one, and frames come at most 60 times a second, pointer moves included:
+//! moving the mouse over the window redrew all of it ~170 times a second,
+//! nearly two cores' worth.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use egui::epaint::ClippedPrimitive;
 use egui::{self, ViewportCommand, ViewportId, ViewportInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -18,7 +24,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
-use super::raster::{self, Canvas, Textures};
+use super::raster::{self, Area, Canvas, Textures};
 use super::App;
 use crate::settings::WindowPlace;
 
@@ -42,6 +48,10 @@ pub fn run(fill: bool, make_app: MakeApp, place: Option<WindowPlace>, save: Save
         info: ViewportInfo::default(),
         textures: Textures::default(),
         canvas: Canvas::default(),
+        drawn: Vec::new(),
+        drawn_with: (egui::Color32::TRANSPARENT, 0.0),
+        redraw_all: true,
+        last_paint: None,
         next_paint: None,
         frame_ms: 0.0,
         threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
@@ -65,6 +75,8 @@ struct Wake(Instant);
 
 struct Win {
     window: Arc<Window>,
+    /// Its HWND, for asking Windows what it wants painted.
+    hwnd: isize,
     state: egui_winit::State,
     surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
 }
@@ -78,6 +90,15 @@ struct Soft {
     info: ViewportInfo,
     textures: Textures,
     canvas: Canvas,
+    /// What is on the canvas: the last frame's triangles, and the
+    /// background and scale they were drawn with.
+    drawn: Vec<ClippedPrimitive>,
+    drawn_with: (egui::Color32, f32),
+    /// Draw and show the whole window next frame, not just what changed:
+    /// after something Windows may have painted over or thrown away.
+    redraw_all: bool,
+    /// When the last frame began.
+    last_paint: Option<Instant>,
     /// When egui last asked to be repainted (earliest wins).
     next_paint: Option<Instant>,
     /// Cost of the previous frame, for the control API.
@@ -172,11 +193,13 @@ impl Soft {
                 .with_drag_and_drop(!self.elevated)
         };
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
+        let mut hwnd = 0;
         {
             use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(h) = window.window_handle()
                 && let RawWindowHandle::Win32(w) = h.as_raw()
             {
+                hwnd = w.hwnd.get();
                 super::folder_dialog::set_owner(w.hwnd.get());
                 btu_shell::set_owner(w.hwnd.get());
                 let c = |c: egui::Color32| [c.r(), c.g(), c.b()];
@@ -223,6 +246,7 @@ impl Soft {
         window.request_redraw();
         self.win = Some(Win {
             window,
+            hwnd,
             state,
             surface,
         });
@@ -275,6 +299,14 @@ impl Soft {
             return; // minimized
         };
         let t0 = Instant::now();
+        self.last_paint = Some(t0);
+        // `bench_frames` times whole frames.
+        if app.benching() {
+            self.redraw_all = true;
+        }
+        // What Windows itself wants painted (a WM_PAINT with an update
+        // region), as well as what changed.
+        let asked = asked_to_paint(win.hwnd);
         egui_winit::update_viewport_info(&mut self.info, &self.ctx, &win.window, false);
         let mut raw = win.state.take_egui_input(&win.window);
         raw.viewports = std::iter::once((ViewportId::ROOT, self.info.clone())).collect();
@@ -291,25 +323,55 @@ impl Soft {
 
         let mut delta = out.textures_delta;
         self.textures.update(&delta);
-        let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
-        self.canvas.resize(w.get() as usize, h.get() as usize);
+        let ppp = out.pixels_per_point;
+        let prims = self.ctx.tessellate(out.shapes, ppp);
+        let (cw, ch) = (w.get() as usize, h.get() as usize);
         let clear = self.ctx.global_style().visuals.panel_fill;
-        raster::render(
-            &mut self.canvas,
-            &prims,
-            &self.textures,
-            out.pixels_per_point,
-            clear,
-            self.threads,
-        );
+        let all = Area::all(cw, ch);
+        // A new size, scale, background or texture (glyphs added to the
+        // font atlas, an icon loaded) can change any pixel.
+        let redraw = if std::mem::take(&mut self.redraw_all)
+            || (self.canvas.w, self.canvas.h) != (cw, ch)
+            || self.drawn_with != (clear, ppp)
+            || !delta.set.is_empty()
+        {
+            Some(all)
+        } else {
+            raster::changed(&self.drawn, &prims, ppp, cw, ch)
+        };
+        self.canvas.resize(cw, ch);
+        if let Some(area) = redraw {
+            raster::render_area(&mut self.canvas, &prims, &self.textures, ppp, clear, self.threads, area);
+        }
+        self.drawn = prims;
+        self.drawn_with = (clear, ppp);
         self.textures.free(&delta);
         // Applied; egui's debug check panics on a delta dropped uncleared.
         delta.clear();
 
+        let canvas = &self.canvas;
         let shown = win.surface.resize(w, h).and_then(|()| {
             let mut buf = win.surface.buffer_mut()?;
-            buf.copy_from_slice(&self.canvas.px);
-            buf.present()
+            // The buffer holds the last frame shown, unless it is new.
+            let (copy, show) = if buf.age() == 0 {
+                (Some(all), Some(all))
+            } else {
+                let show = match (redraw, asked) {
+                    (Some(a), Some(b)) => Some(a.union(b.within(cw, ch))),
+                    (a, b) => a.or(b.map(|b| b.within(cw, ch))),
+                };
+                (redraw, show.filter(|a| !a.is_empty()))
+            };
+            if let Some(a) = copy {
+                for y in a.y0..a.y1 {
+                    let row = y * cw;
+                    buf[row + a.x0..row + a.x1].copy_from_slice(&canvas.px[row + a.x0..row + a.x1]);
+                }
+            }
+            match show.and_then(damage) {
+                Some(r) => buf.present_with_damage(&[r]),
+                None => Ok(()),
+            }
         });
         if let Err(e) = shown {
             self.error = Some(format!("can't draw the window: {e}"));
@@ -318,7 +380,11 @@ impl Soft {
         }
         self.frame_ms = t0.elapsed().as_secs_f32() * 1000.0;
         // After the frame is shown: a drag out of the window runs the
-        // shell's drag loop, which blocks until the drop.
+        // shell's drag loop, which blocks until the drop. Paints Windows
+        // asks for meanwhile are never seen here: show it all afterwards.
+        if app.drag_out.is_some() || app.shell_menu.is_some() {
+            self.redraw_all = true;
+        }
         app.run_drag_out(&self.ctx);
         app.run_shell_menu(&self.ctx);
 
@@ -377,6 +443,49 @@ impl Soft {
     }
 }
 
+/// The part of the window Windows has marked for painting, if any: set when
+/// it was uncovered, restored or otherwise needs its pixels again, and empty
+/// for the paints asked for with `request_redraw`. Read during WM_PAINT,
+/// before it is cleared.
+fn asked_to_paint(hwnd: isize) -> Option<Area> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::GetUpdateRect;
+    if hwnd == 0 {
+        return None;
+    }
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: the window is alive (it is being painted) and `r` is a valid RECT.
+    let any = unsafe { GetUpdateRect(hwnd as _, &mut r, 0) } != 0;
+    let n = |v: i32| v.max(0) as usize;
+    let a = Area { x0: n(r.left), y0: n(r.top), x1: n(r.right), y1: n(r.bottom) };
+    (any && !a.is_empty()).then_some(a)
+}
+
+/// `a` as softbuffer's damage rectangle.
+fn damage(a: Area) -> Option<softbuffer::Rect> {
+    Some(softbuffer::Rect {
+        x: u32::try_from(a.x0).ok()?,
+        y: u32::try_from(a.y0).ok()?,
+        width: NonZeroU32::new(u32::try_from(a.x1.checked_sub(a.x0)?).ok()?)?,
+        height: NonZeroU32::new(u32::try_from(a.y1.checked_sub(a.y0)?).ok()?)?,
+    })
+}
+
+impl Soft {
+    /// Redraw for input: at once, unless the last frame was under a 60th of
+    /// a second ago, then when that is up. The pointer moves hundreds of
+    /// times a second; egui gathers the moves in between into one frame.
+    fn redraw_for_input(&mut self) {
+        let Some(win) = &self.win else { return };
+        match self.last_paint.map(|t| t + MIN_FRAME) {
+            Some(at) if at > Instant::now() => {
+                self.next_paint = Some(self.next_paint.map_or(at, |n| n.min(at)));
+            }
+            _ => win.window.request_redraw(),
+        }
+    }
+}
+
 impl ApplicationHandler<Wake> for Soft {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.win.is_none()
@@ -388,6 +497,13 @@ impl ApplicationHandler<Wake> for Soft {
     }
 
     fn user_event(&mut self, _el: &ActiveEventLoop, Wake(at): Wake) {
+        // egui asks for frames this way too (on hover changes, among
+        // others): the same 60 a second as in `paint`.
+        let benching = self.app.as_ref().is_some_and(App::benching);
+        let at = match self.last_paint {
+            Some(t) if !benching => at.max(t + MIN_FRAME),
+            _ => at,
+        };
         self.next_paint = Some(self.next_paint.map_or(at, |n| n.min(at)));
     }
 
@@ -398,7 +514,14 @@ impl ApplicationHandler<Wake> for Soft {
                 self.track(Some(p));
                 return;
             }
-            WindowEvent::Resized(_) => self.track(None),
+            WindowEvent::Resized(_) => {
+                self.track(None);
+                self.redraw_all = true;
+            }
+            WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::ThemeChanged(_)
+            | WindowEvent::Focused(true)
+            | WindowEvent::Occluded(false) => self.redraw_all = true,
             WindowEvent::CloseRequested => {
                 self.close(el);
                 return;
@@ -418,10 +541,25 @@ impl ApplicationHandler<Wake> for Soft {
             }
             _ => {}
         }
+        let motion = matches!(
+            event,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::CursorEntered { .. }
+                | WindowEvent::CursorLeft { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::Touch(_)
+                | WindowEvent::PinchGesture { .. }
+                | WindowEvent::PanGesture { .. }
+                | WindowEvent::RotationGesture { .. }
+        );
         if let Some(win) = self.win.as_mut()
             && win.state.on_window_event(&win.window, &event).repaint
         {
-            win.window.request_redraw();
+            if motion {
+                self.redraw_for_input();
+            } else {
+                win.window.request_redraw();
+            }
         }
     }
 
