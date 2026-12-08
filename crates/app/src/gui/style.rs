@@ -63,6 +63,7 @@ pub mod icon {
     pub const FILE: &str = "\u{E7C3}";
     pub const DELETE: &str = "\u{E74D}";
     pub const ADD: &str = "\u{E710}";
+    pub const NEW_WINDOW: &str = "\u{E78B}";
     pub const CLOSE: &str = "\u{E711}";
     pub const MINIMIZE: &str = "\u{E921}";
     pub const MAXIMIZE: &str = "\u{E922}";

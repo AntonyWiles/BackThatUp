@@ -333,6 +333,10 @@ CLEAN UP:
     open [folder]                   Open a folder (or Home) in a new tab of the open
                                     window, or start the window when none is open.
                                     What Win+E runs once Settings has it open BTU
+    window [--at x,y,w,h,max] [folder|page:<name>]
+                                    Open another window on a folder (or Home), leaving
+                                    the main window's saved tabs alone. What Open in new
+                                    window and Ctrl+N run
     recovery-iso <out.iso> [--windows ISO] [--wim FILE] [--exe FILE] [--work DIR]
                                     Make a bootable recovery ISO (UEFI and BIOS): this
                                     PC's Windows RE with btu in it, opening on Restore.
@@ -425,6 +429,18 @@ fn main() -> ExitCode {
                 Err(e) => format!("window stopped with an error: {e}"),
             });
             r
+        }),
+        "window" => Args::parse(rest, &["--at"], &[]).and_then(|a| {
+            hide_own_console();
+            if a.pos.len() > 1 {
+                return Err("usage: btu window [--at x,y,width,height,maximized] [folder]".into());
+            }
+            if !no_elevate && relaunched_as_admin(&store, &given) {
+                return Ok(());
+            }
+            let place = a.pos.first().map(|f| f.trim().trim_end_matches('"').to_string()).filter(|f| !f.is_empty());
+            let at = a.opt("--at").and_then(gui::parse_place);
+            gui::run_extra(store.clone(), place, at)
         }),
         "ctl" => cmd_ctl(&store, rest),
         "drives" => cmd_drives(),

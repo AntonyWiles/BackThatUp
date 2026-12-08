@@ -106,6 +106,100 @@ pub fn run(store: Store, api: bool, open: Option<String>) -> Result<(), String> 
     )
 }
 
+/// Another window (`btu window`, from Open in new window or Ctrl+N): it
+/// opens on `place` (a folder, or `page:<name>`) alone and at `at`, and
+/// leaves the saved tabs and window place to the main window.
+pub fn run_extra(store: Store, place: Option<String>, at: Option<crate::settings::WindowPlace>) -> Result<(), String> {
+    let at = at.or(crate::settings::Settings::load(&store).window);
+    soft::run(
+        false,
+        Box::new(move |ctx| {
+            let mut app = App::new_window(store, ctx, false, false, true);
+            app.perf.renderer = "software".into();
+            let c = ctx.clone();
+            // Takes over `btu open` requests if no other window has them.
+            app.opens = crate::handoff::serve(&app.store.dir(), move || {
+                bring_to_front();
+                c.request_repaint();
+            });
+            chrome::open_only(&mut app, place.as_deref());
+            app
+        }),
+        at,
+        Box::new(|_| {}),
+    )
+}
+
+/// Start another window on `place` (a folder, or `page:<name>`), a little
+/// down and right of this one.
+pub fn open_window(store: &Store, place: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let exe = std::env::current_exe().map_err(|e| format!("could not find this program's file: {e}"))?;
+    let mut args = vec![
+        "--no-elevate".to_string(),
+        "--config".into(),
+        store.config_path.to_string_lossy().into_owned(),
+        "window".into(),
+    ];
+    if let Some(p) = this_window_place() {
+        args.push("--at".into());
+        args.push(format!("{},{},{},{},{}", p.x, p.y, p.width, p.height, u8::from(p.maximized)));
+    }
+    if !place.is_empty() {
+        args.push(place.to_string());
+    }
+    std::process::Command::new(exe)
+        .args(&args)
+        .creation_flags(DETACHED_PROCESS)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not open a new window: {e}"))
+}
+
+/// This window's normal place, moved down and right by about a title bar,
+/// for a new window to open at.
+fn this_window_place() -> Option<crate::settings::WindowPlace> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, GetWindowPlacement, SM_CYCAPTION, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
+    };
+    let hwnd = btu_shell::main_window();
+    if hwnd == 0 {
+        return None;
+    }
+    let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    // SAFETY: `hwnd` is our window; `wp` is a valid WINDOWPLACEMENT with its length set.
+    if unsafe { GetWindowPlacement(hwnd as _, &mut wp) } == 0 {
+        return None;
+    }
+    // SAFETY: plain call.
+    let step = unsafe { GetSystemMetrics(SM_CYCAPTION) }.max(23) + 9;
+    let r = wp.rcNormalPosition;
+    Some(crate::settings::WindowPlace {
+        x: r.left + step,
+        y: r.top + step,
+        width: (r.right - r.left).max(0) as u32,
+        height: (r.bottom - r.top).max(0) as u32,
+        maximized: wp.showCmd == SW_SHOWMAXIMIZED as u32,
+    })
+}
+
+/// `--at x,y,width,height,maximized` as given to `btu window`.
+pub fn parse_place(s: &str) -> Option<crate::settings::WindowPlace> {
+    let v: Vec<&str> = s.split(',').map(str::trim).collect();
+    let [x, y, w, h, m] = v.as_slice() else { return None };
+    Some(crate::settings::WindowPlace {
+        x: x.parse().ok()?,
+        y: y.parse().ok()?,
+        width: w.parse().ok()?,
+        height: h.parse().ok()?,
+        maximized: *m == "1",
+    })
+}
+
 /// The recovery window (`btu recovery`, what the recovery ISO starts):
 /// full screen, Restore and Drives only.
 pub fn run_recovery(store: Store, api: bool) -> Result<(), String> {
@@ -280,6 +374,9 @@ pub struct App {
     session_saved: Instant,
     /// `btu open` requests from other copies of the program (None: Home).
     opens: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    /// Another window (`btu window`): it neither reopens nor saves the
+    /// main window's tabs.
+    extra: bool,
 }
 
 /// How expensive drawing is, for the control API.
@@ -315,6 +412,10 @@ impl Perf {
 
 impl App {
     fn new(store: Store, ctx: &egui::Context, api: bool, recovery: bool) -> App {
+        App::new_window(store, ctx, api, recovery, false)
+    }
+
+    fn new_window(store: Store, ctx: &egui::Context, api: bool, recovery: bool, extra: bool) -> App {
         ctx.set_pixels_per_point(ctx.pixels_per_point().max(1.0));
         style::install(ctx);
         if recovery {
@@ -382,6 +483,7 @@ impl App {
             tree_del: None,
             session_saved: Instant::now(),
             opens: None,
+            extra,
         };
         app.reload();
         sizes::init(&app.store.dir(), ctx);
@@ -396,7 +498,7 @@ impl App {
             if app.settings.seed_pins(chrome::standard_folders()) {
                 app.save_settings();
             }
-            if let Some(s) = app.settings.session.clone() {
+            if !extra && let Some(s) = app.settings.session.clone() {
                 chrome::restore_session(&mut app, &s);
             }
             chrome::restore_layout(&mut app);
@@ -470,10 +572,13 @@ impl App {
         s.pins = self.settings.pins.clone();
         s.pins_set = self.settings.pins_set;
         s.explorer = self.settings.explorer;
-        s.session = self.settings.session.clone();
+        // Another window leaves the main window's tabs and layout as saved.
+        if !self.extra {
+            s.session = self.settings.session.clone();
+            s.layout = self.settings.layout.clone();
+        }
         s.light = self.settings.light;
         s.folders = self.settings.folders.clone();
-        s.layout = self.settings.layout.clone();
         s.history = self.settings.history;
         s.drive_colors = self.settings.drive_colors.clone();
         s.tab_drive = self.settings.tab_drive;
@@ -899,7 +1004,10 @@ impl App {
     fn on_exit(&mut self) {
         if !self.recovery {
             self.save_session(true);
-            self.icons.save();
+            // One icon cache, written by the main window.
+            if !self.extra {
+                self.icons.save();
+            }
         }
         if let Some((stop, _)) = &self.agent {
             stop.store(true, Ordering::Relaxed);
@@ -1024,7 +1132,7 @@ impl App {
     /// Save the open tabs and panes when they changed, at most once a
     /// second unless `now` (the window is closing).
     fn save_session(&mut self, now: bool) {
-        if !now && self.session_saved.elapsed() < Duration::from_secs(1) {
+        if self.extra || !now && self.session_saved.elapsed() < Duration::from_secs(1) {
             return;
         }
         let s = chrome::session(self);
@@ -1550,5 +1658,17 @@ fn bring_to_front() {
             ShowWindow(h, SW_RESTORE);
         }
         SetForegroundWindow(h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn window_place_round_trips() {
+        let p = super::parse_place("-8,40,1600,960,1").expect("parsed");
+        assert_eq!((p.x, p.y, p.width, p.height, p.maximized), (-8, 40, 1600, 960, true));
+        assert!(!super::parse_place("1,2,3,4,0").unwrap().maximized);
+        assert!(super::parse_place("1,2,3").is_none());
+        assert!(super::parse_place("a,2,3,4,0").is_none());
     }
 }

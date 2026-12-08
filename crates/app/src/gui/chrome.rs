@@ -215,6 +215,29 @@ pub fn session(app: &App) -> Session {
     Session { tabs, current: app.cur }
 }
 
+/// A new window (`btu window`): one tab, on `place` (a folder or
+/// `page:<name>`; Home when none or gone).
+pub fn open_only(app: &mut App, place: Option<&str>) {
+    let p = place.map_or(Place::Page(Tab::Home), place_from);
+    app.tabs = vec![BTab::new(p)];
+    app.cur = 0;
+    app.tab = app.pane().page;
+}
+
+/// What tab `i` shows now, as a new window takes it (`place_from`).
+fn tab_place(app: &App, i: usize) -> String {
+    let t = &app.tabs[i];
+    let page = if i == app.cur { app.tab } else { t.panes[t.active].page };
+    place_text(&if page == Tab::Files { Place::Folder(t.panes[t.active].ex.dir.clone()) } else { Place::Page(page) })
+}
+
+/// Open `place` (a folder or `page:<name>`) in a window of its own.
+pub fn new_window(app: &mut App, place: &str) {
+    if let Err(e) = super::open_window(&app.store, place) {
+        app.toast(e, false);
+    }
+}
+
 /// Reopen saved tabs and panes in place of the starting Home tab.
 pub fn restore_session(app: &mut App, s: &Session) {
     let tabs: Vec<BTab> = s
@@ -603,6 +626,7 @@ fn drive_of(dir: &str) -> Option<String> {
 /// What a tab's right-click menu asked for.
 enum TabCmd {
     Duplicate(usize),
+    NewWindow(usize),
     Close(usize),
     CloseOthers(usize),
     CloseRight(usize),
@@ -699,6 +723,11 @@ pub fn keys(app: &mut App, ctx: &egui::Context) {
         let egui::Event::Key { key, pressed: true, modifiers: m, .. } = e else { continue };
         match key {
             Key::T if m.command => new(app, Place::Page(Tab::Home), false),
+            // A new window on what this one shows, as in Explorer.
+            Key::N if m.command && !m.shift && !m.alt => {
+                let p = tab_place(app, app.cur);
+                new_window(app, &p);
+            }
             Key::W if m.command && m.shift => close_pane(app),
             Key::W if m.command => close(app, app.cur),
             Key::Equals | Key::Plus if m.alt && m.shift => {
@@ -847,6 +876,7 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
                             item(ui, icon::PIN, "Pin tab", TabCmd::Pin(i, true));
                         }
                         item(ui, icon::COPY, "Duplicate tab", TabCmd::Duplicate(i));
+                        item(ui, icon::NEW_WINDOW, "Open in new window", TabCmd::NewWindow(i));
                         ui.separator();
                         item(ui, icon::CLOSE, "Close tab", TabCmd::Close(i));
                         item(ui, icon::CLOSE, "Close other tabs", TabCmd::CloseOthers(i));
@@ -907,6 +937,10 @@ fn tab_cmd(app: &mut App, c: TabCmd) {
             let page = if i == app.cur { app.tab } else { app.tabs[i].panes[app.tabs[i].active].page };
             let (title, _, _) = tab_label(&app.tabs[i], page, app.settings.tab_drive);
             app.tab_rename = Some((i, title));
+        }
+        TabCmd::NewWindow(i) => {
+            let p = tab_place(app, i);
+            new_window(app, &p);
         }
         TabCmd::Duplicate(i) => {
             let page = if i == app.cur { app.tab } else { app.tabs[i].panes[app.tabs[i].active].page };
@@ -1507,6 +1541,7 @@ fn folder_menu(r: &egui::Response, path: &str, pin: Option<bool>, deletable: boo
         ui.set_min_width(190.0);
         let p = || path.to_string();
         explorer::menu_item(ui, &mut acts, icon::ADD, "Open in new tab", explorer::Act::NewTab(p()));
+        explorer::menu_item(ui, &mut acts, icon::NEW_WINDOW, "Open in new window", explorer::Act::NewWindow(p()));
         explorer::menu_item(ui, &mut acts, icon::SPLIT, "Open in other pane", explorer::Act::OtherPane(p()));
         match pin {
             Some(true) => explorer::menu_item(ui, &mut acts, icon::UNPIN, "Unpin from sidebar", explorer::Act::Unpin(p())),

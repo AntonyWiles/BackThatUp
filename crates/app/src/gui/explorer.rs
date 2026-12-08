@@ -783,6 +783,8 @@ fn drive_label(root: &str) -> String {
 pub enum Act {
     Open(Vec<String>),
     NewTab(String),
+    /// Open a folder in a window of its own.
+    NewWindow(String),
     OpenWith(String),
     Clip(Vec<String>, bool),
     Paste(String),
@@ -1000,6 +1002,10 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
         }
         Act::NewTab(d) => {
             chrome::open_folder(app, &d, true);
+            Ok(None)
+        }
+        Act::NewWindow(d) => {
+            super::open_window(&app.store, &d)?;
             Ok(None)
         }
         Act::OpenWith(p) => {
@@ -2161,6 +2167,7 @@ fn item_menu(r: &egui::Response, e: &Entry, sel: Vec<String>, dir: &str, pins: &
         }
         if e.dir {
             menu_item(ui, acts, icon::ADD, "Open in new tab", Act::NewTab(e.path.clone()));
+            menu_item(ui, acts, icon::NEW_WINDOW, "Open in new window", Act::NewWindow(e.path.clone()));
             menu_item(ui, acts, icon::SPLIT, "Open in other pane", Act::OtherPane(e.path.clone()));
         } else {
             menu_item(ui, acts, icon::OPEN_WITH, "Open with...", Act::OpenWith(e.path.clone()));
