@@ -10,6 +10,11 @@
 //! Update ([`MirrorOpts::delete_extra`] off) is the same without step 1:
 //! new and changed files are copied, and nothing is ever deleted from the
 //! destination, so files removed from the source stay there.
+//!
+//! The job's [`Decisions`] can change what happens in each case: files only
+//! in the source left out, files only in the destination kept or copied
+//! back, a changed file copied only when the source's is newer (or the newer
+//! one copied either way), empty folders left out or kept.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{read_json, write_json};
 use crate::fsutil;
+use crate::options::{Compare, CopyOpts, Counts, Decisions, Differ, EmptySource, OnlyDest, OnlySource};
 
 #[derive(Debug, Default, Clone)]
 pub struct Stats {
@@ -32,6 +38,18 @@ pub struct Stats {
     pub excluded: u64,
     /// Copies read back and compared with the source (`check_copies`).
     pub checked: u64,
+    /// Files only the source had, and only the destination had.
+    pub only_source: u64,
+    pub only_dest: u64,
+    /// Of the files both had that differed: by modified time only, and by
+    /// size.
+    pub by_date: u64,
+    pub by_size: u64,
+    /// Files left as they were because of the job's decisions.
+    pub skipped: u64,
+    /// Files copied from the destination to the source (decisions: copy
+    /// back, or the newer one wins).
+    pub copied_back: u64,
     pub errors: Vec<String>,
     /// Where replaced and deleted files went, if anything was kept.
     pub trash: Option<PathBuf>,
@@ -39,20 +57,39 @@ pub struct Stats {
 
 impl Stats {
     pub fn summary(&self) -> String {
+        let mut extra = String::new();
+        if self.copied_back > 0 {
+            extra.push_str(&format!(", {} copied back to the source", self.copied_back));
+        }
+        if self.skipped > 0 {
+            extra.push_str(&format!(", {} left as they were", self.skipped));
+        }
+        if self.checked > 0 {
+            extra.push_str(&format!(", {} copies checked", self.checked));
+        }
         format!(
-            "{} copied, {} updated, {} deleted, {} unchanged, {} written, {} errors{}",
+            "{} copied, {} updated, {} deleted, {} unchanged, {} written, {} errors{extra}",
             self.copied,
             self.updated,
             self.deleted,
             self.unchanged,
             btu_scan::human_bytes(self.bytes_copied),
             self.errors.len(),
-            if self.checked > 0 {
-                format!(", {} copies checked", self.checked)
-            } else {
-                String::new()
-            }
         )
+    }
+
+    /// For the run history.
+    pub fn counts(&self) -> Counts {
+        Counts {
+            changed: self.copied + self.updated + self.deleted + self.copied_back,
+            unchanged: self.unchanged,
+            by_date: self.by_date,
+            by_size: self.by_size,
+            only_source: self.only_source,
+            only_dest: self.only_dest,
+            deleted: self.deleted,
+            bytes: self.bytes_copied,
+        }
     }
 }
 
@@ -87,13 +124,20 @@ pub struct MirrorOpts {
     /// Move replaced and deleted files into `.btu-deleted\<time>\`
     /// instead of removing them.
     pub keep_deleted: bool,
-    /// Delete what the source doesn't have (mirror). Off: only add new and
-    /// changed files, never delete (update).
+    /// A mirror (deletes what the source doesn't have, unless `decisions`
+    /// say otherwise). Off: an update, which only adds new and changed
+    /// files.
     pub delete_extra: bool,
     /// Re-read each copied file and compare it with the source.
     pub check_copies: bool,
     /// Count what would change; change nothing.
     pub dry_run: bool,
+    /// What happens in each case.
+    pub decisions: Decisions,
+    /// How files are told apart.
+    pub compare: Compare,
+    /// How files are copied and deleted.
+    pub copy: CopyOpts,
 }
 
 impl Default for MirrorOpts {
@@ -103,6 +147,9 @@ impl Default for MirrorOpts {
             delete_extra: true,
             check_copies: false,
             dry_run: false,
+            decisions: Decisions::default(),
+            compare: Compare::default(),
+            copy: CopyOpts::default(),
         }
     }
 }
@@ -123,6 +170,15 @@ pub fn mirror(
     mirror_with(src, dst, ignore, &opts, progress)
 }
 
+/// Does anything under the folder `key` (lowercased) hold a file?
+fn has_files(tree: &fsutil::Tree, key: &str) -> bool {
+    let prefix = format!("{key}/");
+    tree.entries
+        .range(prefix.clone()..)
+        .take_while(|(k, _)| k.starts_with(&prefix))
+        .any(|(_, (_, m))| !m.dir)
+}
+
 /// Mirror (or, with `delete_extra` off, update) `src` into `dst`.
 pub fn mirror_with(
     src: &Path,
@@ -136,7 +192,12 @@ pub fn mirror_with(
         delete_extra,
         check_copies,
         dry_run,
+        decisions,
+        compare,
+        copy: copy_opts,
     } = *opts;
+    let del_files = decisions.deletes_extra(delete_extra);
+    let del_dirs = decisions.deletes_empty_dirs(delete_extra);
     fsutil::check_pair(src, dst)?;
     let started = fsutil::now_ns();
     // Source files modified from here on are compared byte for byte rather
@@ -165,20 +226,32 @@ pub fn mirror_with(
     st.errors.extend(to.errors.iter().cloned());
     let trash = trash_dir(dst);
 
-    // 1. Remove what shouldn't be there: not in the source, or a file where
+    // 1. What only the destination has: not in the source, or a file where
     //    the source has a folder (and the reverse).
     let mut dead_dirs = Vec::new();
     for (key, (rel, meta)) in &to.entries {
-        let keep = !delete_extra
-            || from
-                .entries
-                .get(key)
-                .is_some_and(|(_, m)| m.dir == meta.dir);
-        if keep {
+        let in_source = from.entries.get(key);
+        if in_source.is_some_and(|(_, m)| m.dir == meta.dir) {
             continue;
         }
         if meta.dir {
-            dead_dirs.push(rel.clone());
+            if del_dirs || (del_files && in_source.is_some()) {
+                dead_dirs.push(rel.clone());
+            }
+            continue;
+        }
+        if in_source.is_none() {
+            st.only_dest += 1;
+        }
+        if !del_files {
+            if in_source.is_none() && decisions.only_dest == OnlyDest::CopyBack {
+                progress(&st, rel);
+                st.copied_back += 1;
+                st.bytes_copied += meta.size;
+                if !dry_run && let Err(e) = copy(dst, src, rel, rel, false, &copy_opts, &mut st) {
+                    st.errors.push(e);
+                }
+            }
             continue;
         }
         progress(&st, rel);
@@ -189,9 +262,9 @@ pub fn mirror_with(
         let path = fsutil::join(dst, rel);
         let r = if keep_deleted {
             st.trash = Some(trash.clone());
-            fsutil::move_to(&path, &trash, rel)
+            fsutil::move_to_with(&path, &trash, rel, &copy_opts)
         } else {
-            fsutil::remove_file(&path)
+            fsutil::remove_file_with(&path, &copy_opts)
         };
         if let Err(e) = r {
             st.errors.push(e);
@@ -204,12 +277,12 @@ pub fn mirror_with(
     // 2. Folders first (sorted, so parents come before children), then files.
     for (key, (rel, meta)) in &from.entries {
         let existing = to.entries.get(key).filter(|(_, m)| m.dir == meta.dir);
-        if !delete_extra
+        if !del_files
             && let Some((dst_rel, m)) = to.entries.get(key)
             && m.dir != meta.dir
         {
-            // Update never deletes, so a file can't replace a folder (or
-            // the reverse).
+            // Nothing is deleted, so a file can't replace a folder (or the
+            // reverse).
             st.errors.push(format!(
                 "{dst_rel}: a {} in the destination where the source has a {}; left as it is",
                 if m.dir { "folder" } else { "file" },
@@ -219,6 +292,9 @@ pub fn mirror_with(
         }
         if meta.dir {
             if existing.is_none() {
+                if decisions.empty_source == EmptySource::Skip && !has_files(&from, key) {
+                    continue;
+                }
                 st.dirs_created += 1;
                 if !dry_run && let Err(e) = fs::create_dir_all(fsutil::join(dst, rel)) {
                     st.errors.push(format!("{rel}: {e}"));
@@ -227,49 +303,81 @@ pub fn mirror_with(
             continue;
         }
         match existing {
-            Some((dst_rel, m))
-                if m.same(meta)
-                    && (meta.settled(racy_from)
-                        || fsutil::same_content(
-                            &fsutil::join(src, rel),
-                            &fsutil::join(dst, dst_rel),
-                        )) =>
-            {
-                st.unchanged += 1;
-                if dst_rel != rel {
-                    // Same file, different capitalisation: follow the source.
-                    st.renamed += 1;
-                    if !dry_run
-                        && let Err(e) =
-                            fs::rename(fsutil::join(dst, dst_rel), fsutil::join(dst, rel))
-                    {
-                        st.errors.push(format!("{rel}: {e}"));
+            Some((dst_rel, m)) => {
+                let same = if compare.content {
+                    m.size == meta.size
+                        && fsutil::same_content(&fsutil::join(src, rel), &fsutil::join(dst, dst_rel))
+                } else {
+                    m.same_with(meta, &compare)
+                        && (meta.settled(racy_from)
+                            || fsutil::same_content(&fsutil::join(src, rel), &fsutil::join(dst, dst_rel)))
+                };
+                if same {
+                    st.unchanged += 1;
+                    if dst_rel != rel {
+                        // Same file, different capitalisation: follow the source.
+                        st.renamed += 1;
+                        if !dry_run
+                            && let Err(e) = fs::rename(fsutil::join(dst, dst_rel), fsutil::join(dst, rel))
+                        {
+                            st.errors.push(format!("{rel}: {e}"));
+                        }
                     }
+                    continue;
                 }
-            }
-            Some((dst_rel, _)) => {
+                if m.size != meta.size {
+                    st.by_size += 1;
+                } else {
+                    st.by_date += 1;
+                }
+                let src_newer = meta.mtime_ns > m.mtime_ns && !compare.same_time(meta.mtime_ns, m.mtime_ns);
+                let dst_newer = m.mtime_ns > meta.mtime_ns && !compare.same_time(meta.mtime_ns, m.mtime_ns);
+                let action = match decisions.differ {
+                    Differ::Replace => 1,
+                    Differ::IfNewer if src_newer => 1,
+                    Differ::Newer if src_newer => 1,
+                    Differ::Newer if dst_newer => -1,
+                    _ => 0,
+                };
+                if action == 0 {
+                    st.skipped += 1;
+                    continue;
+                }
                 progress(&st, rel);
+                if action < 0 {
+                    st.copied_back += 1;
+                    st.bytes_copied += m.size;
+                    if !dry_run && let Err(e) = copy(dst, src, dst_rel, rel, false, &copy_opts, &mut st) {
+                        st.errors.push(e);
+                    }
+                    continue;
+                }
                 st.updated += 1;
                 st.bytes_copied += meta.size;
                 if !dry_run {
                     let target = fsutil::join(dst, dst_rel);
                     if keep_deleted {
                         st.trash = Some(trash.clone());
-                        if let Err(e) = fsutil::move_to(&target, &trash, dst_rel) {
+                        if let Err(e) = fsutil::move_to_with(&target, &trash, dst_rel, &copy_opts) {
                             st.errors.push(e);
                             continue;
                         }
                     }
-                    if let Err(e) = copy(src, dst, rel, dst_rel, check_copies, &mut st) {
+                    if let Err(e) = copy(src, dst, rel, dst_rel, check_copies, &copy_opts, &mut st) {
                         st.errors.push(e);
                     }
                 }
             }
             None => {
+                st.only_source += 1;
+                if decisions.only_source == OnlySource::Skip {
+                    st.skipped += 1;
+                    continue;
+                }
                 progress(&st, rel);
                 st.copied += 1;
                 st.bytes_copied += meta.size;
-                if !dry_run && let Err(e) = copy(src, dst, rel, rel, check_copies, &mut st) {
+                if !dry_run && let Err(e) = copy(src, dst, rel, rel, check_copies, &copy_opts, &mut st) {
                     st.errors.push(e);
                 }
             }
@@ -294,11 +402,12 @@ fn copy(
     rel: &str,
     dst_rel: &str,
     check: bool,
+    o: &CopyOpts,
     st: &mut Stats,
 ) -> Result<(), String> {
     let from = fsutil::join(src, rel);
     let mut to = fsutil::join(dst, dst_rel);
-    fsutil::copy_file(&from, &to)?;
+    fsutil::copy_file_with(&from, &to, o)?;
     // Renamed in the source by case only and changed: follow the new name.
     if dst_rel != rel {
         let renamed = fsutil::join(dst, rel);

@@ -126,6 +126,15 @@ pub fn inspect(job: &Job) -> Inspect {
         at: runner::now(),
         ..Default::default()
     };
+    // A drive named by serial number or label: the one that has it now.
+    let job = &match job.resolved() {
+        Ok(j) => j,
+        Err(e) => {
+            r.problem = Some(e);
+            r.took_ms = started.elapsed().as_millis() as u64;
+            return r;
+        }
+    };
     let dest = Path::new(&job.destination);
     r.space = btu_scan::drives::space(&job.destination);
     r.reachable = r.space.is_some() || dest.exists();
@@ -472,6 +481,7 @@ pub fn check(
     progress: &mut dyn FnMut(String),
 ) -> Result<String, String> {
     let kind = if full { CheckKind::Full } else { CheckKind::Quick };
+    let job = &job.resolved()?;
     let dest = Path::new(&job.destination);
     let outcome: Result<String, String> = match job.kind {
         Kind::Partition => (|| {
@@ -577,6 +587,7 @@ pub fn delete(job: &Job, ids: &[String]) -> Result<String, String> {
     if ids.is_empty() {
         return Err("nothing chosen".into());
     }
+    let job = &job.resolved()?;
     let n = ids.len();
     let words = |n: usize| if n == 1 { "version" } else { "versions" };
     match job.kind {
@@ -651,6 +662,7 @@ pub fn delete(job: &Job, ids: &[String]) -> Result<String, String> {
 /// Give back the space deleted versions left: rewrite a partition backup
 /// file without it, or prune a repository.
 pub fn reclaim(job: &Job, progress: &mut dyn FnMut(String)) -> Result<String, String> {
+    let job = &job.resolved()?;
     match job.kind {
         Kind::Partition => {
             let mut a = job.open_for_backup().map_err(|e| e.to_string())?;

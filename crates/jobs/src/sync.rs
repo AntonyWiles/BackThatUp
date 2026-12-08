@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{Conflict, read_json, write_json};
 use crate::fsutil::{self, Meta, Tree};
 use crate::mirror::trash_dir;
+use crate::options::{Compare, CopyOpts, Counts, Decisions, EmptySource, SyncDeleted};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Saved {
@@ -50,14 +51,37 @@ pub struct Stats {
     pub unchanged: u64,
     pub bytes_copied: u64,
     pub first_sync: bool,
+    /// Files only A had, and only B had (before this run copied them).
+    pub only_a: u64,
+    pub only_b: u64,
+    /// Of the files both had that differed: by modified time only, and by
+    /// size.
+    pub by_date: u64,
+    pub by_size: u64,
+    /// Files deleted on one side and copied back to it (decisions: restore).
+    pub restored: u64,
+    /// Files changed on both sides and left as they were (conflicts: skip).
+    pub left: Vec<String>,
     pub errors: Vec<String>,
 }
 
 impl Stats {
     pub fn summary(&self) -> String {
+        let mut extra = String::new();
+        if self.restored > 0 {
+            extra.push_str(&format!(", {} deleted files restored", self.restored));
+        }
+        if !self.left.is_empty() {
+            extra.push_str(&format!(
+                ", {} changed on both sides and left as they were: {}{}",
+                self.left.len(),
+                self.left.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+                if self.left.len() > 3 { format!(" and {} more", self.left.len() - 3) } else { String::new() }
+            ));
+        }
         format!(
             "{} copied A->B, {} copied B->A, {} deleted in A, {} deleted in B, {} conflicts, \
-             {} unchanged, {} errors{}",
+             {} unchanged, {} errors{}{extra}",
             self.a_to_b,
             self.b_to_a,
             self.deleted_in_a,
@@ -67,6 +91,47 @@ impl Stats {
             self.errors.len(),
             if self.first_sync { " (first sync)" } else { "" }
         )
+    }
+
+    /// For the run history.
+    pub fn counts(&self) -> Counts {
+        let deleted = self.deleted_in_a + self.deleted_in_b;
+        Counts {
+            changed: self.a_to_b + self.b_to_a + deleted,
+            unchanged: self.unchanged,
+            by_date: self.by_date,
+            by_size: self.by_size,
+            only_source: self.only_a,
+            only_dest: self.only_b,
+            deleted,
+            bytes: self.bytes_copied,
+        }
+    }
+}
+
+/// How [`sync_opts`] works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncOpts {
+    /// Move replaced and deleted files into `.btu-deleted\<time>\` on
+    /// their side instead of removing them.
+    pub keep_deleted: bool,
+    /// A file changed on both sides.
+    pub conflict: Conflict,
+    /// Deleted files and empty folders.
+    pub decisions: Decisions,
+    pub compare: Compare,
+    pub copy: CopyOpts,
+}
+
+impl Default for SyncOpts {
+    fn default() -> Self {
+        SyncOpts {
+            keep_deleted: true,
+            conflict: Conflict::KeepBoth,
+            decisions: Decisions::default(),
+            compare: Compare::default(),
+            copy: CopyOpts::default(),
+        }
     }
 }
 
@@ -81,6 +146,7 @@ struct Ctx<'a> {
     b: &'a Path,
     keep_deleted: bool,
     conflict: Conflict,
+    copy: CopyOpts,
     trash_a: PathBuf,
     trash_b: PathBuf,
     st: Stats,
@@ -107,12 +173,12 @@ impl Ctx<'_> {
         let dst = fsutil::join(self.root(to), dst_rel.unwrap_or(rel));
         if dst.is_file()
             && self.keep_deleted
-            && let Err(e) = fsutil::move_to(&dst, self.trash(to), dst_rel.unwrap_or(rel))
+            && let Err(e) = fsutil::move_to_with(&dst, self.trash(to), dst_rel.unwrap_or(rel), &self.copy)
         {
             self.st.errors.push(e);
             return;
         }
-        match fsutil::copy_file(&src, &dst) {
+        match fsutil::copy_file_with(&src, &dst, &self.copy) {
             Ok(()) => {
                 if from == Side::A {
                     self.st.a_to_b += 1;
@@ -134,9 +200,9 @@ impl Ctx<'_> {
     fn delete(&mut self, side: Side, rel: &str) {
         let path = fsutil::join(self.root(side), rel);
         let r = if self.keep_deleted {
-            fsutil::move_to(&path, self.trash(side), rel)
+            fsutil::move_to_with(&path, self.trash(side), rel, &self.copy)
         } else {
-            fsutil::remove_file(&path)
+            fsutil::remove_file_with(&path, &self.copy)
         };
         match r {
             Ok(()) if side == Side::A => self.st.deleted_in_a += 1,
@@ -147,12 +213,22 @@ impl Ctx<'_> {
 
     /// Rename the losing side's file to a conflict name, then copy the
     /// winner over.
-    fn conflict(&mut self, winner: Side, a_rel: &str, b_rel: &str, size: u64) {
+    fn conflict(&mut self, newer: Side, a_rel: &str, b_rel: &str, sizes: (u64, u64)) {
         self.st.conflicts += 1;
+        let winner = match self.conflict {
+            Conflict::Source => Side::A,
+            Conflict::Dest => Side::B,
+            Conflict::Skip => {
+                self.st.left.push(a_rel.to_string());
+                return;
+            }
+            Conflict::KeepBoth | Conflict::Newer => newer,
+        };
+        let size = if winner == Side::A { sizes.0 } else { sizes.1 };
         let loser = if winner == Side::A { Side::B } else { Side::A };
         let loser_rel = if loser == Side::A { a_rel } else { b_rel };
         let winner_rel = if winner == Side::A { a_rel } else { b_rel };
-        if self.conflict == Conflict::Newer {
+        if self.conflict != Conflict::KeepBoth {
             // The older copy goes to the undo bin (or is overwritten).
             self.copy(winner, winner_rel, Some(loser_rel), size);
             return;
@@ -220,6 +296,30 @@ pub fn sync_with(
     state_file: &Path,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Stats, String> {
+    let o = SyncOpts { keep_deleted, conflict, ..Default::default() };
+    sync_opts(a, b, ignore, &o, state_file, progress)
+}
+
+/// Does anything under the folder `key` (lowercased) hold a file?
+fn has_files(tree: &Tree, key: &str) -> bool {
+    let prefix = format!("{key}/");
+    tree.entries
+        .range(prefix.clone()..)
+        .take_while(|(k, _)| k.starts_with(&prefix))
+        .any(|(_, (_, m))| !m.dir)
+}
+
+/// [`sync`] with every option.
+pub fn sync_opts(
+    a: &Path,
+    b: &Path,
+    ignore: &Ignore,
+    o: &SyncOpts,
+    state_file: &Path,
+    progress: &mut dyn FnMut(&str),
+) -> Result<Stats, String> {
+    let SyncOpts { keep_deleted, conflict, decisions, compare, copy } = *o;
+    let restore = decisions.sync_deleted == SyncDeleted::Restore;
     fsutil::check_pair(a, b)?;
     fsutil::check_pair(b, a)?;
     let started = fsutil::now_ns();
@@ -250,6 +350,7 @@ pub fn sync_with(
         b,
         keep_deleted,
         conflict,
+        copy,
         trash_a: trash_dir(a),
         trash_b: trash_dir(b),
         st: Stats {
@@ -278,7 +379,7 @@ pub fn sync_with(
             (Some((rel, c)), Some(w)) => {
                 if c.dir || w.dir {
                     c.dir != w.dir
-                } else if !c.same(&w) {
+                } else if !c.same_with(&w, &compare) {
                     true
                 } else {
                     // Size and time match; for a file that wasn't settled
@@ -310,7 +411,10 @@ pub fn sync_with(
                 // Same size and time on both sides means in step, unless a
                 // side is known to have changed since the last sync (a
                 // same-tick rewrite keeps the time the other side was given).
-                if ma.same(mb) && !(prev.is_some() && (a_changed || b_changed || split)) {
+                if !compare.content
+                    && ma.same_with(mb, &compare)
+                    && !(prev.is_some() && (a_changed || b_changed || split))
+                {
                     cx.st.unchanged += 1;
                     continue;
                 }
@@ -322,22 +426,33 @@ pub fn sync_with(
                     cx.st.unchanged += 1;
                     continue;
                 }
+                if ma.size != mb.size {
+                    cx.st.by_size += 1;
+                } else {
+                    cx.st.by_date += 1;
+                }
+                // Content compare: a side whose bytes changed counts as
+                // changed even when its size and time didn't.
+                let (a_changed, b_changed) = if compare.content && !a_changed && !b_changed && prev.is_some() {
+                    (true, true)
+                } else {
+                    (a_changed, b_changed)
+                };
+                let newer = if ma.mtime_ns >= mb.mtime_ns { Side::A } else { Side::B };
                 match (a_changed, b_changed) {
                     (true, false) => cx.copy(Side::A, ra, Some(rb), ma.size),
                     (false, true) => cx.copy(Side::B, rb, Some(ra), mb.size),
-                    _ => {
-                        // Both changed, or first sync: newer wins.
-                        if ma.mtime_ns >= mb.mtime_ns {
-                            cx.conflict(Side::A, ra, rb, ma.size);
-                        } else {
-                            cx.conflict(Side::B, ra, rb, mb.size);
-                        }
-                    }
+                    // Both changed, or first sync.
+                    _ => cx.conflict(newer, ra, rb, (ma.size, mb.size)),
                 }
             }
             (Some((ra, ma)), None) => {
                 progress(ra);
-                if !first && !a_changed && b_changed {
+                let deleted_in_b = !first && !a_changed && b_changed;
+                if !ma.dir && !deleted_in_b {
+                    cx.st.only_a += 1;
+                }
+                if deleted_in_b && !restore {
                     // Deleted in B, untouched in A: delete in A.
                     if ma.dir {
                         dirs_to_check.push((Side::A, ra.clone()));
@@ -345,26 +460,42 @@ pub fn sync_with(
                         cx.delete(Side::A, ra);
                     }
                 } else if ma.dir {
+                    if decisions.empty_source == EmptySource::Skip && !has_files(&ta, key) {
+                        continue;
+                    }
                     if let Err(e) = fs::create_dir_all(fsutil::join(b, ra)) {
                         cx.st.errors.push(format!("{ra}: {e}"));
                     }
                 } else {
+                    if deleted_in_b {
+                        cx.st.restored += 1;
+                    }
                     cx.copy(Side::A, ra, None, ma.size);
                 }
             }
             (None, Some((rb, mb))) => {
                 progress(rb);
-                if !first && !b_changed && a_changed {
+                let deleted_in_a = !first && !b_changed && a_changed;
+                if !mb.dir && !deleted_in_a {
+                    cx.st.only_b += 1;
+                }
+                if deleted_in_a && !restore {
                     if mb.dir {
                         dirs_to_check.push((Side::B, rb.clone()));
                     } else {
                         cx.delete(Side::B, rb);
                     }
                 } else if mb.dir {
+                    if decisions.empty_source == EmptySource::Skip && !has_files(&tb, key) {
+                        continue;
+                    }
                     if let Err(e) = fs::create_dir_all(fsutil::join(a, rb)) {
                         cx.st.errors.push(format!("{rb}: {e}"));
                     }
                 } else {
+                    if deleted_in_a {
+                        cx.st.restored += 1;
+                    }
                     cx.copy(Side::B, rb, None, mb.size);
                 }
             }

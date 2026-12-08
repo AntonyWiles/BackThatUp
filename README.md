@@ -61,6 +61,16 @@ The explorer plan is in `docs\plans\explorer\PLAN.md`.
 - **File watcher**: picks up changes as they happen (NTFS change journal +
   directory notifications) so backups are incremental and near-instant.
 - **Ignore rules**: folders, files, glob patterns, extensions, size limits.
+- **Drive by serial or label**: a destination such as `%SERIAL=1A2B-3C4D%\Backups`
+  or `%LABEL=Backup%\Backups` follows a USB drive when its drive letter changes.
+- **Decisions, compare and copy options** for mirror, update and sync jobs:
+  what to do with files only on one side or that differ, how files are
+  compared (size and time with tolerances, or content), and what copies keep
+  (attributes, created time, permissions), with retries for locked files.
+  One shared set of options can serve several jobs.
+- **Run history**: every run with its result, computer and user, both drives'
+  serial numbers and free space, and how many files changed, by date or by
+  size, or exist on one side only.
 - **Compression**: `none`, `fast`, `balanced` (default for new repositories),
   `max` (zstd levels 1, 3 and 19). Chunks are compressed and written on one
   thread per core while the next files are read.
@@ -455,6 +465,45 @@ btu skip add-rule node_modules/ .git/   remove-rule
 btu skip add-path C:\Users\me\Downloads remove-path
 btu skip max-size 4GiB                  max-size none to drop the limit
 ```
+
+Mirror, update and sync jobs can be told what to do in each case. A file
+only in the source is copied or skipped; a file only in the destination is
+deleted (a mirror), kept (an update), or copied back; a file both sides have
+that differs is replaced, replaced only when the source's is newer, won by
+the newer side, or skipped; empty folders are created or not, deleted or
+kept. Sync jobs pick a conflict rule (the newer wins and the other is kept
+renamed, the newer wins outright, the source or the destination always
+wins, or both are left alone) and whether a file deleted on one side is
+deleted on the other or copied back. Files are compared by size and
+modified time (with a tolerance in seconds, an hour's leeway for daylight
+saving, and 2 seconds for FAT/exFAT drives), or by their content. Copies can
+keep the original's attributes, created time and access list, and a locked
+file can be tried again a few times. These options can be the job's own or
+a shared set that several jobs use; deleting a set leaves its jobs with a
+copy of its options.
+
+```
+btu job add usb --kind mirror --source C:\Users\me\Documents --dest %LABEL=Backup%\Docs ^
+    --only-dest keep --differ ifnewer --compare-content --copy-created --retries 3
+btu job options usb                     show the job's options; add options to change them
+btu volume                              every drive's serial number and label
+btu options add careful --from usb      make a shared set from a job's options
+btu job options work --options careful  use it (--options none: the job's own again)
+btu job new-items docs C:\Users\me\Documents\Inbox --files off --folders off
+btu job know docs C:\Users\me\Documents\Inbox\new.txt
+btu history usb --last 10               the job's runs, newest first
+btu history usb --keep 20 | --clear
+```
+
+A folder can be set not to take new files or new folders: it keeps backing
+up what was there when the switch was turned off, and anything that turns
+up later is left out (shown as *New, not taken* until it is ticked). In the
+window the Files section of a mirror, update or sync job shows the source
+and the destination as one tree: items on one side only are highlighted,
+and a Show menu filters it to items on the left only, on the right only, on
+both sides, or missing. The Decisions section holds the options above and
+the History section the run table, with how many runs to keep (50 by
+default).
 
 What a job backs up is a set of ticked folders (its sources), minus the
 files and folders inside them that are unticked again (`skip`), minus file

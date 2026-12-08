@@ -69,6 +69,12 @@ fn relative(p: &str, root: &str) -> String {
         .to_string()
 }
 
+/// `p` relative to `root`, `/`-separated (empty for `root` itself), if it
+/// is inside it.
+pub fn rel_within(root: &str, p: &str) -> Option<String> {
+    within(p, root).then(|| relative(p, root).replace('\\', "/"))
+}
+
 impl Selection {
     pub fn new(sources: &[String], skip: &[String]) -> Selection {
         Selection {

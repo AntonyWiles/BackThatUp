@@ -31,6 +31,8 @@ pub enum Status {
     Unticked,
     /// Ticked, but a rule (type, pattern, size) leaves it out.
     Rule,
+    /// New in a folder that takes no new files or folders.
+    New,
     /// Not inside anything the job backs up.
     Outside,
 }
@@ -42,6 +44,7 @@ impl Status {
             Status::Partly => "Partly backed up",
             Status::Unticked => "Excluded",
             Status::Rule => "Left out by a rule",
+            Status::New => "New, not taken",
             Status::Outside => "Not backed up",
         }
     }
@@ -141,6 +144,83 @@ pub fn list(dir: &str) -> Result<Vec<Entry>, String> {
     Ok(out)
 }
 
+/// Where an item is, when the pane compares the source with the
+/// destination (mirror, update and sync jobs).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    /// No comparing: just the source.
+    Source,
+    /// On both sides; whether they differ (size or modified time).
+    Both(bool),
+    OnlyLeft,
+    OnlyRight,
+    /// Named by the job (left out by hand) but on neither side.
+    Missing,
+}
+
+impl Side {
+    pub fn word(self) -> &'static str {
+        match self {
+            Side::Source => "",
+            Side::Both(false) => "On both",
+            Side::Both(true) => "On both, different",
+            Side::OnlyLeft => "Only in the source",
+            Side::OnlyRight => "Only in the destination",
+            Side::Missing => "On neither side",
+        }
+    }
+
+    fn one_side(self) -> bool {
+        matches!(self, Side::OnlyLeft | Side::OnlyRight | Side::Missing)
+    }
+}
+
+/// What the pane shows when it compares both sides.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Filters {
+    pub files: bool,
+    pub only_left: bool,
+    pub only_right: bool,
+    pub both: bool,
+    pub missing: bool,
+}
+
+impl Default for Filters {
+    fn default() -> Self {
+        Filters { files: true, only_left: true, only_right: true, both: true, missing: true }
+    }
+}
+
+impl Filters {
+    fn shows(&self, e: &Entry, side: Side) -> bool {
+        (self.files || e.dir)
+            && match side {
+                Side::Source => true,
+                Side::Both(_) => self.both,
+                Side::OnlyLeft => self.only_left,
+                Side::OnlyRight => self.only_right,
+                Side::Missing => self.missing,
+            }
+    }
+}
+
+/// A change to a folder's "include new files / new folders" switches:
+/// the folder, new files taken, new folders taken.
+pub struct NewAct(pub String, pub bool, pub bool);
+
+/// What the editor tells the pane each frame.
+pub struct Ctx<'a> {
+    /// Whether an item is backed up.
+    pub status: &'a dyn Fn(&str, bool, u64) -> Status,
+    /// For a folder: whether new files and new folders are taken there, and
+    /// whether that is its own rule (else: from a folder above). None: the
+    /// job can't have such rules.
+    pub new_state: Option<&'a dyn Fn(&str) -> (bool, bool, bool)>,
+    /// Paths the job names (its sources and what it leaves out), shown when
+    /// they are on neither side.
+    pub named: &'a [String],
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sort {
     Name,
@@ -167,6 +247,12 @@ pub struct Details {
     pub only_backed_up: bool,
     pub filter: String,
     listing: Option<(String, Result<Vec<Entry>, String>, Instant)>,
+    /// Mirror, update and sync: (source folder, destination folder), to
+    /// show both sides. Set by the editor each frame.
+    pub compare: Option<(String, String)>,
+    pub filters: Filters,
+    /// The matching folder on the destination, as last read.
+    other: Option<(String, Result<Vec<Entry>, String>, Instant)>,
 }
 
 impl Default for Details {
@@ -181,6 +267,9 @@ impl Default for Details {
             only_backed_up: false,
             filter: String::new(),
             listing: None,
+            compare: None,
+            filters: Filters::default(),
+            other: None,
         }
     }
 }
@@ -191,68 +280,141 @@ fn shown_size(e: &Entry) -> Option<u64> {
 }
 
 /// Folders first, then by the chosen column.
+#[cfg(test)]
 pub fn sort(v: &mut [Entry], by: Sort, descending: bool) {
-    v.sort_by(|a, b| {
-        let o = match by {
-            Sort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            Sort::Size => shown_size(a).cmp(&shown_size(b)),
-            Sort::Type => a.type_name().cmp(&b.type_name()),
-            Sort::Modified => a.modified.cmp(&b.modified),
-        };
-        let o = if descending { o.reverse() } else { o };
-        b.dir.cmp(&a.dir).then(o)
-    });
+    v.sort_by(|a, b| order(a, b, by, descending));
+}
+
+fn order(a: &Entry, b: &Entry, by: Sort, descending: bool) -> std::cmp::Ordering {
+    let o = match by {
+        Sort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        Sort::Size => shown_size(a).cmp(&shown_size(b)),
+        Sort::Type => a.type_name().cmp(&b.type_name()),
+        Sort::Modified => a.modified.cmp(&b.modified),
+    };
+    let o = if descending { o.reverse() } else { o };
+    b.dir.cmp(&a.dir).then(o)
 }
 
 impl Details {
     pub fn refresh(&mut self) {
         self.listing = None;
+        self.other = None;
     }
 
-    /// The entries shown, filtered and sorted, with their status.
-    pub fn entries(&mut self, status: &dyn Fn(&str, bool, u64) -> Status) -> Vec<(Entry, Status)> {
+    /// The folder on the destination that matches the one shown, when
+    /// both sides are compared.
+    pub fn other_folder(&self) -> Option<String> {
+        let folder = self.folder.as_ref()?;
+        let (src, dst) = self.compare.as_ref()?;
+        let rel = btu_jobs::selection::rel_within(src, folder)?;
+        let mut p = std::path::PathBuf::from(dst);
+        for part in rel.split('/').filter(|x| !x.is_empty()) {
+            p.push(part);
+        }
+        Some(norm(&p.to_string_lossy()))
+    }
+
+    /// The entries shown, filtered and sorted, with their status and side.
+    pub fn entries(&mut self, ctx: &Ctx) -> Vec<(Entry, Status, Side)> {
         let Some(folder) = self.folder.clone() else {
             return Vec::new();
         };
-        let stale = match &self.listing {
-            Some((f, _, at)) => *f != folder || at.elapsed() > Duration::from_secs(5),
-            None => true,
+        let fresh = |l: &Option<(String, Result<Vec<Entry>, String>, Instant)>, f: &str| match l {
+            Some((p, _, at)) => p == f && at.elapsed() <= Duration::from_secs(5),
+            None => false,
         };
-        if stale {
+        if !fresh(&self.listing, &folder) {
             self.listing = Some((folder.clone(), list(&folder), Instant::now()));
         }
-        let Some((_, Ok(all), _)) = &self.listing else {
-            return Vec::new();
+        let other = self.other_folder();
+        if let Some(o) = &other
+            && !fresh(&self.other, o)
+        {
+            self.other = Some((o.clone(), list(o), Instant::now()));
+        }
+        let left: &[Entry] = match &self.listing {
+            Some((_, Ok(all), _)) => all,
+            _ if other.is_some() => &[],
+            _ => return Vec::new(),
         };
+        let right: Option<&[Entry]> = match (&other, &self.other) {
+            (Some(_), Some((_, Ok(r), _))) => Some(r),
+            (Some(_), _) => Some(&[]),
+            _ => None,
+        };
+        let mut v: Vec<(Entry, Side)> = Vec::new();
+        match right {
+            None => v.extend(left.iter().cloned().map(|e| (e, Side::Source))),
+            Some(right) => {
+                for e in left {
+                    let side = match right.iter().find(|r| r.name.eq_ignore_ascii_case(&e.name)) {
+                        Some(r) => Side::Both(
+                            !e.dir && (r.size != e.size || r.modified.abs_diff(e.modified) > 2),
+                        ),
+                        None => Side::OnlyLeft,
+                    };
+                    v.push((e.clone(), side));
+                }
+                for r in right {
+                    if !left.iter().any(|e| e.name.eq_ignore_ascii_case(&r.name)) {
+                        // Shown at the path it would have in the source.
+                        let full = norm(&Path::new(&folder).join(&r.name).to_string_lossy());
+                        v.push((Entry { full, ..r.clone() }, Side::OnlyRight));
+                    }
+                }
+                for n in ctx.named {
+                    let p = Path::new(n);
+                    let here = p.parent().is_some_and(|d| norm(&d.to_string_lossy()).eq_ignore_ascii_case(&folder));
+                    let name = p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+                    if here && !name.is_empty() && !v.iter().any(|(e, _)| e.name.eq_ignore_ascii_case(&name)) {
+                        let e = Entry {
+                            name,
+                            full: norm(n),
+                            dir: false,
+                            size: 0,
+                            modified: 0,
+                            created: 0,
+                            accessed: 0,
+                            attrs: 0,
+                        };
+                        v.push((e, Side::Missing));
+                    }
+                }
+            }
+        }
         let f = self.filter.trim().to_lowercase();
-        let mut v: Vec<Entry> = all
-            .iter()
-            .filter(|e| self.show_hidden || e.attrs & (HIDDEN | SYSTEM) == 0)
-            .filter(|e| f.is_empty() || e.name.to_lowercase().contains(&f))
-            .cloned()
+        let mut v: Vec<(Entry, Side)> = v
+            .into_iter()
+            .filter(|(e, _)| self.show_hidden || e.attrs & (HIDDEN | SYSTEM) == 0)
+            .filter(|(e, _)| f.is_empty() || e.name.to_lowercase().contains(&f))
+            .filter(|(e, side)| self.filters.shows(e, *side))
             .collect();
-        sort(&mut v, self.sort, self.descending);
+        let (by, desc) = (self.sort, self.descending);
+        v.sort_by(|a, b| order(&a.0, &b.0, by, desc));
         v.into_iter()
-            .map(|e| {
-                let s = status(&e.full, e.dir, e.size);
-                (e, s)
+            .map(|(e, side)| {
+                let s = if matches!(side, Side::OnlyRight | Side::Missing) {
+                    Status::Outside
+                } else {
+                    (ctx.status)(&e.full, e.dir, e.size)
+                };
+                (e, s, side)
             })
-            .filter(|(_, s)| !self.only_backed_up || matches!(s, Status::In | Status::Partly))
+            .filter(|(_, s, _)| !self.only_backed_up || matches!(s, Status::In | Status::Partly))
             .collect()
     }
 
-    /// Draw the pane. Returns tick changes, and a folder to open in the tree.
-    pub fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        status: &dyn Fn(&str, bool, u64) -> Status,
-    ) -> (Vec<Action>, Option<String>) {
+    /// Draw the pane. Returns tick changes, a folder to open in the tree,
+    /// and changes to folders' new-item switches.
+    pub fn show(&mut self, ui: &mut egui::Ui, ctx: &Ctx) -> (Vec<Action>, Option<String>, Vec<NewAct>) {
         let mut actions = Vec::new();
+        let mut news = Vec::new();
         let mut open: Option<String> = None;
         ui.add_space(4.0);
         let Some(folder) = self.folder.clone() else {
             ui.add_space(20.0);
-            return (actions, None);
+            return (actions, None, news);
         };
         // Path and going up.
         ui.horizontal(|ui| {
@@ -294,27 +456,76 @@ impl Details {
             {
                 self.only_backed_up = !self.only_backed_up;
             }
+            if self.compare.is_some() {
+                ui.menu_button(style::label(icon::EYE, "Show"), |ui| {
+                    let f = &mut self.filters;
+                    ui.checkbox(&mut f.files, "Files");
+                    ui.checkbox(&mut f.only_left, "Only in the source");
+                    ui.checkbox(&mut f.only_right, "Only in the destination");
+                    ui.checkbox(&mut f.both, "On both sides");
+                    ui.checkbox(&mut f.missing, "Named by the job, on neither side");
+                });
+            }
             if style::icon_button(ui, icon::REFRESH, "Read the folder again").clicked() {
                 self.refresh();
             }
         });
-        let rows = self.entries(status);
-        if let Some((_, Err(e), _)) = &self.listing {
+        // This folder's new-item switches.
+        if let Some(state) = ctx.new_state {
+            let (mut files, mut folders, own) = state(&folder);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("In this folder, take new").color(MUTED()));
+                let a = ui.checkbox(&mut files, "files").on_hover_text(
+                    "Off: only the files here now (and ones you tick) are taken; new ones are left out",
+                );
+                let b = ui.checkbox(&mut folders, "folders").on_hover_text(
+                    "Off: only the folders here now (and ones you tick) are taken; new ones are left out",
+                );
+                if a.changed() || b.changed() {
+                    news.push(NewAct(folder.clone(), files, folders));
+                }
+                if !own && !(files && folders) {
+                    ui.label(RichText::new("(set on a folder above)").size(11.0).color(MUTED()));
+                }
+            });
+        }
+        let rows = self.entries(ctx);
+        if let Some((_, Err(e), _)) = &self.listing
+            && self.compare.is_none()
+        {
             ui.colored_label(style::RED(), format!("Can't open this folder: {e}"));
+        }
+        if let Some(o) = self.other_folder() {
+            let missing = matches!(&self.other, Some((_, Err(_), _)));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::SYNC).color(MUTED()));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(if missing {
+                            format!("Compared with {o} (not there yet)")
+                        } else {
+                            format!("Compared with {o}")
+                        })
+                        .size(11.5)
+                        .color(MUTED()),
+                    )
+                    .truncate(),
+                );
+            });
         }
         let (files_n, bytes): (usize, u64) = rows
             .iter()
-            .filter(|(e, _)| !e.dir)
-            .fold((0, 0), |(n, b), (e, _)| (n + 1, b + e.size));
+            .filter(|(e, _, side)| !e.dir && !matches!(side, Side::OnlyRight | Side::Missing))
+            .fold((0, 0), |(n, b), (e, _, _)| (n + 1, b + e.size));
         let in_bytes: u64 = rows
             .iter()
-            .filter(|(e, s)| !e.dir && *s == Status::In)
-            .map(|(e, _)| e.size)
+            .filter(|(e, s, _)| !e.dir && *s == Status::In)
+            .map(|(e, _, _)| e.size)
             .sum();
         ui.label(
             RichText::new(format!(
                 "{} folders, {files_n} files, {} ({} backed up)",
-                rows.len() - files_n,
+                rows.iter().filter(|(e, _, _)| e.dir).count(),
                 human_bytes(bytes),
                 human_bytes(in_bytes)
             ))
@@ -326,8 +537,8 @@ impl Details {
         let picked = self
             .picked
             .as_ref()
-            .and_then(|p| rows.iter().find(|(e, _)| &e.full == p))
-            .cloned();
+            .and_then(|p| rows.iter().find(|(e, _, _)| &e.full == p))
+            .map(|(e, s, _)| (e.clone(), *s));
         if let Some((e, s)) = &picked {
             egui::Panel::bottom("file_props")
                 .resizable(false)
@@ -347,8 +558,14 @@ impl Details {
         } else {
             &[(Sort::Name, "Name", 0.0), (Sort::Size, "Size", 80.0)]
         };
+        let comparing = self.compare.is_some();
+        let new_cols = ctx.new_state.is_some();
+        let (where_w, new_w) = (150.0, 64.0);
         // Tick box, icon, the Backup column and the gaps between cells.
-        let fixed: f32 = cols.iter().map(|c| c.2).sum::<f32>() + 200.0;
+        let fixed: f32 = cols.iter().map(|c| c.2).sum::<f32>()
+            + 200.0
+            + if comparing { where_w + 6.0 } else { 0.0 }
+            + if new_cols { 2.0 * (new_w + 6.0) } else { 0.0 };
         let name_w = (w - fixed).max(120.0);
         ui.horizontal(|ui| {
             ui.add_space(40.0);
@@ -375,6 +592,13 @@ impl Details {
                     }
                 }
             }
+            if comparing {
+                cell(ui, where_w, 18.0, egui::Label::new(RichText::new("Where").strong().size(11.5)));
+            }
+            if new_cols {
+                cell(ui, new_w, 18.0, egui::Label::new(RichText::new("New files").strong().size(11.5)));
+                cell(ui, new_w, 18.0, egui::Label::new(RichText::new("New folders").strong().size(11.5)));
+            }
             ui.label(RichText::new("Backup").strong().size(11.5));
         });
         ui.separator();
@@ -383,17 +607,31 @@ impl Details {
             .id_salt("details_rows")
             .auto_shrink([false, false])
             .show_rows(ui, row_h, rows.len(), |ui, range| {
-                for (e, s) in &rows[range] {
+                for (e, s, side) in &rows[range] {
                     let picked = self.picked.as_deref() == Some(e.full.as_str());
+                    let in_source = !matches!(side, Side::OnlyRight | Side::Missing);
                     let r = ui
                         .horizontal(|ui| {
                             ui.set_height(row_h);
+                            if side.one_side() {
+                                // Only on one side: a pink row.
+                                let bg = if style::is_light() {
+                                    Color32::from_rgb(255, 222, 222)
+                                } else {
+                                    Color32::from_rgb(78, 40, 44)
+                                };
+                                let rect = egui::Rect::from_min_size(
+                                    ui.cursor().min,
+                                    egui::vec2(ui.available_width(), row_h),
+                                );
+                                ui.painter().rect_filled(rect, 2, bg);
+                            }
                             let m = match s {
                                 Status::In => Mark::On,
                                 Status::Partly => Mark::Partial,
                                 _ => Mark::Off,
                             };
-                            if files::tick_box(ui, m, true).clicked() {
+                            if files::tick_box(ui, m, in_source).clicked() && in_source {
                                 actions.push(Action::Set(e.full.clone(), !matches!(s, Status::In)));
                             }
                             ui.label(RichText::new(if e.dir { icon::FOLDER } else { icon::FILE }).color(
@@ -402,7 +640,7 @@ impl Details {
                             let mut name = RichText::new(&e.name);
                             if picked {
                                 name = name.color(style::ON_TINT()).background_color(ACCENT_BG());
-                            } else if matches!(s, Status::Unticked | Status::Rule | Status::Outside) {
+                            } else if matches!(s, Status::Unticked | Status::Rule | Status::New | Status::Outside) {
                                 name = name.color(MUTED());
                             }
                             let nr = cell(
@@ -432,6 +670,30 @@ impl Details {
                                     .truncate(),
                                 );
                             }
+                            if comparing {
+                                let c = if side.one_side() || matches!(side, Side::Both(true)) {
+                                    AMBER()
+                                } else {
+                                    MUTED()
+                                };
+                                cell(ui, where_w, row_h, egui::Label::new(RichText::new(side.word()).size(11.0).color(c)));
+                            }
+                            if let Some(state) = ctx.new_state {
+                                if e.dir && in_source {
+                                    let (mut f, mut d, own) = state(&e.full);
+                                    let tint = |t: &str| {
+                                        RichText::new(t).size(11.0).color(if own { style::TEXT() } else { MUTED() })
+                                    };
+                                    let a = cell(ui, new_w, row_h, egui::Checkbox::new(&mut f, tint("take")));
+                                    let b = cell(ui, new_w, row_h, egui::Checkbox::new(&mut d, tint("take")));
+                                    if a.changed() || b.changed() {
+                                        news.push(NewAct(e.full.clone(), f, d));
+                                    }
+                                } else {
+                                    cell(ui, new_w, row_h, egui::Label::new(""));
+                                    cell(ui, new_w, row_h, egui::Label::new(""));
+                                }
+                            }
                             ui.label(RichText::new(s.word()).size(11.0).color(s.color()));
                             nr
                         })
@@ -439,7 +701,7 @@ impl Details {
                     if r.clicked() {
                         self.picked = Some(e.full.clone());
                     }
-                    if r.double_clicked() && e.dir {
+                    if r.double_clicked() && e.dir && in_source {
                         open = Some(e.full.clone());
                     }
                 }
@@ -448,7 +710,7 @@ impl Details {
             self.folder = Some(o.clone());
             self.picked = None;
         }
-        (actions, open)
+        (actions, open, news)
     }
 }
 

@@ -7,7 +7,8 @@ use btu_core::ignore::parse_size;
 use btu_jobs::selection::{Selection, within};
 use btu_jobs::typescan::TypeStat;
 use btu_jobs::{
-    Conflict, Job, Kind, PARTITION_DEFAULT_EXCLUDES, Retention, Schedule, Vss,
+    Conflict, Job, Kind, NewItems, Options, PARTITION_DEFAULT_EXCLUDES, Retention, RunRecord, Schedule, SharedOptions,
+    Vss,
 };
 use btu_scan::partitions::{self, Partition};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +30,10 @@ pub enum Section {
     Schedule,
     Destination,
     Options,
+    /// Decisions, compare and copy options (mirror, update, sync).
+    Rules,
+    /// Every run the job's history keeps.
+    History,
 }
 
 impl Section {
@@ -40,6 +45,8 @@ impl Section {
             "schedule" => Section::Schedule,
             "destination" => Section::Destination,
             "options" => Section::Options,
+            "rules" | "decisions" => Section::Rules,
+            "history" => Section::History,
             _ => return None,
         })
     }
@@ -52,6 +59,8 @@ impl Section {
             Section::Schedule => "schedule",
             Section::Destination => "destination",
             Section::Options => "options",
+            Section::Rules => "rules",
+            Section::History => "history",
         }
     }
 }
@@ -59,8 +68,8 @@ impl Section {
 pub struct Editor {
     /// The job as saved (`None` for a new job), to tell unsaved changes.
     saved: Option<Job>,
-    name: String,
-    kind: Kind,
+    pub(super) name: String,
+    pub(super) kind: Kind,
     /// Sources and skipped paths, edited in the tree.
     pub sel: Selection,
     pub destination: String,
@@ -76,10 +85,10 @@ pub struct Editor {
     /// Git: the server folder last counted, and its repos (or why not).
     git_count: Option<(String, Result<usize, String>)>,
     retention: Retention,
-    keep_deleted: bool,
+    pub(super) keep_deleted: bool,
     undo_days: u32,
-    conflict: Conflict,
-    check_copies: bool,
+    pub(super) conflict: Conflict,
+    pub(super) check_copies: bool,
     test_restore: u32,
     verify: bool,
     compare_source: bool,
@@ -117,6 +126,25 @@ pub struct Editor {
     /// Each source with every rule that applies in it, for the files pane,
     /// and what they were made from.
     rules: (u64, Vec<(String, Ignore)>),
+    /// Decisions, compare, copy and history options, when the job has its own.
+    pub(super) options: Options,
+    /// The shared set the job uses instead, by name.
+    pub(super) shared_options: Option<String>,
+    /// Folders that don't take every new file or folder.
+    pub(super) new_items: Vec<NewItems>,
+    /// The shared option sets as edited here (read from the job file when
+    /// the editor is first shown), and as saved.
+    pub(super) shared_sets: Option<Vec<SharedOptions>>,
+    pub(super) shared_saved: Vec<SharedOptions>,
+    /// The name being typed for a new or renamed shared set.
+    pub(super) set_name: String,
+    /// Renaming the set in use (else: making a new one).
+    pub(super) set_renaming: Option<bool>,
+    /// The job's run history, as last read, and when.
+    pub(super) history: Option<(String, Vec<RunRecord>, Instant)>,
+    /// A destination named by serial or label, the folder it is now, and when
+    /// that was looked up.
+    dest_found: Option<(String, String, Instant)>,
 }
 
 impl Editor {
@@ -179,6 +207,15 @@ impl Editor {
                 details: details::Details::default(),
                 sizer: sizer::Sizer::default(),
                 rules: (0, Vec::new()),
+                options: j.options,
+                shared_options: j.shared_options.clone(),
+                new_items: j.new_items.clone(),
+                shared_sets: None,
+                shared_saved: Vec::new(),
+                set_name: String::new(),
+                set_renaming: None,
+                history: None,
+                dest_found: None,
             },
             None => Editor {
                 saved: None,
@@ -235,6 +272,15 @@ impl Editor {
                 details: details::Details::default(),
                 sizer: sizer::Sizer::default(),
                 rules: (0, Vec::new()),
+                options: Options::default(),
+                shared_options: None,
+                new_items: Vec::new(),
+                shared_sets: None,
+                shared_saved: Vec::new(),
+                set_name: String::new(),
+                set_renaming: None,
+                history: None,
+                dest_found: None,
             },
         };
         // Compare against the job as this editor would write it, so an
@@ -259,10 +305,59 @@ impl Editor {
 
     /// Unsaved changes?
     pub fn dirty(&self) -> bool {
+        let sets = self.shared_sets.as_ref().is_some_and(|s| *s != self.shared_saved);
         match &self.saved {
-            Some(s) => self.build().ok().as_ref() != Some(s),
+            Some(s) => sets || self.build().ok().as_ref() != Some(s),
             None => true,
         }
+    }
+
+    /// The shared sets as edited here, once read from the job file.
+    pub fn load_shared(&mut self, sets: &[SharedOptions]) {
+        if self.shared_sets.is_none() {
+            self.shared_sets = Some(sets.to_vec());
+            self.shared_saved = sets.to_vec();
+        }
+    }
+
+    /// The options the job runs with: its shared set's, or its own.
+    pub fn opts(&self) -> Options {
+        self.shared_options
+            .as_deref()
+            .and_then(|n| self.shared_sets.as_ref()?.iter().find(|s| s.name == n))
+            .map_or(self.options, |s| s.options)
+    }
+
+    /// The options being edited: the shared set's (changing it changes
+    /// every job that uses it), or the job's own.
+    pub(super) fn opts_mut(&mut self) -> &mut Options {
+        let set = self.shared_options.clone();
+        match (set, self.shared_sets.as_mut()) {
+            (Some(n), Some(sets)) if sets.iter().any(|s| s.name == n) => {
+                &mut sets.iter_mut().find(|s| s.name == n).expect("found").options
+            }
+            _ => &mut self.options,
+        }
+    }
+
+    /// Mirror, update and sync: their decisions, compare and copy options.
+    pub(super) fn has_rules(&self) -> bool {
+        matches!(self.kind, Kind::Mirror | Kind::Update | Kind::Sync)
+    }
+
+    /// Is `path` new in a folder that takes no new items of its kind?
+    fn is_new_item(&self, path: &str, dir: bool) -> bool {
+        let Some(r) = self
+            .new_items
+            .iter()
+            .filter(|r| within(path, &r.folder) && !path.eq_ignore_ascii_case(r.folder.trim_end_matches('\\')))
+            .max_by_key(|r| r.folder.len())
+        else {
+            return false;
+        };
+        let takes = if dir { r.folders } else { r.files };
+        let rel = btu_jobs::selection::rel_within(&r.folder, path).unwrap_or_default();
+        !takes && !r.known.iter().any(|k| k.eq_ignore_ascii_case(&rel))
     }
 
     fn build(&self) -> Result<Job, String> {
@@ -329,6 +424,18 @@ impl Editor {
             },
             enabled: self.enabled,
             git_loose: !git || self.git_loose,
+            options: self.options,
+            shared_options: self.shared_options.clone(),
+            // Only rules inside a source mean anything.
+            new_items: if git || is_partition {
+                Vec::new()
+            } else {
+                self.new_items
+                    .iter()
+                    .filter(|n| self.sel.sources.iter().any(|s| within(&n.folder, s)))
+                    .cloned()
+                    .collect()
+            },
         };
         Ok(job)
     }
@@ -343,6 +450,7 @@ impl Editor {
         self.skip.rules().hash(&mut h);
         self.skip.max_size().hash(&mut h);
         self.shared_skip.hash(&mut h);
+        self.new_items.hash(&mut h);
         if self.shared_skip {
             format!("{shared:?}").hash(&mut h);
         }
@@ -408,10 +516,12 @@ impl Editor {
                 .iter()
                 .find(|(s, _)| s.eq_ignore_ascii_case(src))
                 .is_some_and(|(_, ig)| ig.excluded(&rel, dir, size));
-        if excluded {
-            details::Status::Rule
-        } else {
+        if !excluded {
             details::Status::In
+        } else if self.is_new_item(path, dir) {
+            details::Status::New
+        } else {
+            details::Status::Rule
         }
     }
 
@@ -686,6 +796,10 @@ impl Editor {
     /// Tick or untick a path in the tree. Mirror and sync jobs have exactly
     /// one source, so ticking a folder outside it makes that the source.
     pub fn tick(&mut self, path: &str, on: bool) {
+        if on {
+            // Ticked by hand: not "new" to any folder that takes no new items.
+            btu_jobs::options::know(&mut self.new_items, path);
+        }
         if on && !self.kind_many_sources() && self.sel.source_of(path).is_none() {
             self.sel = Selection::default();
         }
@@ -857,7 +971,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         .and_then(|n| app.state.last.get(n))
         .map(|r| r.started);
     let drops = std::mem::take(&mut app.drops);
+    let store = app.store.clone();
+    let others_using: Vec<(String, String)> = app
+        .cfg
+        .jobs
+        .iter()
+        .filter_map(|j| Some((j.name.clone(), j.shared_options.clone()?)))
+        .collect();
     let Some(ed) = app.editor.as_mut() else { return };
+    ed.load_shared(&app.cfg.shared);
     ed.update_count(&app.cfg.skip, ctx);
 
     // Unsaved changes and another job was clicked.
@@ -966,9 +1088,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            // The tabs share the width (a git job has no exclusions or options).
+            // The tabs share the width (a git job has no exclusions or
+            // options; only mirror, update and sync have rules).
             let git = ed.kind == Kind::Git;
-            let n_tabs = if git { 4.0 } else { 6.0 };
+            let n_tabs = if git { 5.0 } else { 7.0 } + if ed.has_rules() { 1.0 } else { 0.0 };
             let tab_w = ((ui.available_width() - (n_tabs - 1.0) * 6.0) / n_tabs - 30.0).max(90.0);
             let files_sub = if git {
                 let server = ed.sel.sources.iter().any(|s| !btu_git::is_github(s));
@@ -1049,6 +1172,25 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 dest_sub
             };
             let (_, type_sub) = kind_word(ed.kind);
+            let rules_sub = {
+                let o = ed.opts();
+                let mut v = Vec::new();
+                if let Some(n) = &ed.shared_options {
+                    v.push(format!("shared: {n}"));
+                } else if o.decisions.is_default() {
+                    v.push("Default decisions".to_string());
+                } else {
+                    v.push("Own decisions".to_string());
+                }
+                if o.compare.content {
+                    v.push("by content".to_string());
+                }
+                v.join(", ")
+            };
+            let hist_sub = match ed.history.as_ref().filter(|h| Some(h.0.as_str()) == ed.original_name()) {
+                Some((_, runs, _)) => format!("{} runs kept", runs.len()),
+                None => format!("Last {} runs", ed.opts().keep_runs),
+            };
             let (files_ic, files_title) = if git {
                 (icon::CODE, "Repositories")
             } else if ed.kind == Kind::Partition {
@@ -1068,8 +1210,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 (Section::Skip, icon::BLOCK, "Exclusions", (skip_sub, false)),
                 (Section::Schedule, icon::CALENDAR, "Schedule", (sched_sub, false)),
                 (Section::Options, icon::SETTINGS, opt_title, (opt_sub, false)),
+                (Section::Rules, icon::SLIDERS, "Decisions", (rules_sub, false)),
+                (Section::History, icon::HISTORY, "History", (hist_sub, false)),
             ] {
                 if git && matches!(s, Section::Skip | Section::Options) {
+                    continue;
+                }
+                if s == Section::Rules && !ed.has_rules() {
                     continue;
                 }
                 if section_tab(ui, tab_w, ed.section == s, ic, title, &sub, warn).clicked() {
@@ -1087,6 +1234,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         }
         if ed.kind == Kind::Git && matches!(ed.section, Section::Skip | Section::Options) {
             ed.section = Section::Files;
+        }
+        if ed.section == Section::Rules && !ed.has_rules() {
+            ed.section = Section::Options;
         }
         match ed.section {
             Section::Files => {
@@ -1216,6 +1366,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     .id_salt("options_scroll")
                     .show(ui, |ui| options(ed, elevated, ui));
             }
+            Section::Rules => {
+                egui::ScrollArea::vertical()
+                    .id_salt("rules_scroll")
+                    .show(ui, |ui| super::rules::show(ed, &others_using, ui));
+            }
+            Section::History => super::rules::history(ed, &store, ui),
         }
     });
 
@@ -1611,6 +1767,9 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
                 &[
                     (Conflict::KeepBoth, icon::COPY, "Keep both copies"),
                     (Conflict::Newer, icon::CLOCK, "Newer one wins"),
+                    (Conflict::Source, icon::FORWARD, "Source wins"),
+                    (Conflict::Dest, icon::BACK, "Destination wins"),
+                    (Conflict::Skip, icon::BLOCK, "Leave both"),
                 ],
             );
         });
@@ -1637,9 +1796,46 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
                     .margin(Margin::symmetric(8, 5)),
             );
             picker::button(pick, ui, PickTarget::EditorDest, &ed.destination);
+            // The same folder named by its drive's serial number or label, so
+            // it is found when the drive gets another letter.
+            ui.menu_button(style::label(icon::DRIVE, "Alternatives"), |ui| {
+                    let alts = btu_jobs::volume::alternatives(ed.destination.trim());
+                    if alts.len() < 2 {
+                        ui.label(RichText::new("Only drives with a letter on this PC have a serial number and label").color(MUTED()));
+                    }
+                    let mut picked = None;
+                    for a in alts.iter() {
+                        let words = if a.starts_with("%SERIAL=") {
+                            "by its volume serial number"
+                        } else if a.starts_with("%LABEL=") {
+                            "by its label"
+                        } else {
+                            "by its drive letter"
+                        };
+                        if ui
+                            .add(egui::Button::new(RichText::new(a).monospace()).selected(*a == ed.destination.trim()))
+                            .on_hover_text(format!("Name the drive {words}"))
+                            .clicked()
+                        {
+                            picked = Some(a.clone());
+                        }
+                    }
+                    if let Some(p) = picked {
+                        ed.destination = p;
+                        ui.close();
+                    }
+                })
+                .response
+                .on_hover_text("Name the drive by its serial number or label instead of its letter");
         });
         if let Some(p) = picker::inline(pick, ui, PickTarget::EditorDest) {
             ed.destination = p;
+        }
+        if let Some(w) = btu_jobs::volume::describe(&ed.destination) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::INFO).color(ACCENT()));
+                ui.label(format!("On {w}, whatever letter it has."));
+            });
         }
         if ed.kind == Kind::Partition && !ed.destination.trim().is_empty() {
             let file = btu_jobs::config::backup_file_for(ed.name.trim(), ed.destination.trim());
@@ -1846,7 +2042,7 @@ impl Space {
             self.asked = Some(Instant::now());
             let (got, busy, p, ctx) = (self.got.clone(), self.busy.clone(), p.to_string(), ctx.clone());
             std::thread::spawn(move || {
-                let r = btu_scan::drives::space(&p);
+                let r = btu_scan::drives::space(&btu_jobs::volume::resolve_or_raw(&p));
                 *got.lock().expect("space lock") = Some((p, r));
                 busy.store(false, Ordering::Release);
                 ctx.request_repaint();
@@ -2686,17 +2882,33 @@ fn what_to_back_up(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut 
         });
     // The files of the folder picked in the tree.
     let mut det = std::mem::take(&mut ed.details);
+    det.compare = ed.compare_roots();
     let mut opened = None;
+    let mut news = Vec::new();
     egui::Panel::right("file_details")
         .resizable(true)
         .default_size((ui.available_width() * 0.55).clamp(520.0, 1100.0))
         .min_size(300.0)
         .show(ui, |ui| {
-            let (acts, open) = det.show(ui, &|p, d, s| ed.status(p, d, s));
+            let named = ed.sel.skip.clone();
+            let state = |p: &str| ed.new_state(p);
+            let virt = det.folder.as_deref().is_some_and(btu_jobs::vdisk::is_virtual);
+            let ctx = details::Ctx {
+                status: &|p, d, s| ed.status(p, d, s),
+                new_state: if virt { None } else { Some(&state) },
+                named: &named,
+            };
+            let (acts, open, n) = det.show(ui, &ctx);
             actions.extend(acts);
             opened = open;
+            news = n;
         });
     ed.details = det;
+    for details::NewAct(folder, files, folders) in news {
+        if let Err(e) = btu_jobs::options::set_new_items(&mut ed.new_items, &folder, files, folders) {
+            ed.error = Some(e);
+        }
+    }
     if let Some(o) = opened {
         ed.tree.reveal_path(&o);
         ed.tree.set_open(&o, true);
@@ -2819,11 +3031,51 @@ pub fn save_editor(app: &mut App) -> Result<String, String> {
             )
     });
     let retag = retag.map(|old| old.name.clone());
-    match original.and_then(|o| app.cfg.jobs.iter().position(|j| j.name == o)) {
-        Some(i) => app.cfg.jobs[i] = job.clone(),
-        None => app.cfg.jobs.push(job.clone()),
+    let sets = ed.shared_sets.clone();
+    let mut cfg = app.cfg.clone();
+    if let Some(sets) = &sets {
+        // Jobs using a set that was deleted or renamed here follow it.
+        for j in cfg.jobs.iter_mut() {
+            if let Some(n) = &j.shared_options
+                && !sets.iter().any(|s| &s.name == n)
+            {
+                let renamed = ed
+                    .shared_saved
+                    .iter()
+                    .position(|s| &s.name == n)
+                    .and_then(|i| sets.get(i).filter(|s| !ed.shared_saved.iter().any(|o| o.name == s.name)));
+                match renamed {
+                    Some(s) => j.shared_options = Some(s.name.clone()),
+                    None => {
+                        if let Some(old) = ed.shared_saved.iter().find(|s| &s.name == n) {
+                            j.options = old.options;
+                        }
+                        j.shared_options = None;
+                    }
+                }
+            }
+        }
+        cfg.shared = sets.clone();
     }
-    app.store.save(&app.cfg)?;
+    match original.as_ref().and_then(|o| cfg.jobs.iter().position(|j| &j.name == o)) {
+        Some(i) => cfg.jobs[i] = job.clone(),
+        None => cfg.jobs.push(job.clone()),
+    }
+    app.store.save(&cfg)?;
+    app.cfg = cfg;
+    if let Some(old) = original.as_deref()
+        && old != job.name
+        && let Err(e) = app.store.rename_runs(old, &job.name)
+    {
+        app.toast(format!("The run history stayed with the old name: {e}"), false);
+    }
+    // Fewer runs to keep: the history is cut now.
+    for j in &app.cfg.jobs {
+        let keep = j.options_in(&app.cfg).keep_runs as usize;
+        if app.store.runs(&j.name).len() > keep {
+            let _ = app.store.trim_runs(&j.name, keep);
+        }
+    }
     let mut msg = format!("Saved job '{}'", job.name);
     let mut ok = true;
     if let Some(old) = retag {
@@ -2835,9 +3087,13 @@ pub fn save_editor(app: &mut App) -> Result<String, String> {
         }
     }
     app.toast(msg.clone(), ok);
+    let sets = app.cfg.shared.clone();
     if let Some(ed) = app.editor.as_mut() {
         ed.saved = Some(job);
         ed.error = None;
+        ed.shared_sets = Some(sets.clone());
+        ed.shared_saved = sets;
+        ed.history = None;
     }
     Ok(msg)
 }
@@ -2852,6 +3108,7 @@ pub fn delete_job(app: &mut App) -> Result<String, String> {
         .ok_or("this is a new job; nothing to delete")?;
     app.cfg.jobs.retain(|j| j.name != name);
     app.store.save(&app.cfg)?;
+    let _ = app.store.trim_runs(&name, 0);
     let msg = format!("Removed job '{name}'");
     app.toast(msg.clone(), true);
     app.editor = None;
@@ -2928,7 +3185,7 @@ impl Editor {
                 "shared_skip" => self.shared_skip = b(v)?,
                 "section" => {
                     self.section = Section::parse(&s(v)?)
-                        .ok_or("section is type, destination, files, exclusions, schedule or options")?
+                        .ok_or("section is type, destination, files, exclusions, schedule, options, rules or history")?
                 }
                 "keep_last" => self.retention.last = n(v)?,
                 "keep_hourly" => self.retention.hourly = n(v)?,
@@ -2939,8 +3196,87 @@ impl Editor {
                 "keep_deleted" => self.keep_deleted = b(v)?,
                 "undo_days" => self.undo_days = n(v)?,
                 "conflict" => {
-                    self.conflict =
-                        Conflict::parse(&s(v)?).ok_or("conflict is keepboth or newer")?
+                    self.conflict = Conflict::parse(&s(v)?)
+                        .ok_or("conflict is keepboth, newer, source, destination or skip")?
+                }
+                "only_source" => {
+                    let t = s(v)?;
+                    self.opts_mut().decisions.only_source = btu_jobs::OnlySource::parse(&t)
+                        .ok_or_else(|| format!("only_source is {}", btu_jobs::OnlySource::names()))?
+                }
+                "only_dest" => {
+                    let t = s(v)?;
+                    self.opts_mut().decisions.only_dest = btu_jobs::OnlyDest::parse(&t)
+                        .ok_or_else(|| format!("only_dest is {}", btu_jobs::OnlyDest::names()))?
+                }
+                "differ" => {
+                    let t = s(v)?;
+                    self.opts_mut().decisions.differ = btu_jobs::Differ::parse(&t)
+                        .ok_or_else(|| format!("differ is {}", btu_jobs::Differ::names()))?
+                }
+                "empty_source" => {
+                    let t = s(v)?;
+                    self.opts_mut().decisions.empty_source = btu_jobs::EmptySource::parse(&t)
+                        .ok_or_else(|| format!("empty_source is {}", btu_jobs::EmptySource::names()))?
+                }
+                "empty_dest" => {
+                    let t = s(v)?;
+                    self.opts_mut().decisions.empty_dest = btu_jobs::EmptyDest::parse(&t)
+                        .ok_or_else(|| format!("empty_dest is {}", btu_jobs::EmptyDest::names()))?
+                }
+                "sync_deleted" => {
+                    let t = s(v)?;
+                    self.opts_mut().decisions.sync_deleted = btu_jobs::SyncDeleted::parse(&t)
+                        .ok_or_else(|| format!("sync_deleted is {}", btu_jobs::SyncDeleted::names()))?
+                }
+                "compare_content" => self.opts_mut().compare.content = b(v)?,
+                "time_tolerance" => self.opts_mut().compare.tolerance_secs = n(v)?,
+                "ignore_dst" => self.opts_mut().compare.ignore_dst = b(v)?,
+                "fat_tolerance" => self.opts_mut().compare.fat = b(v)?,
+                "copy_attributes" => self.opts_mut().copy.attributes = b(v)?,
+                "copy_created" => self.opts_mut().copy.created = b(v)?,
+                "copy_permissions" => self.opts_mut().copy.permissions = b(v)?,
+                "retries" => self.opts_mut().copy.retries = n(v)?,
+                "retry_wait" => self.opts_mut().copy.retry_wait = n(v)?,
+                "keep_runs" => self.opts_mut().keep_runs = n(v)?,
+                "shared_options" => {
+                    let t = s(v)?;
+                    self.shared_options = match t.trim() {
+                        "" | "none" => None,
+                        name => {
+                            let sets = self.shared_sets.get_or_insert_with(Vec::new);
+                            if !sets.iter().any(|x| x.name == name) {
+                                // A new set, starting from the options shown.
+                                let options = self.options;
+                                sets.push(SharedOptions { name: name.to_string(), options });
+                            }
+                            Some(name.to_string())
+                        }
+                    };
+                }
+                "new_items" => {
+                    // {"folder": ..., "files": bool, "folders": bool}
+                    let o = v.as_object().ok_or("new_items is {folder, files, folders}")?;
+                    let folder = o.get("folder").map(s).transpose()?.ok_or("new_items needs a folder")?;
+                    let (cf, cd, _) = self.new_state(&folder);
+                    let files = o.get("files").map(b).transpose()?.unwrap_or(cf);
+                    let folders = o.get("folders").map(b).transpose()?.unwrap_or(cd);
+                    btu_jobs::options::set_new_items(&mut self.new_items, &folder, files, folders)?;
+                }
+                "compare_filters" => {
+                    let o = v.as_object().ok_or("compare_filters is an object")?;
+                    let f = &mut self.details.filters;
+                    for (k, x) in o {
+                        let on = b(x)?;
+                        match k.as_str() {
+                            "files" => f.files = on,
+                            "only_left" => f.only_left = on,
+                            "only_right" => f.only_right = on,
+                            "both" => f.both = on,
+                            "missing" => f.missing = on,
+                            other => return Err(format!("unknown filter '{other}'")),
+                        }
+                    }
                 }
                 "check_copies" => self.check_copies = b(v)?,
                 "folder" => {
@@ -3039,6 +3375,13 @@ impl Editor {
             "picked": self.details.picked,
         });
         v["git_loose"] = self.git_loose.into();
+        v["options"] = serde_json::to_value(self.opts()).unwrap_or_default();
+        v["shared_options"] = serde_json::to_value(&self.shared_options).unwrap_or_default();
+        v["shared_sets"] = serde_json::to_value(
+            self.shared_sets.as_ref().map(|v| v.iter().map(|s| s.name.clone()).collect::<Vec<_>>()),
+        )
+        .unwrap_or_default();
+        v["new_items"] = serde_json::to_value(&self.new_items).unwrap_or_default();
         v["split_files"] = self.split_files.into();
         v["piece_mb"] = self.piece_mb.into();
         v
@@ -3047,11 +3390,18 @@ impl Editor {
     /// The files pane's rows, as the API reports them.
     pub fn files_pane(&mut self) -> serde_json::Value {
         let mut det = std::mem::take(&mut self.details);
-        let rows = det.entries(&|p, d, s| self.status(p, d, s));
+        det.compare = self.compare_roots();
+        let named = self.sel.skip.clone();
+        let rows = det.entries(&details::Ctx {
+            status: &|p, d, s| self.status(p, d, s),
+            new_state: None,
+            named: &named,
+        });
         self.details = det;
         serde_json::Value::Array(
             rows.into_iter()
-                .map(|(e, s)| {
+                .map(|(e, s, side)| {
+                    let (files, folders, own) = self.new_state(&e.full);
                     serde_json::json!({
                         "name": e.name,
                         "path": e.full,
@@ -3061,10 +3411,44 @@ impl Editor {
                         "modified": e.modified,
                         "attributes": e.attr_words(),
                         "status": s.word(),
+                        "where": side.word(),
+                        "new_files": files,
+                        "new_folders": folders,
+                        "new_rule_here": own,
                     })
                 })
                 .collect(),
         )
+    }
+
+    /// Mirror, update and sync with a destination: the source and the
+    /// destination (its drive found when named by serial or label), so the
+    /// files pane can show both sides.
+    pub fn compare_roots(&mut self) -> Option<(String, String)> {
+        if !self.has_rules() || self.sel.sources.len() != 1 || self.destination.trim().is_empty() {
+            return None;
+        }
+        let dest = self.destination.trim().to_string();
+        let real = if btu_jobs::volume::is_named(&dest) {
+            match &self.dest_found {
+                Some((d, r, at)) if *d == dest && at.elapsed() < Duration::from_secs(5) => r.clone(),
+                _ => {
+                    let r = btu_jobs::volume::resolve_or_raw(&dest);
+                    self.dest_found = Some((dest.clone(), r.clone(), Instant::now()));
+                    r
+                }
+            }
+        } else {
+            dest
+        };
+        Some((self.sel.sources[0].clone(), btu_jobs::selection::norm(&real)))
+    }
+
+    /// For a folder: whether new files and new folders are taken there, and
+    /// whether that is set on the folder itself.
+    pub fn new_state(&self, folder: &str) -> (bool, bool, bool) {
+        let (f, d, from) = btu_jobs::options::new_items_state(&self.new_items, folder);
+        (f, d, from.is_some_and(|x| btu_jobs::selection::norm(&x).eq_ignore_ascii_case(&btu_jobs::selection::norm(folder))))
     }
 
     pub fn set_error(&mut self, e: String) {

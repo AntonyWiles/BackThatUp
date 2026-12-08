@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use btu_core::Ignore;
 use btu_core::backup::mtime_ns;
 
+use crate::options::{Compare, CopyOpts};
+
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 
@@ -60,17 +62,15 @@ impl Meta {
     /// time granularity of FAT/exFAT drives. Only trust this for files that
     /// are also [`settled`](Meta::settled).
     pub fn same(&self, o: &Meta) -> bool {
+        self.same_with(o, &Compare::default())
+    }
+
+    /// [`Meta::same`], with the time differences `c` allows.
+    pub fn same_with(&self, o: &Meta, c: &Compare) -> bool {
         if self.dir || o.dir {
             return self.dir == o.dir;
         }
-        if self.size != o.size {
-            return false;
-        }
-        if self.mtime_ns == o.mtime_ns {
-            return true;
-        }
-        let coarse = self.mtime_ns % 1_000_000_000 == 0 || o.mtime_ns % 1_000_000_000 == 0;
-        coarse && (self.mtime_ns - o.mtime_ns).abs() <= 2_000_000_000
+        self.size == o.size && c.same_time(self.mtime_ns, o.mtime_ns)
     }
 }
 
@@ -203,6 +203,132 @@ pub fn copy_file(src: &Path, dst: &Path) -> Result<(), String> {
 pub fn remove_file(path: &Path) -> Result<(), String> {
     clear_readonly(path);
     fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Do `f`, trying again `o.retries` times, `o.retry_wait` seconds apart,
+/// while it fails (a file another program has locked).
+pub fn retry<T>(o: &CopyOpts, mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    let mut left = o.retries;
+    loop {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) if left == 0 => return Err(e),
+            Err(_) => {
+                left -= 1;
+                std::thread::sleep(std::time::Duration::from_secs(u64::from(o.retry_wait)));
+            }
+        }
+    }
+}
+
+/// [`copy_file`] as `o` says: with retries, and what to carry over.
+pub fn copy_file_with(src: &Path, dst: &Path, o: &CopyOpts) -> Result<(), String> {
+    retry(o, || copy_file(src, dst))?;
+    finish_copy(src, dst, o)
+}
+
+/// [`remove_file`] with retries.
+pub fn remove_file_with(path: &Path, o: &CopyOpts) -> Result<(), String> {
+    retry(o, || remove_file(path))
+}
+
+/// [`move_to`] with retries.
+pub fn move_to_with(path: &Path, trash: &Path, rel: &str, o: &CopyOpts) -> Result<(), String> {
+    retry(o, || move_to(path, trash, rel))
+}
+
+/// After a copy: drop the attributes, set the created time and copy the
+/// permissions, as `o` asks.
+fn finish_copy(src: &Path, dst: &Path, o: &CopyOpts) -> Result<(), String> {
+    let err = |what: &str, e: String| format!("{}: copied, but {what}: {e}", dst.display());
+    if o.created {
+        let created = fs::metadata(src).and_then(|m| m.created()).map_err(|e| err("no created time", e.to_string()))?;
+        set_created(dst, created).map_err(|e| err("the created time could not be set", e))?;
+    }
+    if o.permissions {
+        copy_permissions(src, dst).map_err(|e| err("the permissions could not be copied", e))?;
+    }
+    if !o.attributes {
+        const NORMAL: u32 = 0x80;
+        let w = wide_path(dst);
+        // SAFETY: NUL-terminated path.
+        if unsafe { windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(w.as_ptr(), NORMAL) } == 0 {
+            return Err(err("its attributes could not be cleared", std::io::Error::last_os_error().to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn wide_path(p: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn set_created(p: &Path, t: std::time::SystemTime) -> Result<(), String> {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    let f = fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .open(p)
+        .map_err(|e| e.to_string())?;
+    f.set_times(fs::FileTimes::new().set_created(t)).map_err(|e| e.to_string())
+}
+
+/// Give `dst` the access list (DACL) of `src`, and whether it inherits.
+pub fn copy_permissions(src: &Path, dst: &Path) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    let ws = wide_path(src);
+    let wd = wide_path(dst);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid NUL-terminated path; out-pointers reference locals.
+    let r = unsafe {
+        GetNamedSecurityInfoW(
+            ws.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if r != 0 {
+        return Err(std::io::Error::from_raw_os_error(r as i32).to_string());
+    }
+    let mut control = 0u16;
+    let mut rev = 0u32;
+    // SAFETY: `sd` came from GetNamedSecurityInfoW.
+    unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut rev) };
+    let inherit = if control & SE_DACL_PROTECTED != 0 {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
+    // SAFETY: `dacl` points into `sd`, which is alive until LocalFree.
+    let r = unsafe {
+        SetNamedSecurityInfoW(
+            wd.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | inherit,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null(),
+        )
+    };
+    // SAFETY: allocated by GetNamedSecurityInfoW.
+    unsafe { LocalFree(sd) };
+    if r != 0 {
+        return Err(std::io::Error::from_raw_os_error(r as i32).to_string());
+    }
+    Ok(())
 }
 
 /// Move a file into `trash` (keeping its relative path), for mirror's

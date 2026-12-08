@@ -24,6 +24,7 @@ mod prefs;
 mod raster;
 mod recovery;
 mod restore;
+mod rules;
 mod schedule;
 mod sizer;
 mod sizes;

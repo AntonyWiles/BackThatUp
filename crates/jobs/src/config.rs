@@ -13,6 +13,7 @@ use btu_core::{Compression, Ignore};
 use btu_core::forget::Policy;
 use serde::{Deserialize, Serialize};
 
+use crate::options::{Counts, NewItems, Options, RunInfo, SharedOptions};
 use crate::schedule::Schedule;
 use crate::selection::Selection;
 
@@ -122,15 +123,26 @@ pub enum Conflict {
     /// The newer file wins; the older one goes to `.btu-deleted` (when
     /// deleted files are kept) or is overwritten.
     Newer,
+    /// The source's (A's) file wins, whichever is newer.
+    Source,
+    /// The destination's (B's) file wins.
+    #[serde(rename = "destination")]
+    Dest,
+    /// Both are left as they are; the run names the file.
+    Skip,
 }
 
 impl Conflict {
-    pub const ALL: [Conflict; 2] = [Conflict::KeepBoth, Conflict::Newer];
+    pub const ALL: [Conflict; 5] =
+        [Conflict::KeepBoth, Conflict::Newer, Conflict::Source, Conflict::Dest, Conflict::Skip];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Conflict::KeepBoth => "keepboth",
             Conflict::Newer => "newer",
+            Conflict::Source => "source",
+            Conflict::Dest => "destination",
+            Conflict::Skip => "skip",
         }
     }
 
@@ -138,8 +150,22 @@ impl Conflict {
         Some(match s {
             "keepboth" => Conflict::KeepBoth,
             "newer" => Conflict::Newer,
+            "source" => Conflict::Source,
+            "destination" | "dest" => Conflict::Dest,
+            "skip" => Conflict::Skip,
             _ => return None,
         })
+    }
+
+    /// What it does, in words.
+    pub fn words(self) -> &'static str {
+        match self {
+            Conflict::KeepBoth => "the newer one wins and the other is kept beside it, renamed",
+            Conflict::Newer => "the newer one wins",
+            Conflict::Source => "the source's file wins",
+            Conflict::Dest => "the destination's file wins",
+            Conflict::Skip => "both are left as they are",
+        }
     }
 
     fn is_default(&self) -> bool {
@@ -331,6 +357,17 @@ pub struct Job {
     /// Git only: also copy the git server folder's `loose-backups` folder.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub git_loose: bool,
+    /// Decisions, compare, copy and history options (mirror, update and
+    /// sync use the first three), unless the job uses a shared set.
+    #[serde(default, skip_serializing_if = "Options::is_default")]
+    pub options: Options,
+    /// The name of the shared options ([`Config::shared`]) the job uses
+    /// in place of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_options: Option<String>,
+    /// Folders that don't take every new file or folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_items: Vec<NewItems>,
 }
 
 fn yes() -> bool {
@@ -398,13 +435,50 @@ impl Job {
         Ok(ig)
     }
 
-    /// [`Job::ignore`] plus the skipped paths inside `source`.
+    /// [`Job::ignore`] plus the skipped paths inside `source`, and its
+    /// folders that take no new items.
     pub fn ignore_for(&self, source: &str) -> btu_core::Result<Ignore> {
         let mut ig = self.ignore()?;
         for r in self.selection().rules_for(source) {
             ig.add(&r)?;
         }
+        for n in &self.new_items {
+            if let Some(prefix) = crate::selection::rel_within(source, &n.folder) {
+                ig.add_known(&prefix, n.files, n.folders, &n.known);
+            }
+        }
         Ok(ig)
+    }
+
+    /// The options the job runs with: the shared set it names (if it is
+    /// still there), else its own.
+    pub fn options_in(&self, cfg: &Config) -> Options {
+        self.shared_options
+            .as_deref()
+            .and_then(|n| cfg.shared.iter().find(|s| s.name == n))
+            .map_or(self.options, |s| s.options)
+    }
+
+    /// The job with its destination's `%SERIAL=…%` or `%LABEL=…%` swapped
+    /// for the drive that has it now (see [`crate::volume`]).
+    pub fn resolved(&self) -> Result<Job, String> {
+        if !crate::volume::is_named(&self.destination) {
+            return Ok(self.clone());
+        }
+        let mut j = self.clone();
+        j.destination = crate::volume::resolve(&self.destination)?;
+        Ok(j)
+    }
+
+    /// [`Job::resolved`], or the job as it is when the drive isn't there.
+    pub fn resolved_or_same(&self) -> Job {
+        self.resolved().unwrap_or_else(|_| self.clone())
+    }
+
+    /// The destination as a path: with a named drive, where it is now (or
+    /// as written, if it isn't plugged in).
+    pub fn dest_path(&self) -> PathBuf {
+        PathBuf::from(crate::volume::resolve_or_raw(&self.destination))
     }
 
     /// [`Job::ignore_for`] plus, if the job uses it, the shared skip list:
@@ -465,8 +539,29 @@ impl Job {
         Selection::new(&self.sources, &self.skip)
     }
 
-    /// Check the job makes sense before it is saved or run.
+    /// Check the job makes sense before it is saved or run. A destination
+    /// on a drive named by serial or label is checked on the drive that has
+    /// it now; when none does, only what doesn't need the drive is checked.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some((_, rest)) = crate::volume::parse(&self.destination) {
+            let mut j = self.clone();
+            j.destination = match crate::volume::resolve(&self.destination) {
+                Ok(p) => p,
+                // A stand-in no source can overlap.
+                Err(_) => format!(r"\\btu-drive-not-plugged-in\x\{rest}"),
+            };
+            return j.validate();
+        }
+        for n in &self.new_items {
+            if !self.sources.iter().any(|s| crate::selection::within(&n.folder, s)) {
+                return Err(format!("{}: new-item rule for a folder outside the job's sources", n.folder));
+            }
+        }
+        if let Some(n) = &self.shared_options
+            && n.trim().is_empty()
+        {
+            return Err("the shared options need a name".into());
+        }
         if self.name.trim().is_empty() {
             return Err("a job needs a name".into());
         }
@@ -632,6 +727,9 @@ pub struct Config {
     /// What every job leaves out (unless it turns `shared_skip` off).
     #[serde(default, skip_serializing_if = "SkipList::is_empty")]
     pub skip: SkipList,
+    /// Named sets of options jobs can share (see [`Job::shared_options`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<SharedOptions>,
 }
 
 impl Config {
@@ -643,11 +741,13 @@ impl Config {
     /// unless both back up the same folder; and anything next to or inside
     /// a partition job's folder, which holds only its backup file.
     pub fn check_destination(&self, job: &Job, replacing: Option<&str>) -> Result<(), String> {
+        let job = &job.resolved_or_same();
         let d = Path::new(&job.destination);
         for o in &self.jobs {
             if Some(o.name.as_str()) == replacing || o.name == job.name {
                 continue;
             }
+            let o = &o.resolved_or_same();
             let od = Path::new(&o.destination);
             // A partition job touches only its backup file; it clashes only
             // with that file, or with a job that owns the folder it sits in.
@@ -793,6 +893,15 @@ pub struct RunRecord {
     /// isn't taken for backed up. Empty in records from before this existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    /// The type of job it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    /// What it did with the files (jobs that count them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<Counts>,
+    /// Where it ran, and the drives it used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info: Option<RunInfo>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -913,7 +1022,7 @@ impl Store {
         }
         let mut moved = Vec::new();
         let mut failed = Vec::new();
-        for name in ["config.json", "state.json", "settings.json", "commander.json", "sync", "logs"] {
+        for name in ["config.json", "state.json", "settings.json", "commander.json", "sync", "runs", "logs"] {
             let from = old.join(name);
             if !from.exists() {
                 continue;
@@ -980,12 +1089,84 @@ impl Store {
     }
 
     pub fn record(&self, job: &str, rec: RunRecord) -> Result<(), String> {
+        let keep = self
+            .load()
+            .ok()
+            .and_then(|cfg| cfg.jobs.iter().find(|j| j.name == job).map(|j| j.options_in(&cfg).keep_runs))
+            .unwrap_or(crate::options::KEEP_RUNS);
+        let history = self.add_run(job, &rec, keep as usize);
         let mut st = self.load_state();
         if rec.ok {
             st.last_ok.insert(job.to_string(), rec.clone());
         }
         st.last.insert(job.to_string(), rec);
-        write_json(&self.state_path(), &st)
+        write_json(&self.state_path(), &st)?;
+        history
+    }
+
+    /// Where `job`'s run history is kept.
+    pub fn runs_path(&self, job: &str) -> PathBuf {
+        self.dir().join("runs").join(format!("{job}.json"))
+    }
+
+    /// `job`'s runs, newest first.
+    pub fn runs(&self, job: &str) -> Vec<RunRecord> {
+        read_json(&self.runs_path(job)).ok().flatten().unwrap_or_default()
+    }
+
+    /// Put `rec` first in `job`'s history, keeping at most `keep` runs.
+    fn add_run(&self, job: &str, rec: &RunRecord, keep: usize) -> Result<(), String> {
+        let mut runs = self.runs(job);
+        runs.insert(0, rec.clone());
+        self.keep_runs(job, &mut runs, keep)
+    }
+
+    /// Cut `job`'s history to its newest `keep` runs (none: the file goes).
+    pub fn trim_runs(&self, job: &str, keep: usize) -> Result<(), String> {
+        let mut runs = self.runs(job);
+        self.keep_runs(job, &mut runs, keep)
+    }
+
+    fn keep_runs(&self, job: &str, runs: &mut Vec<RunRecord>, keep: usize) -> Result<(), String> {
+        runs.truncate(keep);
+        let path = self.runs_path(job);
+        if runs.is_empty() {
+            return match fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", path.display())),
+                _ => Ok(()),
+            };
+        }
+        write_json(&path, runs)
+    }
+
+    /// A job was renamed: its run history and last runs follow it.
+    pub fn rename_runs(&self, old: &str, new: &str) -> Result<(), String> {
+        if old == new {
+            return Ok(());
+        }
+        let from = self.runs_path(old);
+        if from.exists() {
+            let to = self.runs_path(new);
+            let _ = fs::remove_file(&to);
+            fs::rename(&from, &to).map_err(|e| format!("{}: {e}", from.display()))?;
+        }
+        let mut st = self.load_state();
+        let mut changed = false;
+        for map in [&mut st.last, &mut st.last_ok] {
+            if let Some(r) = map.remove(old) {
+                map.insert(new.to_string(), r);
+                changed = true;
+            }
+        }
+        if let Some(c) = st.checks.remove(old) {
+            st.checks.insert(new.to_string(), c);
+            changed = true;
+        }
+        if let Some(t) = st.last_full_verify.remove(old) {
+            st.last_full_verify.insert(new.to_string(), t);
+            changed = true;
+        }
+        if changed { write_json(&self.state_path(), &st) } else { Ok(()) }
     }
 
     /// Keep the outcome of a check of `job`'s destination. A full check that

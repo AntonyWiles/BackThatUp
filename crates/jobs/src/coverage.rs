@@ -294,7 +294,7 @@ pub fn copy_of(job: &Job, source: &str, path: &str) -> Option<PathBuf> {
         return None;
     }
     let rel = rel_to(path, source).replace('/', "\\");
-    let dest = Path::new(&job.destination);
+    let dest = &job.dest_path();
     let base = match job.kind {
         Kind::Mirror | Kind::Update | Kind::Sync => dest.to_path_buf(),
         Kind::Folders => {

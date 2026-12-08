@@ -10,6 +10,7 @@ use btu_core::archive::Archive;
 use btu_core::{Compression, PartitionInfo, Repo, backup, forget, partition, testrestore, verify};
 
 use crate::config::{CheckKind, Job, Kind, RunRecord, State, Store, Vss};
+use crate::options::{Counts, RunInfo};
 use crate::watch::Watch;
 use crate::{folders, fsutil, mirror, sync};
 
@@ -88,10 +89,19 @@ fn blocks_done(d: u64, t: u64) -> String {
 /// Run one job now and record the result. Returns the record.
 pub fn run_job(store: &Store, job: &Job, progress: Progress) -> RunRecord {
     let started = now();
-    let result = crate::netshares::connect(job).and_then(|()| run_inner(store, job, progress));
-    let (ok, summary, warnings, unreadable) = match result {
-        Ok(o) => (true, o.summary, o.warnings, o.unreadable),
-        Err(e) => (false, e, 0, 0),
+    // A destination on a drive named by serial number or label: the drive
+    // that has it now.
+    let (job, result) = match job.resolved() {
+        Ok(j) => {
+            let r = crate::netshares::connect(&j).and_then(|()| run_inner(store, &j, progress));
+            (j, r)
+        }
+        Err(e) => (job.clone(), Err(e)),
+    };
+    let job = &job;
+    let (ok, summary, warnings, unreadable, counts) = match result {
+        Ok(o) => (true, o.summary, o.warnings, o.unreadable, o.counts),
+        Err(e) => (false, e, 0, 0, None),
     };
     let rec = RunRecord {
         started,
@@ -101,11 +111,40 @@ pub fn run_job(store: &Store, job: &Job, progress: Progress) -> RunRecord {
         warnings,
         unreadable,
         sources: job.sources.clone(),
+        kind: Some(job.kind),
+        counts,
+        info: Some(run_info(job)),
     };
     if let Err(e) = store.record(&job.name, rec.clone()) {
         progress(&format!("could not save run history: {e}"));
     }
     rec
+}
+
+/// Where `job` ran and the drives it used, for the run history.
+pub fn run_info(job: &Job) -> RunInfo {
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let user = match (env("USERDOMAIN"), env("USERNAME")) {
+        (d, u) if d.is_empty() => u,
+        (d, u) => format!("{d}\\{u}"),
+    };
+    let source = job.sources.first().cloned().unwrap_or_default();
+    let local = |p: &str| {
+        !p.is_empty() && !btu_git::is_github(p) && !crate::vdisk::is_virtual(p)
+            && btu_scan::partitions::parse_disk_source(p).is_none()
+    };
+    let src = if local(&source) { crate::volume::where_is(&source) } else { Default::default() };
+    let dst = if job.destination.is_empty() { Default::default() } else { crate::volume::where_is(&job.destination) };
+    RunInfo {
+        computer: env("COMPUTERNAME"),
+        user,
+        source,
+        source_serial: src.serial,
+        source_free: src.free,
+        dest: job.destination.clone(),
+        dest_serial: dst.serial,
+        dest_free: dst.free,
+    }
 }
 
 static CHILD_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -261,6 +300,7 @@ struct Outcome {
     summary: String,
     warnings: u64,
     unreadable: u64,
+    counts: Option<Counts>,
 }
 
 impl Outcome {
@@ -295,7 +335,13 @@ impl Outcome {
             summary,
             warnings,
             unreadable: errors.len() as u64,
+            counts: None,
         }
+    }
+
+    fn with(mut self, c: Counts) -> Outcome {
+        self.counts = Some(c);
+        self
     }
 }
 
@@ -303,6 +349,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
     job.validate()?;
     let cfg = store.load()?;
     let shared = cfg.skip.clone();
+    let options = job.options_in(&cfg);
     // Each source has its own skipped paths; mirror and sync have one source.
     let ignore = job
         .ignore_with(&job.sources[0], &shared)
@@ -313,6 +360,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
 
             let mut parts = Vec::new();
             let mut warnings = 0u64;
+            let mut counts = Counts::default();
             let mut unreadable: Vec<String> = Vec::new();
             let mut failed = Vec::new();
             // Destination lost data: shown first, even when the run fails.
@@ -378,6 +426,9 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                 });
                 match r {
                     Ok((id, snap, s)) => {
+                        counts.changed += s.files.saturating_sub(s.unchanged_files);
+                        counts.unchanged += s.unchanged_files;
+                        counts.bytes += s.bytes_stored;
                         unreadable.extend(snap.errors.iter().cloned());
                         parts.push(format!(
                             "{}: snapshot {}{}, {} files, {} new data",
@@ -461,7 +512,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
             }
             if failed.is_empty() {
                 lost.extend(parts);
-                Ok(Outcome::new(lost.join("; "), warnings, &unreadable, "read"))
+                Ok(Outcome::new(lost.join("; "), warnings, &unreadable, "read").with(counts))
             } else {
                 lost.extend(failed);
                 Err(lost.join("; "))
@@ -497,7 +548,13 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
             if job.check_copies {
                 record_copies(store, job, s.checked, &s.errors);
             }
-            Ok(Outcome::new(s.summary(), 0, &s.errors, "copied"))
+            let counts = Counts {
+                changed: s.copied,
+                unchanged: s.linked + s.link_failed,
+                bytes: s.bytes_copied,
+                ..Default::default()
+            };
+            Ok(Outcome::new(s.summary(), 0, &s.errors, "copied").with(counts))
         }
         Kind::Mirror | Kind::Update => {
             let opts = mirror::MirrorOpts {
@@ -505,6 +562,9 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                 delete_extra: job.kind == Kind::Mirror,
                 check_copies: job.check_copies,
                 dry_run: false,
+                decisions: options.decisions,
+                compare: options.compare,
+                copy: options.copy,
             };
             let dest = Path::new(&job.destination);
             let vmounts = crate::vdisk::Mounts::prepare(&job.sources, job.hyperv, &mut *progress)?;
@@ -524,22 +584,23 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
             }
             let mut summary = s.summary();
             prune_undo(job, &[dest], &mut summary, &mut s.errors);
-            Ok(Outcome::new(summary, 0, &s.errors, "copied"))
+            let counts = s.counts();
+            Ok(Outcome::new(summary, 0, &s.errors, "copied").with(counts))
         }
         Kind::Sync => {
             let (a, b) = (Path::new(&job.sources[0]), Path::new(&job.destination));
-            let mut s = sync::sync_with(
-                a,
-                b,
-                &ignore,
-                job.keep_deleted,
-                job.conflict,
-                &store.sync_state_path(&job.name),
-                &mut |cur| progress(cur),
-            )?;
+            let opts = sync::SyncOpts {
+                keep_deleted: job.keep_deleted,
+                conflict: job.conflict,
+                decisions: options.decisions,
+                compare: options.compare,
+                copy: options.copy,
+            };
+            let mut s = sync::sync_opts(a, b, &ignore, &opts, &store.sync_state_path(&job.name), &mut |cur| progress(cur))?;
             let mut summary = s.summary();
             prune_undo(job, &[a, b], &mut summary, &mut s.errors);
-            Ok(Outcome::new(summary, 0, &s.errors, "copied"))
+            let counts = s.counts();
+            Ok(Outcome::new(summary, s.left.len() as u64, &s.errors, "copied").with(counts))
         }
         Kind::Git => {
             let o = btu_git::backup(Path::new(&job.destination), &job.git_plan(false), &mut |s| progress(s))?;
@@ -563,7 +624,7 @@ pub fn discard_unfinished(job: &Job) -> Option<String> {
     if !matches!(job.kind, Kind::Partition) {
         return None;
     }
-    let path = job.backup_file();
+    let path = job.resolved_or_same().backup_file();
     match Archive::discard_unfinished(&path) {
         Ok((_, true)) => Some(format!("deleted {}: it held no finished backup", path.display())),
         Ok((n, false)) if n > 0 => {
@@ -1534,7 +1595,7 @@ fn sync_watches(
     for j in jobs.iter().filter(|j| j.enabled && j.watch && j.kind != Kind::Partition) {
         let mut folders = j.sources.clone();
         if j.kind == Kind::Sync {
-            folders.push(j.destination.clone());
+            folders.push(j.dest_path().to_string_lossy().into_owned());
         }
         for f in folders {
             wanted.push((j.name.clone(), f));

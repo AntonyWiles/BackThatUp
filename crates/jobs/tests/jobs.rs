@@ -284,6 +284,9 @@ fn skipped_paths_and_types_are_left_out() {
     write(&a.join("disk.iso/inside.txt"), "a"); // a folder, not a file type
     let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
     let job = Job {
+        options: Default::default(),
+        shared_options: None,
+        new_items: Vec::new(),
         name: "two".into(),
         kind: Kind::Versioned,
         sources: vec![s(&a), s(&b)],
@@ -350,6 +353,9 @@ fn saved_jobs_run_and_record_history() {
     let src = t.0.join("src");
     write(&src.join("doc.txt"), "hello");
     let job = Job {
+        options: Default::default(),
+        shared_options: None,
+        new_items: Vec::new(),
         name: "docs".into(),
         kind: Kind::Versioned,
         sources: vec![src.to_string_lossy().into_owned()],
@@ -418,6 +424,9 @@ fn saved_jobs_run_and_record_history() {
 
     // A mirror job.
     let m = Job {
+        options: Default::default(),
+        shared_options: None,
+        new_items: Vec::new(),
         name: "mirror".into(),
         kind: Kind::Mirror,
         destination: t.0.join("copy").to_string_lossy().into_owned(),
@@ -457,6 +466,9 @@ fn the_shared_skip_list_applies_to_jobs_that_use_it() {
     store.save(&cfg).unwrap();
 
     let job = Job {
+        options: Default::default(),
+        shared_options: None,
+        new_items: Vec::new(),
         name: "v".into(),
         kind: Kind::Versioned,
         sources: vec![s(&src)],
@@ -502,6 +514,9 @@ fn the_shared_skip_list_applies_to_jobs_that_use_it() {
 
     // A mirror job that turns the shared list off copies everything.
     let all = Job {
+        options: Default::default(),
+        shared_options: None,
+        new_items: Vec::new(),
         name: "m".into(),
         kind: Kind::Mirror,
         destination: s(&t.0.join("copy")),
@@ -518,6 +533,9 @@ fn the_shared_skip_list_applies_to_jobs_that_use_it() {
 
     // ...and with it on, the mirror leaves the same things out.
     let some = Job {
+        options: Default::default(),
+        shared_options: None,
+        new_items: Vec::new(),
         name: "m2".into(),
         kind: Kind::Mirror,
         destination: s(&t.0.join("copy2")),
@@ -565,6 +583,9 @@ fn verify_job(t: &TempDir, name: &str, verify: bool, full_days: u32) -> Job {
         age(&f);
     }
     let job = Job {
+        options: Default::default(),
+        shared_options: None,
+        new_items: Vec::new(),
         name: name.into(),
         kind: Kind::Versioned,
         sources: vec![src.to_string_lossy().into_owned()],
@@ -631,6 +652,9 @@ fn quick_verify_after_each_run_finds_missing_data() {
 
     // Without verify the same repository runs "ok": the check is what saw it.
     let off = Job {
+        options: Default::default(),
+        shared_options: None,
+        new_items: Vec::new(),
         verify: false,
         compare_source: false,
         ..job
@@ -712,6 +736,9 @@ fn full_verify_runs_when_due_and_finds_damage() {
     // The old snapshots still need the removed chunk; forget them so only
     // the new one is checked.
     let keep_new = Job {
+        options: Default::default(),
+        shared_options: None,
+        new_items: Vec::new(),
         retention: Retention {
             last: 1,
             ..Default::default()
@@ -748,6 +775,9 @@ fn s(p: &Path) -> String {
 
 fn plain_job(name: &str, kind: Kind, sources: &[&Path], dest: &Path) -> Job {
     Job {
+        options: Default::default(),
+        shared_options: None,
+        new_items: Vec::new(),
         name: name.into(),
         kind,
         sources: sources.iter().map(|p| s(p)).collect(),
@@ -1319,6 +1349,9 @@ fn partition_job_validation_and_options() {
     use btu_jobs::{PARTITION_DEFAULT_EXCLUDES, Vss};
 
     let base = || Job {
+        options: Default::default(),
+        shared_options: None,
+        new_items: Vec::new(),
         name: "sys".into(),
         kind: Kind::Partition,
         sources: vec![r"C:\".into()],

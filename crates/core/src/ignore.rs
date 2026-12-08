@@ -42,15 +42,74 @@ pub struct Ignore {
     /// Unlike a `*.iso` rule, a folder called `x.iso` is not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub types: Vec<String>,
+    /// Folders that don't take new files or folders: only what was there
+    /// when the rule was made. Not kept in snapshots (the lists can be long).
+    #[serde(skip)]
+    known: Vec<Known>,
+}
+
+/// One "no new items" folder, see [`Ignore::add_known`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Known {
+    /// The folder, relative to the source, lowercase, `/`-separated; empty
+    /// for the source itself.
+    prefix: String,
+    /// New files are taken.
+    files: bool,
+    /// New folders are taken.
+    folders: bool,
+    /// What is not new: paths relative to the folder, lowercase.
+    names: std::collections::BTreeSet<String>,
 }
 
 impl Ignore {
     pub const fn new() -> Self {
-        Ignore { rules: Vec::new(), max_size: None, types: Vec::new() }
+        Ignore { rules: Vec::new(), max_size: None, types: Vec::new(), known: Vec::new() }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty() && self.max_size.is_none() && self.types.is_empty()
+        self.rules.is_empty() && self.max_size.is_none() && self.types.is_empty() && self.known.is_empty()
+    }
+
+    /// Inside the folder `prefix` (relative to the source; empty: the source
+    /// itself), and its subfolders unless they have a rule of their own,
+    /// leave out files (`files` off) or folders (`folders` off) that are not
+    /// in `known` (paths relative to that folder): the ones that appeared
+    /// after the rule was made. The deepest rule above an item decides.
+    pub fn add_known(&mut self, prefix: &str, files: bool, folders: bool, known: &[String]) {
+        let norm = |s: &str| s.replace('\\', "/").trim_matches('/').to_lowercase();
+        let prefix = norm(prefix);
+        self.known.retain(|k| k.prefix != prefix);
+        self.known.push(Known {
+            prefix,
+            files,
+            folders,
+            names: known.iter().map(|k| norm(k)).filter(|k| !k.is_empty()).collect(),
+        });
+    }
+
+    /// Is `rel` new in a folder that takes no new items of its kind?
+    fn new_item(&self, lower: &str, is_dir: bool) -> bool {
+        let mut best: Option<(&Known, &str)> = None;
+        for k in &self.known {
+            let sub = if k.prefix.is_empty() {
+                Some(lower)
+            } else {
+                lower.strip_prefix(k.prefix.as_str()).and_then(|r| r.strip_prefix('/'))
+            };
+            if let Some(sub) = sub.filter(|s| !s.is_empty())
+                && best.is_none_or(|(b, _)| k.prefix.len() > b.prefix.len())
+            {
+                best = Some((k, sub));
+            }
+        }
+        match best {
+            Some((k, sub)) => {
+                let takes_new = if is_dir { k.folders } else { k.files };
+                !takes_new && !k.names.contains(sub)
+            }
+            None => false,
+        }
     }
 
     /// Skip files of this type: `iso`, `.iso` or `*.iso`.
@@ -194,6 +253,9 @@ impl Ignore {
                     && name.ends_with(t.as_str())
                     && name.as_bytes()[name.len() - t.len() - 1] == b'.'
             });
+        }
+        if !out && !self.known.is_empty() {
+            out = self.new_item(&lower, is_dir);
         }
         out
     }
@@ -356,5 +418,31 @@ mod tests {
         assert_eq!(parse_size("500M"), Some(500 << 20));
         assert_eq!(parse_size("x"), None);
         assert_eq!(parse_size("5 parsecs"), None);
+    }
+
+    #[test]
+    fn folders_that_take_no_new_items() {
+        let mut i = Ignore::new();
+        let known: Vec<String> = ["a.txt", "Sub", "sub/old.txt"].iter().map(|s| s.to_string()).collect();
+        i.add_known("Docs", false, true, &known);
+        assert!(!i.excluded("docs", true, 0), "the folder itself");
+        assert!(!i.excluded("docs/A.TXT", false, 1));
+        assert!(i.excluded("docs/b.txt", false, 1), "a new file");
+        assert!(!i.excluded("docs/newdir", true, 0), "new folders are taken");
+        assert!(i.excluded("docs/newdir/x.txt", false, 1), "inherited");
+        assert!(!i.excluded("docs/sub/old.txt", false, 1));
+        assert!(i.excluded("docs/sub/new.txt", false, 1));
+        assert!(!i.excluded("other/b.txt", false, 1), "outside the folder");
+        assert!(!i.excluded("docsx/b.txt", false, 1));
+        // A deeper rule of its own takes everything new again.
+        i.add_known("docs/sub", true, true, &[]);
+        assert!(!i.excluded("docs/sub/new.txt", false, 1));
+        assert!(i.excluded("docs/c.txt", false, 1));
+        // The source itself, folders only.
+        let mut r = Ignore::new();
+        r.add_known("", true, false, &["keep".to_string()]);
+        assert!(!r.excluded("keep", true, 0));
+        assert!(r.excluded("fresh", true, 0));
+        assert!(!r.excluded("fresh.txt", false, 1));
     }
 }

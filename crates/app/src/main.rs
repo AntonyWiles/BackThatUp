@@ -179,13 +179,70 @@ JOBS (saved backups that can run by themselves):
         --conflict C                sync: a file changed on both sides; keepboth
                                     (default: newer wins, the other is kept renamed
                                     '(conflict ...)') | newer (newer wins, the other
-                                    goes to .btu-deleted)
+                                    goes to .btu-deleted) | source | destination
+                                    (that side wins) | skip (both left as they are)
         --check-copies              mirror/update/folders: read every copied file
                                     back and compare it with the original
         --no-loose                  git: leave out the server folder's loose-backups
+        --dest %SERIAL=1A2B-3C4D%\\DIR | %LABEL=Backup%\\DIR
+                                    The destination on whichever drive has that
+                                    volume serial number or label now ('btu volume')
+        Decisions (mirror/update; --sync-deleted and --empty-source also sync):
+        --only-source copy|skip     a file only in the source (default: copy)
+        --only-dest auto|delete|keep|copyback
+                                    a file only in the destination (auto: a mirror
+                                    deletes it, an update keeps it)
+        --differ replace|ifnewer|newer|skip
+                                    a file both have that differs (default: the
+                                    source's replaces it; ifnewer: only when newer;
+                                    newer: the newer one wins, either way)
+        --empty-source create|skip  an empty folder only in the source
+        --empty-dest auto|delete|keep
+                                    a folder only in the destination, once empty
+        --sync-deleted delete|restore
+                                    sync: a file deleted on one side (default:
+                                    delete it on the other; restore: copy it back)
+        Compare (mirror/update/sync):
+        --compare-content | --compare-dates
+                                    read files of the same size and compare their
+                                    bytes / trust size and modified time (default)
+        --time-tolerance SECS       times this far apart count as the same
+        --ignore-dst | --no-ignore-dst
+                                    times exactly one hour apart count as the same
+        --no-fat-tolerance | --fat-tolerance
+                                    the 2-second leeway for FAT/exFAT drives (on)
+        Copy (mirror/update/sync):
+        --no-attributes | --attributes      copies get no read-only/hidden/system
+        --copy-created | --no-copy-created  give copies the original's created time
+        --copy-permissions | --no-copy-permissions
+                                    give copies the original's access list
+        --retries N, --retry-wait SECS      try locked files again (default: 0, 5 s)
+        --keep-runs N               runs kept in the job's history (default: 50)
+        --options SET | none        use the shared options SET (see 'btu options')
+                                    instead of the job's own
+    job options <name> [the options above]
+                                    Show a job's decisions, compare, copy and history
+                                    options, or change them (and --dest)
+    job new-items <name> <folder> --files on|off --folders on|off
+                                    Whether new files / new folders that appear in
+                                    the folder (and its subfolders) are taken; off
+                                    takes only what is there now
+    job know <name> <path>          Take this new file or folder after all
     job list                        Jobs, schedules, next run and when each last ran
     job remove <name>
     job enable <name> | job disable <name>
+    options                         Shared option sets: decisions, compare, copy and
+                                    history options that several jobs use
+    options add <set> [--from JOB] [the options above]
+    options set <set> [the options above] | options rename <set> <new>
+    options remove <set>            Jobs using it go back to their own options
+    history <name> [--last N] [--keep N] [--clear]
+                                    Every run of a job: result, start, computer and
+                                    user, both drives' serial number and free space,
+                                    files changed and unchanged; --keep N keeps the
+                                    newest N runs from now on
+    volume [PATH]                   Drives with their serial number and label; with a
+                                    path, the ways to name its drive
     run <name> | run --due | run --all
                                     Run a job now / every job that is due / all
     destination <name> [--check | --full-check | --delete ID,ID | --reclaim]
@@ -438,6 +495,9 @@ fn main() -> ExitCode {
         "prune" => Args::parse(rest, &[], &["--dry-run"]).and_then(|a| cmd_prune(&a)),
         "log" => Args::parse(rest, &["--lines"], &[]).and_then(|a| cmd_log(&a)),
         "job" => cmd_job(&store, rest),
+        "options" => cmd_options(&store, rest),
+        "history" => cmd_history(&store, rest),
+        "volume" => cmd_volume(rest),
         "skip" => cmd_skip(&store, rest),
         "run" => Args::parse(rest, &[], &["--due", "--all", "--progress"]).and_then(|a| cmd_run(&store, &a)),
         "destination" => Args::parse(rest, &["--delete"], &["--check", "--full-check", "--reclaim"])
@@ -2035,8 +2095,14 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     "--skip-type",
                     "--undo-days",
                     "--conflict",
+                    OPTION_VALUES[0], OPTION_VALUES[1], OPTION_VALUES[2], OPTION_VALUES[3], OPTION_VALUES[4],
+                    OPTION_VALUES[5], OPTION_VALUES[6], OPTION_VALUES[7], OPTION_VALUES[8], OPTION_VALUES[9],
+                    OPTION_VALUES[10],
                 ],
                 &[
+                    OPTION_FLAGS[0], OPTION_FLAGS[1], OPTION_FLAGS[2], OPTION_FLAGS[3], OPTION_FLAGS[4],
+                    OPTION_FLAGS[5], OPTION_FLAGS[6], OPTION_FLAGS[7], OPTION_FLAGS[8], OPTION_FLAGS[9],
+                    OPTION_FLAGS[10], OPTION_FLAGS[11],
                     "--watch",
                     "--verify",
                     "--no-compare",
@@ -2071,8 +2137,9 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
             let compression = a.compression()?;
             let conflict = match a.opt("--conflict") {
                 None => btu_jobs::Conflict::default(),
-                Some(c) => btu_jobs::Conflict::parse(c)
-                    .ok_or_else(|| format!("unknown --conflict '{c}' (keepboth or newer)"))?,
+                Some(c) => btu_jobs::Conflict::parse(c).ok_or_else(|| {
+                    format!("unknown --conflict '{c}' (keepboth, newer, source, destination or skip)")
+                })?,
             };
             let abs = |s: &str| {
                 std::path::absolute(s)
@@ -2091,7 +2158,8 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     }
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            let dest = abs(a.opt("--dest").ok_or("--dest is required")?)?;
+            let dest = a.opt("--dest").ok_or("--dest is required")?;
+            let dest = if btu_jobs::volume::is_named(dest) { dest.trim().to_string() } else { abs(dest)? };
             let (exclude, max_size) = a.exclude_rules()?;
             let mut exclude: Vec<String> = exclude
                 .into_iter()
@@ -2112,7 +2180,12 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
             } else {
                 vss_mode(&a)?
             };
-            let job = Job {
+            let mut options = btu_jobs::Options::default();
+            apply_options(&a, &mut options)?;
+            let mut job = Job {
+                options,
+                shared_options: None,
+                new_items: Vec::new(),
                 name: p[0].clone(),
                 kind,
                 sources,
@@ -2167,8 +2240,9 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 conflict,
                 check_copies: a.flag("--check-copies"),
             };
-            job.validate()?;
             let mut cfg = store.load()?;
+            use_options(&a, &cfg, &mut job)?;
+            job.validate()?;
             if cfg
                 .jobs
                 .iter()
@@ -2212,6 +2286,15 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     if j.watch { " + on change" } else { "" }
                 );
                 println!("    {} -> {}", j.sources.join(", "), j.destination);
+                if let Some(d) = btu_jobs::volume::describe(&j.destination) {
+                    println!("    destination drive: {d}");
+                }
+                if let Some(set) = &j.shared_options {
+                    println!("    options: the shared set '{set}'");
+                }
+                for n in &j.new_items {
+                    println!("    new items in {}: {}", n.folder, new_items_words(n.files, n.folders));
+                }
                 if let Some(t) = runner::next_run(j, &state, now) {
                     if t <= now {
                         println!("    next run: due now");
@@ -2288,6 +2371,87 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "options" => {
+            let mut values: Vec<&str> = OPTION_VALUES.to_vec();
+            values.extend(["--dest", "--conflict"]);
+            let a = Args::parse(rest, &values, &OPTION_FLAGS)?;
+            let p = a.positional(1, 0, "job options <name> [options]")?;
+            let mut cfg = store.load()?;
+            let i = job_index(&cfg, &p[0])?;
+            let mut job = cfg.jobs[i].clone();
+            let mut changed = apply_options(&a, &mut job.options)?;
+            changed |= use_options(&a, &cfg, &mut job)?;
+            if let Some(d) = a.opt("--dest") {
+                job.destination = if btu_jobs::volume::is_named(d) {
+                    d.trim().to_string()
+                } else {
+                    std::path::absolute(d).map_err(|e| format!("{d}: {e}"))?.to_string_lossy().into_owned()
+                };
+                changed = true;
+            }
+            if let Some(c) = a.opt("--conflict") {
+                job.conflict = btu_jobs::Conflict::parse(c).ok_or_else(|| format!("unknown --conflict '{c}'"))?;
+                changed = true;
+            }
+            if changed {
+                job.validate()?;
+                let old = cfg.jobs[i].name.clone();
+                cfg.check_destination(&job, Some(old.as_str()))?;
+                cfg.jobs[i] = job.clone();
+                store.save(&cfg)?;
+                let keep = job.options_in(&cfg).keep_runs;
+                store.trim_runs(&job.name, keep as usize)?;
+                println!("Saved job '{}'", job.name);
+            }
+            println!("{} -> {}", job.sources.join(", "), job.destination);
+            if let Some(d) = btu_jobs::volume::describe(&job.destination) {
+                println!("destination drive: {d}");
+            }
+            if job.kind == btu_jobs::Kind::Sync {
+                println!("changed on both sides: {}", job.conflict.words());
+            }
+            match &job.shared_options {
+                Some(n) => println!("options: the shared set '{n}'"),
+                None => println!("options: the job's own"),
+            }
+            print_options(&job.options_in(&cfg));
+            Ok(())
+        }
+        "new-items" => {
+            let a = Args::parse(rest, &["--files", "--folders"], &[])?;
+            let p = a.positional(2, 0, "job new-items <name> <folder> --files on|off --folders on|off")?;
+            let mut cfg = store.load()?;
+            let i = job_index(&cfg, &p[0])?;
+            let folder = std::path::absolute(&p[1]).map_err(|e| format!("{}: {e}", p[1]))?.to_string_lossy().into_owned();
+            let (now_files, now_folders, _) = btu_jobs::options::new_items_state(&cfg.jobs[i].new_items, &folder);
+            let onoff = |name: &str, cur: bool| -> Result<bool, String> {
+                match a.opt(name) {
+                    None => Ok(cur),
+                    Some("on") => Ok(true),
+                    Some("off") => Ok(false),
+                    Some(o) => Err(format!("{name} is on or off, not '{o}'")),
+                }
+            };
+            let (files, folders) = (onoff("--files", now_files)?, onoff("--folders", now_folders)?);
+            let mut job = cfg.jobs[i].clone();
+            btu_jobs::options::set_new_items(&mut job.new_items, &folder, files, folders)?;
+            job.validate()?;
+            cfg.jobs[i] = job;
+            store.save(&cfg)?;
+            println!("{folder}: {}", new_items_words(files, folders));
+            Ok(())
+        }
+        "know" => {
+            let a = Args::parse(rest, &[], &[])?;
+            let p = a.positional(2, 0, "job know <name> <path>")?;
+            let mut cfg = store.load()?;
+            let i = job_index(&cfg, &p[0])?;
+            let path = std::path::absolute(&p[1]).map_err(|e| format!("{}: {e}", p[1]))?.to_string_lossy().into_owned();
+            btu_jobs::options::know(&mut cfg.jobs[i].new_items, &path);
+            store.save(&cfg)?;
+            println!("{path} is taken");
+            Ok(())
+        }
         "remove" | "enable" | "disable" => {
             let a = Args::parse(rest, &[], &[])?;
             let p = a.positional(1, 0, &format!("job {sub} <name>"))?;
@@ -2300,6 +2464,7 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
             match sub.as_str() {
                 "remove" => {
                     let j = cfg.jobs.remove(i);
+                    store.trim_runs(&j.name, 0)?;
                     println!("Removed job '{}' (its backups are untouched)", j.name);
                 }
                 "enable" => cfg.jobs[i].enabled = true,
@@ -2309,6 +2474,331 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
         }
         other => Err(format!("unknown job command '{other}'")),
     }
+}
+
+/// Options that take a value, shared by `job add`, `job options` and
+/// `options add|set`.
+const OPTION_VALUES: [&str; 11] = [
+    "--only-source",
+    "--only-dest",
+    "--differ",
+    "--empty-source",
+    "--empty-dest",
+    "--sync-deleted",
+    "--time-tolerance",
+    "--retries",
+    "--retry-wait",
+    "--keep-runs",
+    "--options",
+];
+
+/// Their on/off switches.
+const OPTION_FLAGS: [&str; 12] = [
+    "--compare-content",
+    "--compare-dates",
+    "--ignore-dst",
+    "--no-ignore-dst",
+    "--no-fat-tolerance",
+    "--fat-tolerance",
+    "--no-attributes",
+    "--attributes",
+    "--copy-created",
+    "--no-copy-created",
+    "--copy-permissions",
+    "--no-copy-permissions",
+];
+
+/// Set what the command line names in `o`. True if anything was given.
+fn apply_options(a: &Args, o: &mut btu_jobs::Options) -> Result<bool, String> {
+    use btu_jobs::options::{Differ, EmptyDest, EmptySource, OnlyDest, OnlySource, SyncDeleted};
+    let mut any = false;
+    macro_rules! pick {
+        ($flag:literal, $ty:ty, $field:expr) => {
+            if let Some(v) = a.opt($flag) {
+                $field = <$ty>::parse(v).ok_or_else(|| format!("{} is {}, not '{v}'", $flag, <$ty>::names()))?;
+                any = true;
+            }
+        };
+    }
+    pick!("--only-source", OnlySource, o.decisions.only_source);
+    pick!("--only-dest", OnlyDest, o.decisions.only_dest);
+    pick!("--differ", Differ, o.decisions.differ);
+    pick!("--empty-source", EmptySource, o.decisions.empty_source);
+    pick!("--empty-dest", EmptyDest, o.decisions.empty_dest);
+    pick!("--sync-deleted", SyncDeleted, o.decisions.sync_deleted);
+    for (on, off, field) in [
+        ("--compare-content", "--compare-dates", &mut o.compare.content),
+        ("--ignore-dst", "--no-ignore-dst", &mut o.compare.ignore_dst),
+        ("--fat-tolerance", "--no-fat-tolerance", &mut o.compare.fat),
+        ("--attributes", "--no-attributes", &mut o.copy.attributes),
+        ("--copy-created", "--no-copy-created", &mut o.copy.created),
+        ("--copy-permissions", "--no-copy-permissions", &mut o.copy.permissions),
+    ] {
+        if a.flag(on) && a.flag(off) {
+            return Err(format!("{on} and {off} together"));
+        }
+        if a.flag(on) || a.flag(off) {
+            *field = a.flag(on);
+            any = true;
+        }
+    }
+    for (flag, field) in [
+        ("--time-tolerance", &mut o.compare.tolerance_secs),
+        ("--retries", &mut o.copy.retries),
+        ("--retry-wait", &mut o.copy.retry_wait),
+        ("--keep-runs", &mut o.keep_runs),
+    ] {
+        if let Some(n) = a.num(flag)? {
+            *field = n;
+            any = true;
+        }
+    }
+    Ok(any)
+}
+
+/// `--options SET|none`: use a shared set, or the job's own. True if given.
+fn use_options(a: &Args, cfg: &btu_jobs::Config, job: &mut Job) -> Result<bool, String> {
+    let Some(set) = a.opt("--options") else { return Ok(false) };
+    if set.eq_ignore_ascii_case("none") {
+        job.shared_options = None;
+    } else {
+        let s = cfg
+            .shared
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(set))
+            .ok_or_else(|| format!("no shared options called '{set}' (see 'btu options')"))?;
+        job.shared_options = Some(s.name.clone());
+    }
+    Ok(true)
+}
+
+fn job_index(cfg: &btu_jobs::Config, name: &str) -> Result<usize, String> {
+    cfg.jobs
+        .iter()
+        .position(|j| j.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| format!("no job called '{name}'"))
+}
+
+fn new_items_words(files: bool, folders: bool) -> &'static str {
+    match (files, folders) {
+        (true, true) => "new files and folders are taken",
+        (false, true) => "new files are left out, new folders taken",
+        (true, false) => "new folders are left out, new files taken",
+        (false, false) => "new files and folders are left out",
+    }
+}
+
+fn print_options(o: &btu_jobs::Options) {
+    let d = &o.decisions;
+    println!("decisions:");
+    println!("    only in the source: {}", d.only_source.words());
+    println!("    only in the destination: {}", d.only_dest.words());
+    println!("    on both, different: {}", d.differ.words());
+    println!("    empty folder only in the source: {}", d.empty_source.words());
+    println!("    folder only in the destination: {}", d.empty_dest.words());
+    println!("    sync, deleted on one side: {}", d.sync_deleted.words());
+    let c = &o.compare;
+    println!("compare:");
+    println!(
+        "    {}",
+        if c.content { "by content (files of the same size are read)" } else { "by size and modified time" }
+    );
+    if c.tolerance_secs > 0 {
+        println!("    times up to {} s apart count as the same", c.tolerance_secs);
+    }
+    if c.ignore_dst {
+        println!("    times exactly an hour apart count as the same");
+    }
+    if !c.fat {
+        println!("    no 2-second leeway for FAT drives");
+    }
+    let k = &o.copy;
+    println!("copy:");
+    println!("    attributes: {}", if k.attributes { "kept" } else { "dropped" });
+    println!("    created time: {}", if k.created { "kept" } else { "when copied" });
+    println!("    permissions: {}", if k.permissions { "copied" } else { "inherited from the destination" });
+    match k.retries {
+        0 => println!("    locked files: not retried"),
+        n => println!("    locked files: tried {n} more times, {} s apart", k.retry_wait),
+    }
+    println!("history: the last {} runs", o.keep_runs);
+}
+
+/// `btu options ...`: the shared option sets.
+fn cmd_options(store: &Store, rest: &[String]) -> Result<(), String> {
+    let mut cfg = store.load()?;
+    let Some((sub, rest)) = rest.split_first() else {
+        if cfg.shared.is_empty() {
+            println!("No shared options yet. Make a set with 'btu options add <set> [--from JOB]'.");
+        }
+        for s in &cfg.shared {
+            let users: Vec<&str> = cfg
+                .jobs
+                .iter()
+                .filter(|j| j.shared_options.as_deref() == Some(s.name.as_str()))
+                .map(|j| j.name.as_str())
+                .collect();
+            println!(
+                "{}  (used by {})",
+                s.name,
+                if users.is_empty() { "no job".to_string() } else { users.join(", ") }
+            );
+            print_options(&s.options);
+            println!();
+        }
+        return Ok(());
+    };
+    let find = |cfg: &btu_jobs::Config, n: &str| {
+        cfg.shared
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(n))
+            .ok_or_else(|| format!("no shared options called '{n}'"))
+    };
+    match sub.as_str() {
+        "add" | "set" => {
+            let mut values: Vec<&str> = OPTION_VALUES.iter().copied().filter(|v| *v != "--options").collect();
+            if sub == "add" {
+                values.push("--from");
+            }
+            let a = Args::parse(rest, &values, &OPTION_FLAGS)?;
+            let p = a.positional(1, 0, &format!("options {sub} <set> [options]"))?;
+            let name = p[0].trim().to_string();
+            if sub == "add" {
+                if name.is_empty() || name.eq_ignore_ascii_case("none") {
+                    return Err(format!("'{name}' can't name a set"));
+                }
+                if find(&cfg, &name).is_ok() {
+                    return Err(format!("there are already shared options called '{name}'"));
+                }
+                let mut options = match a.opt("--from") {
+                    Some(j) => {
+                        let job = &cfg.jobs[job_index(&cfg, j)?];
+                        job.options_in(&cfg)
+                    }
+                    None => btu_jobs::Options::default(),
+                };
+                apply_options(&a, &mut options)?;
+                cfg.shared.push(btu_jobs::SharedOptions { name: name.clone(), options });
+                store.save(&cfg)?;
+                println!("Added the shared options '{name}'; use them with 'btu job options <job> --options {name}'");
+            } else {
+                let i = find(&cfg, &name)?;
+                apply_options(&a, &mut cfg.shared[i].options)?;
+                store.save(&cfg)?;
+                let keep = cfg.shared[i].options.keep_runs as usize;
+                let set = cfg.shared[i].name.clone();
+                for j in cfg.jobs.iter().filter(|j| j.shared_options.as_deref() == Some(set.as_str())) {
+                    store.trim_runs(&j.name, keep)?;
+                }
+                println!("Saved '{set}'");
+                print_options(&cfg.shared[i].options);
+            }
+            Ok(())
+        }
+        "rename" => {
+            let a = Args::parse(rest, &[], &[])?;
+            let p = a.positional(2, 0, "options rename <set> <new name>")?;
+            let i = find(&cfg, &p[0])?;
+            let new = p[1].trim().to_string();
+            if new.is_empty() || new.eq_ignore_ascii_case("none") || cfg.shared.iter().any(|s| s.name.eq_ignore_ascii_case(&new)) {
+                return Err(format!("'{new}' can't be used"));
+            }
+            let old = std::mem::replace(&mut cfg.shared[i].name, new.clone());
+            for j in cfg.jobs.iter_mut().filter(|j| j.shared_options.as_deref() == Some(old.as_str())) {
+                j.shared_options = Some(new.clone());
+            }
+            store.save(&cfg)?;
+            println!("Renamed '{old}' to '{new}'");
+            Ok(())
+        }
+        "remove" => {
+            let a = Args::parse(rest, &[], &[])?;
+            let p = a.positional(1, 0, "options remove <set>")?;
+            let i = find(&cfg, &p[0])?;
+            let s = cfg.shared.remove(i);
+            for j in cfg.jobs.iter_mut().filter(|j| j.shared_options.as_deref() == Some(s.name.as_str())) {
+                j.shared_options = None;
+                println!("'{}' goes back to its own options", j.name);
+            }
+            store.save(&cfg)?;
+            println!("Removed '{}'", s.name);
+            Ok(())
+        }
+        other => Err(format!("unknown options command '{other}' (add, set, rename or remove)")),
+    }
+}
+
+/// `btu history <job>`: every run the job's history keeps.
+fn cmd_history(store: &Store, rest: &[String]) -> Result<(), String> {
+    let a = Args::parse(rest, &["--last", "--keep"], &["--clear"])?;
+    let p = a.positional(1, 0, "history <name> [--last N] [--keep N] [--clear]")?;
+    let mut cfg = store.load()?;
+    let i = job_index(&cfg, &p[0])?;
+    let name = cfg.jobs[i].name.clone();
+    if a.flag("--clear") {
+        store.trim_runs(&name, 0)?;
+        println!("Cleared the run history of '{name}'");
+        return Ok(());
+    }
+    if let Some(k) = a.num("--keep")? {
+        let job = &mut cfg.jobs[i];
+        match job.shared_options.clone().and_then(|n| cfg.shared.iter().position(|s| s.name == n)) {
+            Some(s) => cfg.shared[s].options.keep_runs = k,
+            None => job.options.keep_runs = k,
+        }
+        store.save(&cfg)?;
+        store.trim_runs(&name, k as usize)?;
+        println!("'{name}' keeps its last {k} runs");
+    }
+    let runs = store.runs(&name);
+    if runs.is_empty() {
+        println!("'{name}' has no runs in its history yet");
+        return Ok(());
+    }
+    let last = a.num("--last")?.map_or(runs.len(), |n| n as usize);
+    let free = |f: Option<u64>| f.map(btu_scan::human_bytes).unwrap_or_default();
+    for r in runs.iter().take(last) {
+        println!(
+            "{}  {}  {}s  {}",
+            time::format(r.started),
+            if r.ok { "Success" } else { "FAILED " },
+            r.finished.saturating_sub(r.started),
+            r.kind.map(|k| k.as_str()).unwrap_or("")
+        );
+        if let Some(i) = &r.info {
+            println!("    on {} as {}", i.computer, i.user);
+            println!("    source {} (serial {}, {} free)", i.source, i.source_serial, free(i.source_free));
+            println!("    destination {} (serial {}, {} free)", i.dest, i.dest_serial, free(i.dest_free));
+        }
+        if let Some(c) = &r.counts {
+            println!(
+                "    {} changed, {} unchanged; {} by date, {} by size; {} only in the source, {} only in the destination; {} deleted; {} written",
+                c.changed, c.unchanged, c.by_date, c.by_size, c.only_source, c.only_dest, c.deleted,
+                btu_scan::human_bytes(c.bytes)
+            );
+        }
+        println!("    {}", r.summary);
+    }
+    Ok(())
+}
+
+/// `btu volume [path]`: the drives' serial numbers and labels.
+fn cmd_volume(rest: &[String]) -> Result<(), String> {
+    let a = Args::parse(rest, &[], &[])?;
+    let p = a.positional(0, 1, "volume [path]")?;
+    if let Some(path) = p.first() {
+        if let Some(d) = btu_jobs::volume::describe(path) {
+            println!("{path}: {d}");
+        }
+        for alt in btu_jobs::volume::alternatives(path) {
+            println!("{alt}");
+        }
+        return Ok(());
+    }
+    for v in btu_jobs::volume::volumes() {
+        println!("{}  serial {}  {}", v.root, v.serial, if v.label.is_empty() { "(no label)" } else { &v.label });
+    }
+    Ok(())
 }
 
 /// `btu skip ...`: show or change the shared skip list.

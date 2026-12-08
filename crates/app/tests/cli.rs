@@ -2862,3 +2862,67 @@ fn partition_image_cli_snapshots_ls_verify_test_restore_and_restore() {
     t.run(&["restore", s(&repo_dir), "latest", s(&t.p("x.img")), "--only", "foo"])
         .fails("raw partition images are restored whole");
 }
+
+#[test]
+fn job_options_shared_sets_history_and_named_drives() {
+    let t = T::new("jobopts");
+    let (src, dest) = (t.p("src"), t.p("dst"));
+    write(&src.join("a.txt"), b"a");
+    write(&src.join("docs/old.txt"), b"o");
+    write(&dest.join("extra.txt"), b"x");
+
+    // Decisions on the command line: a mirror that keeps what only the
+    // destination has.
+    t.run(&[
+        "job", "add", "M", "--kind", "mirror", "--source", s(&src), "--dest", s(&dest),
+        "--only-dest", "keep", "--differ", "ifnewer", "--retries", "2", "--retry-wait", "1",
+        "--keep-runs", "2", "--compare-content", "--copy-created",
+    ])
+    .ok();
+    let j = t.store().load().unwrap().jobs[0].clone();
+    assert_eq!(j.options.decisions.only_dest, btu_jobs::OnlyDest::Keep);
+    assert_eq!(j.options.decisions.differ, btu_jobs::Differ::IfNewer);
+    assert!(j.options.compare.content && j.options.copy.created);
+    assert_eq!((j.options.copy.retries, j.options.copy.retry_wait, j.options.keep_runs), (2, 1, 2));
+    t.run(&["job", "add", "X", "--kind", "mirror", "--source", s(&src), "--dest", s(&t.p("d2")), "--differ", "sideways"])
+        .fails("--differ is replace, ifnewer, newer, skip");
+
+    // Folders that take no new files.
+    t.run(&["job", "new-items", "M", s(&src.join("docs")), "--files", "off"]).ok().says("new files are left out");
+    write(&src.join("docs/new.txt"), b"n");
+    for _ in 0..3 {
+        t.run(&["run", "M"]).ok();
+    }
+    assert!(dest.join("extra.txt").exists() && dest.join("docs/old.txt").exists());
+    assert!(!dest.join("docs/new.txt").exists());
+    t.run(&["job", "know", "M", s(&src.join("docs/new.txt"))]).ok();
+    t.run(&["run", "M"]).ok();
+    assert!(dest.join("docs/new.txt").exists());
+
+    // The history keeps the newest two runs.
+    let h = t.run(&["history", "M"]).ok();
+    h.says("Success").says("changed");
+    assert_eq!(t.store().runs("M").len(), 2);
+    t.run(&["history", "M", "--keep", "1"]).ok();
+    assert_eq!(t.store().runs("M").len(), 1);
+
+    // A shared set, made from the job, used by it, renamed and removed.
+    t.run(&["options", "add", "Careful", "--from", "M", "--only-dest", "copyback"]).ok();
+    t.run(&["job", "options", "M", "--options", "Careful"]).ok().says("the shared set 'Careful'");
+    t.run(&["options", "rename", "Careful", "Safe"]).ok();
+    let cfg = t.store().load().unwrap();
+    assert_eq!(cfg.jobs[0].shared_options.as_deref(), Some("Safe"));
+    assert_eq!(cfg.jobs[0].options_in(&cfg).decisions.only_dest, btu_jobs::OnlyDest::CopyBack);
+    t.run(&["options"]).ok().says("Safe  (used by M)");
+    t.run(&["options", "remove", "Safe"]).ok().says("'M' goes back to its own options");
+    assert!(t.store().load().unwrap().jobs[0].shared_options.is_none());
+
+    // The destination named by its drive's serial number.
+    let alt = t.run(&["volume", s(&dest)]).ok();
+    let named = alt.out.lines().find(|l| l.starts_with("%SERIAL=")).expect("a serial form").to_string();
+    t.run(&["job", "options", "M", "--dest", &named]).ok().says("destination drive: the drive with serial number");
+    t.run(&["run", "M"]).ok();
+    t.run(&["job", "list"]).ok().says(&named);
+    t.run(&["job", "add", "Away", "--kind", "mirror", "--source", s(&src), "--dest", "%SERIAL=0000-0001%\\x"]).ok();
+    t.run(&["run", "Away"]).fails("no drive with the serial number 0000-0001");
+}
