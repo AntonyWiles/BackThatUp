@@ -185,7 +185,7 @@ mod tests {
 
     #[test]
     fn layout_and_tables() {
-        let mut d = VirtualDisk::new(Pattern(10 * 1024 * 1024 + 100), "x", "BackThatUp");
+        let mut d = VirtualDisk::new(Pattern(10 * 1024 * 1024 + 100), "x", "BTU");
         let part = (10 * 1024 * 1024 + 100u64).div_ceil(512);
         assert_eq!(d.sectors(), 2048 + part + 2048);
         let mut s = vec![0u8; 512 * 3];

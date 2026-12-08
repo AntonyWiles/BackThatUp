@@ -385,7 +385,7 @@ pub fn connect(job: &Job) -> Result<(), String> {
             }
             None if system => {
                 return Err(format!(
-                    "{l}: is not a drive for the BackThatUp service. If it is a network drive, \
+                    "{l}: is not a drive for the BTU service. If it is a network drive, \
                      sign the service in to it: Settings, Background service (or 'btu service sign-in {l}:')"
                 ));
             }

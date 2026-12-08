@@ -279,7 +279,7 @@ fn read_backup(dir: &Path, first: &str, stem: &str) -> std::result::Result<Backu
         b.truncate(n);
         b
     };
-    let (id, own_stem) = decode_head(&head).ok_or_else(|| format!("{first}: not a BackThatUp backup file"))?;
+    let (id, own_stem) = decode_head(&head).ok_or_else(|| format!("{first}: not a BTU backup file"))?;
     if !own_stem.eq_ignore_ascii_case(stem) {
         return Err(format!("{first}: belongs to {own_stem}"));
     }

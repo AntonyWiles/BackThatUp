@@ -122,7 +122,7 @@ impl Stats {
 const PARTIAL: &str = ".partial";
 const README: &str = "README.txt";
 const README_TEXT: &str = "\
-This folder holds backups made by BackThatUp.
+This folder holds backups made by BTU.
 
 Each folder named like 2026-11-24 020000 [Documents] is one backup, named
 after the date and time (year-month-day hourminutesecond) it was made and,
@@ -132,7 +132,7 @@ C:\\Users\\you\\Documents is in <date folder>\\C\\Users\\you\\Documents.
 Folders on network shares (\\\\server\\share) are under UNC\\server\\share.
 
 To get a file back, open the date folder you want and copy the file out.
-You don't need BackThatUp for that.
+You don't need BTU for that.
 
 Files that hadn't changed since the backup before share their space with
 that backup's copy (they are \"hard links\"), so each backup only takes the
@@ -140,7 +140,7 @@ space of what changed. Deleting a date folder is safe: the others keep
 their files. Please don't edit files in here: a file that hasn't changed
 between backups is the same file in all of them.
 
-A folder ending in .partial is a backup that didn't finish. BackThatUp
+A folder ending in .partial is a backup that didn't finish. BTU
 removes it the next time it runs.
 ";
 

@@ -85,7 +85,7 @@ pub fn mount_source<S: gpt::Source + 'static>(
     trace: Option<&Path>,
 ) -> Result<Mounted, String> {
     let hash = blake3::hash(ident.as_bytes()).to_hex();
-    let disk = gpt::VirtualDisk::new(source, ident, "BackThatUp");
+    let disk = gpt::VirtualDisk::new(source, ident, "BTU");
     let info = iscsi::Info {
         name: format!("iqn.2026-11.org.backthatup:mount-{}-{}", &hash[..12], std::process::id()),
         serial: hash[..20].to_uppercase(),

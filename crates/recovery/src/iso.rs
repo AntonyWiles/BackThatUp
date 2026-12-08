@@ -597,7 +597,7 @@ fn volume_descriptor(tree: Tree, volume: &str, root: &Dir, lay: &Layout, t: &Tim
     v[190..318].copy_from_slice(&text("", 128));
     v[318..446].copy_from_slice(&text("", 128));
     v[446..574].copy_from_slice(&text("", 128));
-    v[574..702].copy_from_slice(&text("BACKTHATUP", 128));
+    v[574..702].copy_from_slice(&text("BTU", 128));
     v[702..739].copy_from_slice(&text("", 37));
     v[739..776].copy_from_slice(&text("", 37));
     v[776..813].copy_from_slice(&text("", 37));

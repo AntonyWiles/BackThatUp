@@ -1,6 +1,6 @@
 //! The Settings tab, one section at a time (picked in a list on its left):
 //! view, history, administrator rights and the background service, the
-//! recovery ISO, and where BackThatUp keeps its files.
+//! recovery ISO, and where BTU keeps its files.
 
 use std::time::{Duration, Instant};
 
@@ -227,13 +227,13 @@ pub fn set_always_admin(app: &mut App, on: bool) -> Result<String, String> {
     s.save(&app.store)?;
     app.prefs.settings = Some(s);
     Ok(if on {
-        "BackThatUp will start as administrator from now on".into()
+        "BTU will start as administrator from now on".into()
     } else {
-        "BackThatUp will start with normal rights".into()
+        "BTU will start with normal rights".into()
     })
 }
 
-/// Make Win+E open BackThatUp, or give it back to File Explorer.
+/// Make Win+E open BTU, or give it back to File Explorer.
 pub fn set_win_e(app: &mut App, on: bool) -> Result<String, String> {
     if on { crate::winkey::take()? } else { crate::winkey::give_back()? }
     // From the file: other tabs save their parts of it too.
@@ -242,7 +242,7 @@ pub fn set_win_e(app: &mut App, on: bool) -> Result<String, String> {
     s.save(&app.store)?;
     app.prefs.settings = Some(s);
     Ok(if on {
-        "Win+E now opens BackThatUp".into()
+        "Win+E now opens BTU".into()
     } else {
         "Win+E opens File Explorer again".into()
     })
@@ -444,7 +444,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 style::card(ui, |ui| {
                     ui.set_width(ui.available_width());
                     style::title(ui, icon::FOLDER, "Win+E");
-                    if style::switch_row(ui, &mut win_e, icon::FOLDER, "Open BackThatUp with Win+E instead of File Explorer")
+                    if style::switch_row(ui, &mut win_e, icon::FOLDER, "Open BTU with Win+E instead of File Explorer")
                         .changed()
                     {
                         win_e_changed = true;
@@ -490,7 +490,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         }
                     });
                     ui.add_space(4.0);
-                    if style::switch_row(ui, &mut always, icon::SHIELD, "Always start BackThatUp as administrator")
+                    if style::switch_row(ui, &mut always, icon::SHIELD, "Always start BTU as administrator")
                         .changed()
                     {
                         always_changed = true;
@@ -623,7 +623,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             if sec == Section::About {
                 style::card(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    style::title(ui, icon::FOLDER, "Where BackThatUp keeps its files");
+                    style::title(ui, icon::FOLDER, "Where BTU keeps its files");
                     let dir = app.store.dir();
                     egui::Grid::new("settings_paths").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
                         for (what, path) in [
@@ -646,7 +646,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 style::card(ui, |ui| {
                     ui.set_width(ui.available_width());
                     style::title(ui, icon::LIBRARY, "About");
-                    ui.label(format!("BackThatUp {}", env!("CARGO_PKG_VERSION")));
+                    ui.label(format!("BTU {}", env!("CARGO_PKG_VERSION")));
                 });
             }
         });
@@ -926,7 +926,7 @@ fn default_windows_iso() -> String {
 
 fn default_iso_path() -> String {
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Public".into());
-    format!(r"{home}\Downloads\BackThatUp Recovery.iso")
+    format!(r"{home}\Downloads\BTU Recovery.iso")
 }
 
 /// Build the recovery ISO in the background (`btu recovery-iso`).

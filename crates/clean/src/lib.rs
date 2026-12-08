@@ -16,7 +16,7 @@
 //!   need them.
 //! - The "anywhere" rule walks whole drives, but only takes a short list of
 //!   well-known junk names, never goes into system, program or app-data
-//!   folders, and never into a BackThatUp backup.
+//!   folders, and never into a BTU backup.
 //! - The "file types" rule walks whole drives for the types picked before
 //!   the look (logs, backups, dumps...), Windows, program and app-data
 //!   folders too. It never goes into the registry, the component store,
@@ -1002,7 +1002,7 @@ struct Found {
     unreadable: u64,
 }
 
-/// Is this folder listing a BackThatUp backup (its `config`, `chunks` and
+/// Is this folder listing a BTU backup (its `config`, `chunks` and
 /// `snapshots`)?
 fn is_backup(names: &[(String, bool)]) -> bool {
     let has = |n: &str, dir: bool| names.iter().any(|(x, d)| x == n && *d == dir);

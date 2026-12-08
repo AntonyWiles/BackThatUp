@@ -1284,7 +1284,7 @@ impl App {
         if on && self.agent.is_none() {
             let Some(lock) = service::agent_lock(&self.store) else {
                 self.toast(
-                    "The schedule is already being run by the BackThatUp service or another window",
+                    "The schedule is already being run by the BTU service or another window",
                     false,
                 );
                 return;

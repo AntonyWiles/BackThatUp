@@ -234,7 +234,7 @@ impl Repo {
         let cfg_path = path.join("config");
         let raw = fs::read(&cfg_path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                Error::Invalid(format!("{} is not a BackThatUp repository", path.display()))
+                Error::Invalid(format!("{} is not a BTU repository", path.display()))
             } else {
                 Error::io(&cfg_path, e)
             }

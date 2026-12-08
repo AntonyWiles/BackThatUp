@@ -1,4 +1,4 @@
-//! `btu`: BackThatUp. With no arguments it opens the window; with a command
+//! `btu`: BTU. With no arguments it opens the window; with a command
 //! it works as a command-line tool.
 
 mod applog;
@@ -29,7 +29,7 @@ use btu_jobs::{
 use btu_scan::{drives, human_bytes, partitions, tree};
 
 const USAGE: &str = "\
-BackThatUp - all-in-one backup tool for Windows
+BTU - all-in-one backup tool for Windows
 
 USAGE:
     btu <command> [options]
@@ -203,7 +203,7 @@ JOBS (saved backups that can run by themselves):
     skip max-size SIZE | max-size none            size limit for every job
     agent                         Stay running: start jobs on schedule and when
                                     watched files change (Ctrl+C to stop)
-    service status                  Whether the BackThatUp Windows service is
+    service status                  Whether the BTU Windows service is
                                     installed and running
     service install                 Install the service: it starts with Windows and
                                     runs scheduled jobs as administrator (so shadow
@@ -247,7 +247,7 @@ CLEAN UP:
     --no-elevate                    Never ask to restart as administrator
     open [folder]                   Open a folder (or Home) in a new tab of the open
                                     window, or start the window when none is open.
-                                    What Win+E runs once Settings has it open BackThatUp
+                                    What Win+E runs once Settings has it open BTU
     recovery-iso <out.iso> [--windows ISO] [--wim FILE] [--exe FILE] [--work DIR]
                                     Make a bootable recovery ISO (UEFI and BIOS): this
                                     PC's Windows RE with btu in it, opening on Restore.

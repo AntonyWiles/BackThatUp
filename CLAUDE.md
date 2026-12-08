@@ -1,4 +1,4 @@
-# backthatup
+# BTU
 
 Machine-specific rules, paths and the privacy rules live in `CLAUDE.local.md`
 (git-ignored). Read and follow it. Nothing private ever goes into this

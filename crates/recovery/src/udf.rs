@@ -215,7 +215,7 @@ fn file_entry(lbn: u32, dir: bool, links: u16, size: u64, extents: &[(u32, u32)]
     timestamp(&mut d, 84, t);
     timestamp(&mut d, 96, t);
     put32(&mut d, 108, 1);
-    regid(&mut d, 128, "*BackThatUp", false);
+    regid(&mut d, 128, "*BTU", false);
     put64(&mut d, 160, unique);
     put32(&mut d, 172, ad as u32);
     for (i, &(len, pos)) in extents.iter().enumerate() {
@@ -284,7 +284,7 @@ pub fn blocks(p: &Plan, volume: &str, files: &[(u32, u32)], total: u32, t: &Time
         charspec(&mut pvd, 264);
         regid(&mut pvd, 344, "", false);
         timestamp(&mut pvd, 376, t);
-        regid(&mut pvd, 388, "*BackThatUp", false);
+        regid(&mut pvd, 388, "*BTU", false);
         tag(&mut pvd, 1, start);
 
         let mut iuvd = vec![0u8; 512];
@@ -292,7 +292,7 @@ pub fn blocks(p: &Plan, volume: &str, files: &[(u32, u32)], total: u32, t: &Time
         regid(&mut iuvd, 20, "*UDF LV Info", true);
         charspec(&mut iuvd, 52);
         dstring(&mut iuvd, 116, 128, volume);
-        regid(&mut iuvd, 352, "*BackThatUp", false);
+        regid(&mut iuvd, 352, "*BTU", false);
         tag(&mut iuvd, 4, start + 1);
 
         let mut pd = vec![0u8; 512];
@@ -303,7 +303,7 @@ pub fn blocks(p: &Plan, volume: &str, files: &[(u32, u32)], total: u32, t: &Time
         put32(&mut pd, 184, 1); // read only
         put32(&mut pd, 188, PART_START);
         put32(&mut pd, 192, part_len);
-        regid(&mut pd, 196, "*BackThatUp", false);
+        regid(&mut pd, 196, "*BTU", false);
         tag(&mut pd, 5, start + 2);
 
         let mut lvd = vec![0u8; 446];
@@ -315,7 +315,7 @@ pub fn blocks(p: &Plan, volume: &str, files: &[(u32, u32)], total: u32, t: &Time
         long_ad(&mut lvd, 248, BLOCK as u32, 0, None);
         put32(&mut lvd, 264, 6);
         put32(&mut lvd, 268, 1);
-        regid(&mut lvd, 272, "*BackThatUp", false);
+        regid(&mut lvd, 272, "*BTU", false);
         put32(&mut lvd, 432, 2 * BLOCK as u32);
         put32(&mut lvd, 436, LVID);
         lvd[440] = 1;
@@ -348,7 +348,7 @@ pub fn blocks(p: &Plan, volume: &str, files: &[(u32, u32)], total: u32, t: &Time
     put32(&mut lvid, 76, 46);
     put32(&mut lvid, 80, 0);
     put32(&mut lvid, 84, part_len);
-    regid(&mut lvid, 88, "*BackThatUp", false);
+    regid(&mut lvid, 88, "*BTU", false);
     put32(&mut lvid, 120, nfiles);
     put32(&mut lvid, 124, ndirs);
     put16(&mut lvid, 128, 0x0102);

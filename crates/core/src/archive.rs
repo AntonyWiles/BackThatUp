@@ -733,7 +733,7 @@ impl Archive {
     fn load(path: &Path, file: File, mode: Mode) -> Result<Archive> {
         let len = file.metadata().ctx(path)?.len();
         if len < DATA_START {
-            return Err(bad(path, "not a BackThatUp backup file"));
+            return Err(bad(path, "not a BTU backup file"));
         }
         let head = read_at(&file, path, 0, DATA_START)?;
         let mut headers: Vec<Header> = [&head[..SLOT as usize], &head[SLOT as usize..]]
@@ -741,7 +741,7 @@ impl Archive {
             .filter_map(Header::decode)
             .collect();
         if headers.is_empty() {
-            return Err(bad(path, "not a BackThatUp backup file"));
+            return Err(bad(path, "not a BTU backup file"));
         }
         // Newest first. If the newest one's catalog can't be read (a drive
         // that lost writes it said were saved), the older slot still names

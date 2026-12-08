@@ -129,7 +129,7 @@ fn first_place(el: &ActiveEventLoop) -> Option<(PhysicalPosition<i32>, PhysicalS
 
 impl Soft {
     fn open(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
-        let mut attrs = Window::default_attributes().with_title("BackThatUp");
+        let mut attrs = Window::default_attributes().with_title("BTU");
         if self.fill {
             attrs = attrs.with_maximized(true);
         } else {

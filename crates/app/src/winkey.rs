@@ -1,4 +1,4 @@
-//! Win+E opens BackThatUp instead of File Explorer.
+//! Win+E opens BTU instead of File Explorer.
 //!
 //! Win+E runs the "open new window" verb of the This PC folder object. Each
 //! user may override that verb in their own part of the registry (no
@@ -216,12 +216,12 @@ mod tests {
 
     /// A key of its own per test (tests run side by side), removed afterwards.
     fn base(name: &str) -> String {
-        format!(r"Software\BackThatUp-test-{}-{name}\obj", std::process::id())
+        format!(r"Software\BTU-test-{}-{name}\obj", std::process::id())
     }
 
     fn cleanup(name: &str) {
         let _ = clear_at(&base(name));
-        let root = wide(format!(r"Software\BackThatUp-test-{}-{name}", std::process::id()));
+        let root = wide(format!(r"Software\BTU-test-{}-{name}", std::process::id()));
         // SAFETY: NUL-terminated.
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, root.as_ptr()) };
         unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, root.as_ptr()) };

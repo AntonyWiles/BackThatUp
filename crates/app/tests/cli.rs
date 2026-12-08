@@ -887,7 +887,7 @@ fn backup_rejects_bad_input() {
     t.init(&repo);
     let r = s(&repo);
     t.run(&["backup", s(&t.p("nope")), s(&src), "--vss", "off"])
-        .fails("is not a BackThatUp repository");
+        .fails("is not a BTU repository");
     t.run(&["backup", r, s(&src), "--vss", "sometimes"]).fails("unknown --vss mode");
     t.run(&["backup", r, s(&src), "--vss", "off", "--max-size", "lots"])
         .fails("can't read size 'lots'");
@@ -1051,7 +1051,7 @@ fn verify_quick_and_full() {
         .says(&format!("1 snapshots, {n} chunks referenced, {n} stored, 0 unused"));
     t.run(&["verify", s(&repo), "--full"]).ok().says("Full check (all data re-read): OK");
     t.run(&["verify", s(&repo), "--repair"]).fails("--repair needs --full");
-    t.run(&["verify", s(&t.p("nope"))]).fails("is not a BackThatUp repository");
+    t.run(&["verify", s(&t.p("nope"))]).fails("is not a BTU repository");
 
     // A chunk that has gone missing is found by the quick check.
     let victim = chunk_files(&repo)[0].clone();

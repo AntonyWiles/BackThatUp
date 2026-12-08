@@ -1,4 +1,4 @@
-# BackThatUp as a daily-driver file explorer
+# BTU as a daily-driver file explorer
 
 Goal: one lean native exe that replaces Windows File Explorer for daily use and
 has the backup tools built in. The window should look and work like the Files

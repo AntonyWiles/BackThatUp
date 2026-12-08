@@ -1,4 +1,4 @@
-# BackThatUp
+# BTU
 
 An all-in-one backup tool for Windows: one small native executable, no runtime,
 no installer, no background bloat.
@@ -9,7 +9,7 @@ no installer, no background bloat.
 
 ## One tool, one place
 
-BackThatUp is growing into a single Windows supertool, all in Rust and all in
+BTU is growing into a single Windows supertool, all in Rust and all in
 this folder (the repository folder): backups, a daily-driver File Explorer
 replacement, and the git backup tools. The build goes to one place only:
 `dist\btu.exe`.
@@ -18,7 +18,7 @@ One other project feeds into it.
 
 | Project | Location | Role |
 |---|---|---|
-| **Files** (C#/WinUI 3 fork of the Files app) | `..\file-explorer` | **Reference only.** It shows the features and look the BackThatUp explorer should have. It is not built, shipped or trimmed down; features are rewritten in Rust here. |
+| **Files** (C#/WinUI 3 fork of the Files app) | `..\file-explorer` | **Reference only.** It shows the features and look the BTU explorer should have. It is not built, shipped or trimmed down; features are rewritten in Rust here. |
 
 The explorer plan is in `docs\plans\explorer\PLAN.md`.
 
@@ -601,7 +601,7 @@ Backspace or Alt+Up goes up a folder (selecting the one you came out of),
 Alt+Left goes back, Ctrl+A selects all, Escape clears the selection, and F5
 reads everything again.
 
-Win+E can open BackThatUp instead of File Explorer: turn it on in Settings,
+Win+E can open BTU instead of File Explorer: turn it on in Settings,
 View. It only changes your own account's settings (no administrator rights),
 opens Home in a new tab of the window already open (next to the current tab
 or at the far right, as Settings says), and gives Win+E back to File Explorer

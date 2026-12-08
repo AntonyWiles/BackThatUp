@@ -1,4 +1,4 @@
-//! The BackThatUp Windows service: runs scheduled and watched jobs with
+//! The BTU Windows service: runs scheduled and watched jobs with
 //! administrator rights (as LocalSystem), with no one signed in.
 //!
 //! `btu service install|uninstall|start|stop|status` manage it through the
@@ -42,8 +42,8 @@ use crate::elevate::wide;
 const DELETE: u32 = 0x0001_0000;
 
 pub const DEFAULT_NAME: &str = "BackThatUp";
-const DISPLAY_NAME: &str = "BackThatUp backups";
-const DESCRIPTION: &str = "Runs BackThatUp's scheduled and watched backup jobs with \
+const DISPLAY_NAME: &str = "BTU backups";
+const DESCRIPTION: &str = "Runs BTU's scheduled and watched backup jobs with \
 administrator rights, so they can read open and locked files from a shadow copy.";
 
 /// Said whenever Windows refuses because we are not elevated.
@@ -531,7 +531,7 @@ fn run_scheduler(store: &Store) {
 
 /// Why [`agent_lock`] said no.
 pub const LOCK_HELD: &str = "another scheduler is already running for this job file (the \
-BackThatUp window, 'btu agent' or the BackThatUp service); only one may run at a time";
+BTU window, 'btu agent' or the BTU service); only one may run at a time";
 
 /// Proof that this process is the only scheduler for a job file. Released
 /// when dropped (or when the process ends, however it ends).

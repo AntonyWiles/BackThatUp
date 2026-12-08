@@ -326,7 +326,7 @@ impl ContainerReader {
         let mut header = [0u8; HEADER as usize];
         f.read_exact(&mut header).ctx(path)?;
         if &header[..8] != MAGIC {
-            return Err(bad("not a BackThatUp image file"));
+            return Err(bad("not a BTU image file"));
         }
         let version = u32::from_le_bytes(header[8..12].try_into().expect("4 bytes"));
         if version != VERSION {

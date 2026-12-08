@@ -91,7 +91,7 @@ impl Kind {
         matches!(self, Kind::Versioned | Kind::Folders | Kind::Partition)
     }
 
-    /// Versioned stores snapshots in a BackThatUp repository folder.
+    /// Versioned stores snapshots in a BTU repository folder.
     pub fn uses_repo(self) -> bool {
         matches!(self, Kind::Versioned)
     }

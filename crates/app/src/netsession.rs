@@ -244,7 +244,7 @@ fn from_wide(buf: &[u16]) -> String {
 /// prompt, in front of `owner`. Ok(None): cancelled.
 pub fn prompt(unc: &str, user: Option<&str>, owner: Option<isize>) -> Result<Option<(String, String)>, String> {
     const ERROR_CANCELLED: u32 = 1223;
-    let caption = wide("BackThatUp service");
+    let caption = wide("BTU service");
     let message = wide(unc);
     let info = CREDUI_INFOW {
         cbSize: size_of::<CREDUI_INFOW>() as u32,

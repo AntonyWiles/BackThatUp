@@ -1,6 +1,6 @@
 [package]
 name = "btu"
-description = "BackThatUp: all-in-one backup tool for Windows"
+description = "BTU: all-in-one backup tool for Windows"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

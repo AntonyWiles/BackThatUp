@@ -13,7 +13,7 @@ pub struct Settings {
     /// Start the window as administrator (asking Windows first), so backups
     /// can use shadow copies.
     pub always_admin: bool,
-    /// Win+E opens BackThatUp instead of File Explorer (see `winkey.rs`).
+    /// Win+E opens BTU instead of File Explorer (see `winkey.rs`).
     pub win_e: bool,
     /// Where a tab opened by Win+E (`btu open`) goes.
     pub win_e_tab: NewTabPlace,

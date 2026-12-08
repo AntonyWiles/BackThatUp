@@ -99,7 +99,7 @@ fn with_header(flags: u8, payload: &[u8]) -> Vec<u8> {
 pub fn decode(obj: &[u8]) -> Result<Vec<u8>> {
     if obj.len() < HEADER || &obj[..4] != MAGIC {
         return Err(Error::Corrupt(
-            "not a BackThatUp object (bad header)".into(),
+            "not a BTU object (bad header)".into(),
         ));
     }
     if obj[4] != VERSION {
