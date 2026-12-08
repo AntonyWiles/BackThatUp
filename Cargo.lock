@@ -171,6 +171,7 @@ dependencies = [
  "blake3",
  "btu-clean",
  "btu-core",
+ "btu-git",
  "btu-jobs",
  "btu-mount",
  "btu-recovery",
@@ -220,6 +221,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "btu-git"
+version = "0.1.0"
+dependencies = [
+ "btu-core",
+ "crc32fast",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "btu-jobs"
 version = "0.1.0"
 dependencies = [
@@ -227,6 +238,7 @@ dependencies = [
  "btu-core",
  "btu-exfat",
  "btu-ext4",
+ "btu-git",
  "btu-mount",
  "btu-scan",
  "btu-vdisk",

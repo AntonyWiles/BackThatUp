@@ -139,6 +139,7 @@ pub fn inspect(job: &Job) -> Inspect {
         Kind::Versioned => inspect_repo(job, &mut r),
         Kind::Folders => inspect_folders(job, &mut r),
         Kind::Mirror | Kind::Update | Kind::Sync => inspect_mirror(job, &mut r),
+        Kind::Git => inspect_git(job, &mut r),
     };
     if let Err(e) = res {
         r.problem = Some(e);
@@ -273,6 +274,36 @@ fn inspect_folders(job: &Job, r: &mut Inspect) -> Result<(), String> {
     }
     if r.items.is_empty() {
         return Err("no versions yet".into());
+    }
+    Ok(())
+}
+
+fn inspect_git(job: &Job, r: &mut Inspect) -> Result<(), String> {
+    let dest = Path::new(&job.destination);
+    r.files.push(file_info(dest));
+    let mut stored = 0;
+    for s in btu_git::sets(dest) {
+        stored += s.bytes;
+        let mut holds = format!("{} copied, {} unchanged", s.copied, s.unchanged);
+        if s.failed > 0 {
+            holds.push_str(&format!(", {} failed", s.failed));
+        }
+        r.items.push(Item {
+            id: s.name.clone(),
+            time: s.time,
+            kind: ItemKind::Folder,
+            holds,
+            data: Some(s.bytes),
+            added: Some(s.bytes),
+            files: Some(s.files as u64),
+            errors: s.failed,
+            path: Some(s.path),
+            mounts: Vec::new(),
+        });
+    }
+    r.stored = Some(stored);
+    if r.items.is_empty() {
+        return Err("no backups yet".into());
     }
     Ok(())
 }
@@ -462,6 +493,36 @@ pub fn check(
             let w = repo_check_words(&r);
             if r.ok() { Ok(w) } else { Err(w) }
         })(),
+        // Every backup folder against its SHA256SUMS.txt.
+        Kind::Git => {
+            let sets = btu_git::sets(dest);
+            if sets.is_empty() {
+                Err(format!("{}: no backups there", dest.display()))
+            } else {
+                let mut bad = Vec::new();
+                let (mut files, mut bytes) = (0usize, 0u64);
+                let n = sets.len();
+                for (i, s) in sets.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let name = s.name.clone();
+                    match btu_git::check_set(&s.path, full, &mut |m| progress(format!("{name} ({} of {n}): {m}", i + 1))) {
+                        Ok(_) => {
+                            files += s.files;
+                            bytes += s.bytes;
+                        }
+                        Err(e) => bad.push(format!("{}: {e}", s.name)),
+                    }
+                }
+                let w = format!(
+                    "{n} backups, {files} files, {}{}",
+                    btu_scan::human_bytes(bytes),
+                    if full { " re-hashed" } else { "" }
+                );
+                if bad.is_empty() { Ok(w) } else { Err(format!("FAILED: {}", bad.join("; "))) }
+            }
+        }
         Kind::Folders | Kind::Mirror | Kind::Update | Kind::Sync => {
             let roots: Vec<PathBuf> = if job.kind == Kind::Folders {
                 folders::list(dest, &job.name).into_iter().map(|v| v.path).collect()
@@ -552,9 +613,13 @@ pub fn delete(job: &Job, ids: &[String]) -> Result<String, String> {
             let p = forget::prune(&mut repo, false, &mut |_, _| {}).map_err(|e| e.to_string())?;
             Ok(format!("Deleted {n} {}, freed {}", words(n), btu_scan::human_bytes(p.bytes_freed)))
         }
-        Kind::Folders | Kind::Mirror | Kind::Update | Kind::Sync => {
+        Kind::Folders | Kind::Mirror | Kind::Update | Kind::Sync | Kind::Git => {
             let dest = Path::new(&job.destination);
-            let known: Vec<(String, PathBuf)> = if job.kind == Kind::Folders {
+            let known: Vec<(String, PathBuf)> = if job.kind == Kind::Git {
+                // A later backup may name a deleted one as holding an
+                // unchanged repo; the next run then copies that repo again.
+                btu_git::sets(dest).into_iter().map(|s| (s.name, s.path)).collect()
+            } else if job.kind == Kind::Folders {
                 folders::list(dest, &job.name).into_iter().map(|v| (v.name, v.path)).collect()
             } else {
                 mirror::undo_folders(dest).into_iter().map(|(n, _, p)| (n, p)).collect()
@@ -570,7 +635,7 @@ pub fn delete(job: &Job, ids: &[String]) -> Result<String, String> {
                     None => errors.push(format!("no version {id}")),
                 }
             }
-            if job.kind != Kind::Folders {
+            if !matches!(job.kind, Kind::Folders | Kind::Git) {
                 // Leave no empty bin behind.
                 let _ = fs::remove_dir(dest.join(fsutil::RESERVED[0]));
             }

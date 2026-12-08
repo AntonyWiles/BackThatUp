@@ -10,6 +10,7 @@ blake3 = { version = "1.8.7", features = ["pure"] }
 btu-core = { path = "../core" }
 btu-exfat = { path = "../exfat" }
 btu-ext4 = { path = "../ext4" }
+btu-git = { path = "../git" }
 btu-mount = { path = "../mount" }
 btu-scan = { path = "../scan" }
 btu-vdisk = { path = "../vdisk" }

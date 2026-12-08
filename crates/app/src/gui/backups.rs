@@ -500,7 +500,7 @@ fn short_id(it: &dest::Item) -> String {
 
 fn version_title(kind: Kind) -> &'static str {
     match kind {
-        Kind::Partition => "Backups",
+        Kind::Partition | Kind::Git => "Backups",
         Kind::Versioned => "Snapshots",
         Kind::Folders => "Versions",
         _ => "Replaced files",
@@ -509,8 +509,8 @@ fn version_title(kind: Kind) -> &'static str {
 
 fn version_word(kind: Kind, n: usize) -> &'static str {
     match (kind, n == 1) {
-        (Kind::Partition, true) => "backup",
-        (Kind::Partition, false) => "backups",
+        (Kind::Partition | Kind::Git, true) => "backup",
+        (Kind::Partition | Kind::Git, false) => "backups",
         (Kind::Versioned, true) => "snapshot",
         (Kind::Versioned, false) => "snapshots",
         (Kind::Folders, true) => "version",

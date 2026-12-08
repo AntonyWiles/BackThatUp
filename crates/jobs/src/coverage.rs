@@ -128,6 +128,11 @@ impl Coverage {
                 // its rules apply in each, as a run applies them per volume.
                 let sel = match j.kind {
                     Kind::Partition => Selection::new(&partition_roots(j, mounts), &j.skip),
+                    // GitHub is no folder on this PC.
+                    Kind::Git => Selection::new(
+                        &j.sources.iter().filter(|s| !btu_git::is_github(s)).cloned().collect::<Vec<_>>(),
+                        &[],
+                    ),
                     _ => j.selection(),
                 };
                 let sources = sel
@@ -300,7 +305,7 @@ pub fn copy_of(job: &Job, source: &str, path: &str) -> Option<PathBuf> {
                 .map(|v| v.path.join(&lay))
                 .find(|p| p.is_dir())?
         }
-        Kind::Versioned | Kind::Partition => return None,
+        Kind::Versioned | Kind::Partition | Kind::Git => return None,
     };
     let p = if rel.is_empty() { base } else { base.join(rel) };
     p.exists().then_some(p)

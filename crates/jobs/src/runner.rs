@@ -541,6 +541,14 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
             prune_undo(job, &[a, b], &mut summary, &mut s.errors);
             Ok(Outcome::new(summary, 0, &s.errors, "copied"))
         }
+        Kind::Git => {
+            let o = btu_git::backup(Path::new(&job.destination), &job.git_plan(false), &mut |s| progress(s))?;
+            if o.failures().is_empty() {
+                Ok(Outcome::new(o.summary(), o.warnings().len() as u64, &[], "copied"))
+            } else {
+                Err(o.summary())
+            }
+        }
         Kind::Partition => run_partition(store, job, &shared, progress).map_err(|e| match discard_unfinished(job) {
             Some(m) => format!("{e}; {m}"),
             None => e,

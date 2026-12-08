@@ -44,16 +44,22 @@ pub enum Kind {
     /// A whole partition, read from a shadow copy, into one backup file
     /// (see `btu_core::archive`): a full backup, then incremental ones.
     Partition,
+    /// Git repositories: the bare repos in a git server folder and every
+    /// GitHub repo the GitHub CLI's user owns, each as a zip of its latest
+    /// commit and a bundle of its whole history, in a dated folder per run
+    /// (see `btu_git`). Sources: the folder and/or [`btu_git::GITHUB`].
+    Git,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 7] = [
         Kind::Versioned,
         Kind::Folders,
         Kind::Mirror,
         Kind::Update,
         Kind::Sync,
         Kind::Partition,
+        Kind::Git,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -64,6 +70,7 @@ impl Kind {
             Kind::Update => "update",
             Kind::Sync => "sync",
             Kind::Partition => "partition",
+            Kind::Git => "git",
         }
     }
 
@@ -75,6 +82,7 @@ impl Kind {
             "update" => Kind::Update,
             "sync" => Kind::Sync,
             "partition" => Kind::Partition,
+            "git" => Kind::Git,
             _ => return None,
         })
     }
@@ -320,6 +328,9 @@ pub struct Job {
     /// writes for the shadow copy (only VMs it can copy without pausing).
     #[serde(default, skip_serializing_if = "is_false")]
     pub hyperv: bool,
+    /// Git only: also copy the git server folder's `loose-backups` folder.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub git_loose: bool,
 }
 
 fn yes() -> bool {
@@ -438,6 +449,18 @@ impl Job {
         Ok(ig)
     }
 
+    /// Git only: what a run backs up. `force` copies every repo, changed
+    /// or not.
+    pub fn git_plan(&self, force: bool) -> btu_git::Plan {
+        btu_git::Plan {
+            server: self.sources.iter().find(|s| !btu_git::is_github(s)).map(PathBuf::from),
+            github: self.sources.iter().any(|s| btu_git::is_github(s)),
+            loose: self.git_loose,
+            force,
+            only: Vec::new(),
+        }
+    }
+
     pub fn selection(&self) -> Selection {
         Selection::new(&self.sources, &self.skip)
     }
@@ -454,6 +477,9 @@ impl Job {
             || self.name.chars().any(char::is_control)
         {
             return Err("job names can't contain \\ / : * ? \" < > |".into());
+        }
+        if self.kind == Kind::Git {
+            return self.validate_git();
         }
         if self.sources.is_empty() {
             return Err(if self.kind == Kind::Partition {
@@ -565,6 +591,34 @@ impl Job {
                         self.destination
                     ));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_git(&self) -> Result<(), String> {
+        let folders: Vec<&String> = self.sources.iter().filter(|s| !btu_git::is_github(s)).collect();
+        if self.sources.is_empty() {
+            return Err("a git job needs a git server folder, GitHub, or both".into());
+        }
+        if folders.len() > 1 {
+            return Err("a git job backs up one git server folder".into());
+        }
+        if self.sources.iter().filter(|s| btu_git::is_github(s)).count() > 1 {
+            return Err(format!("{} is listed twice", btu_git::GITHUB));
+        }
+        if let Some(f) = folders.iter().find(|f| f.trim().is_empty() || crate::vdisk::is_virtual(f)) {
+            return Err(format!("'{f}' is not a folder on this PC"));
+        }
+        if self.destination.trim().is_empty() {
+            return Err("a job needs a destination".into());
+        }
+        if self.watch {
+            return Err("git backups run on a schedule or manually, not on every file change".into());
+        }
+        for f in folders {
+            if crate::fsutil::inside(Path::new(&self.destination), Path::new(f)) {
+                return Err(format!("the destination {} is inside the git server folder {f}", self.destination));
             }
         }
         Ok(())

@@ -28,6 +28,8 @@ pub enum Target {
     SharedSkip,
     /// A folder the open job backs up.
     JobSource,
+    /// A git job's git server folder.
+    GitServer,
     /// A driver's .inf file (recovery window).
     Driver,
 }

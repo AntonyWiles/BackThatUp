@@ -312,6 +312,7 @@ fn skipped_paths_and_types_are_left_out() {
         skip_on_battery: false,
         shared_skip: true,
         hyperv: false,
+        git_loose: true,
         undo_days: 0,
         conflict: Conflict::KeepBoth,
         check_copies: false,
@@ -383,6 +384,7 @@ fn saved_jobs_run_and_record_history() {
         skip_on_battery: false,
         shared_skip: true,
         hyperv: false,
+        git_loose: true,
         undo_days: 0,
         conflict: Conflict::KeepBoth,
         check_copies: false,
@@ -482,6 +484,7 @@ fn the_shared_skip_list_applies_to_jobs_that_use_it() {
         skip_on_battery: false,
         shared_skip: true,
         hyperv: false,
+        git_loose: true,
         undo_days: 0,
         conflict: Conflict::KeepBoth,
         check_copies: false,
@@ -504,6 +507,7 @@ fn the_shared_skip_list_applies_to_jobs_that_use_it() {
         destination: s(&t.0.join("copy")),
         shared_skip: false,
         hyperv: false,
+        git_loose: true,
         ..job.clone()
     };
     let rec = runner::run_job(&store, &all, &mut |_| {});
@@ -588,6 +592,7 @@ fn verify_job(t: &TempDir, name: &str, verify: bool, full_days: u32) -> Job {
         skip_on_battery: false,
         shared_skip: true,
         hyperv: false,
+        git_loose: true,
         undo_days: 0,
         conflict: Conflict::KeepBoth,
         check_copies: false,
@@ -770,6 +775,7 @@ fn plain_job(name: &str, kind: Kind, sources: &[&Path], dest: &Path) -> Job {
         skip_on_battery: false,
         shared_skip: true,
         hyperv: false,
+        git_loose: true,
         undo_days: 0,
         conflict: Conflict::KeepBoth,
         check_copies: false,
@@ -1343,6 +1349,7 @@ fn partition_job_validation_and_options() {
         skip_on_battery: false,
         shared_skip: true,
         hyperv: false,
+        git_loose: true,
     };
 
     assert!(base().validate().is_ok());

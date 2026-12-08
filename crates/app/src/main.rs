@@ -132,6 +132,11 @@ JOBS (saved backups that can run by themselves):
                                       | sync (two-way between DIR and D)
                                       | partition (a whole partition into one backup
                                           file, D\\<name>.btu: full, then incremental)
+                                      | git (a dated folder in D per run: every repo
+                                          in a git server folder DIR of bare repos,
+                                          and/or --source github: for every GitHub
+                                          repo you own, as a zip and a history
+                                          bundle; unchanged repos are skipped)
         --schedule S                manual (default) | 'every 30m' | 'every 2h' |
                                     'every 1h mon-fri 08:00-18:00' (days and hours
                                     optional) | 'daily 02:30' | 'daily 02:30,14:00' |
@@ -177,6 +182,7 @@ JOBS (saved backups that can run by themselves):
                                     goes to .btu-deleted)
         --check-copies              mirror/update/folders: read every copied file
                                     back and compare it with the original
+        --no-loose                  git: leave out the server folder's loose-backups
     job list                        Jobs, schedules, next run and when each last ran
     job remove <name>
     job enable <name> | job disable <name>
@@ -214,6 +220,27 @@ JOBS (saved backups that can run by themselves):
     service run                     What Windows runs inside the service (not for
                                     use from a command prompt)
     Only one scheduler (window, agent or service) runs per job file at a time.
+
+GIT REPOSITORIES (see also 'job add --kind git'):
+    git repos [--server DIR] [--github]
+                                    The bare repos in a git server folder and/or
+                                    the GitHub repos you own (GitHub CLI, 'gh')
+    git backup <dest> [--server DIR] [--github] [--no-loose] [--force] [--only NAME,NAME]
+                                    One dated folder in <dest>: per repo a zip of the
+                                    default branch's latest commit and a bundle of
+                                    its whole history (git clone x.bundle restores
+                                    it); the server folder's own files and its
+                                    loose-backups folder as they are; manifest.csv,
+                                    size-report.txt, SHA256SUMS.txt. Repos unchanged
+                                    since their last backup in <dest> are skipped
+                                    unless --force; --only: just those repos
+    git list <dest>                 The backups in <dest>
+    git verify <dest | backup folder> [--all] [--quick]
+                                    Re-hash a backup against its SHA256SUMS.txt (the
+                                    newest in <dest>, or --all); --quick only checks
+                                    every file is there
+    git sizes --server DIR          Where the space goes in each server repo: largest
+                                    files and folders, and the largest in history
 
 CLEAN UP:
     clean [--only ID,ID] [--min-age HOURS] [--top N]
@@ -422,6 +449,7 @@ fn main() -> ExitCode {
         )
         .and_then(|a| cmd_mirror(&a)),
         "agent" => Args::parse(rest, &[], &[]).and_then(|_| cmd_agent(&store)),
+        "git" => cmd_git(rest),
         "service" => cmd_service(&store, rest),
         "clean" => Args::parse(
             rest,
@@ -1809,6 +1837,172 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn cmd_git(rest: &[String]) -> Result<(), String> {
+    const USE: &str = "usage: btu git repos|backup|list|verify|sizes ... (see 'btu help')";
+    let (sub, rest) = rest.split_first().ok_or(USE)?;
+    match sub.as_str() {
+        "repos" => {
+            let a = Args::parse(rest, &["--server"], &["--github"])?;
+            a.positional(0, 0, "git repos [--server DIR] [--github]")?;
+            if a.opt("--server").is_none() && !a.flag("--github") {
+                return Err("name a git server folder (--server DIR), --github, or both".into());
+            }
+            if let Some(dir) = a.opt("--server") {
+                let repos = btu_git::server_repos(Path::new(dir))?;
+                println!("Git server: {dir}");
+                for r in &repos {
+                    match &r.head {
+                        Some(h) => println!(
+                            "  {:<28} {:>10}  {}@{}  {}  {} refs",
+                            r.name,
+                            btu_git::fmt_size(r.bytes),
+                            h.branch,
+                            h.short,
+                            h.date.get(..16).unwrap_or(&h.date),
+                            h.refs
+                        ),
+                        None => println!("  {:<28} {:>10}  (empty)", r.name, btu_git::fmt_size(r.bytes)),
+                    }
+                }
+                let total: u64 = repos.iter().map(|r| r.bytes).sum();
+                println!("  {} repos, {} on disk", repos.len(), btu_git::fmt_size(total));
+            }
+            if a.flag("--github") {
+                let repos = btu_git::github_repos()?;
+                println!("GitHub");
+                for r in &repos {
+                    println!(
+                        "  {:<40} {:>10}  {:<7}  last push {}",
+                        r.full_name,
+                        btu_git::fmt_size(r.bytes),
+                        if r.private { "private" } else { "public" },
+                        r.pushed_at
+                    );
+                }
+                let total: u64 = repos.iter().map(|r| r.bytes).sum();
+                println!("  {} repos, about {} (GitHub's estimate)", repos.len(), btu_git::fmt_size(total));
+            }
+            Ok(())
+        }
+        "backup" => {
+            let a = Args::parse(rest, &["--server", "--only"], &["--github", "--no-loose", "--force"])?;
+            let p = a.positional(1, 0, "git backup <dest> [--server DIR] [--github] [--no-loose] [--force]")?;
+            let plan = btu_git::Plan {
+                server: a.opt("--server").map(PathBuf::from),
+                github: a.flag("--github"),
+                loose: !a.flag("--no-loose"),
+                force: a.flag("--force"),
+                only: a
+                    .opts_all("--only")
+                    .flat_map(|o| o.split(',').map(|s| s.trim().to_string()).collect::<Vec<_>>())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            };
+            if plan.server.is_none() && !plan.github {
+                return Err("name a git server folder (--server DIR), --github, or both".into());
+            }
+            let o = btu_git::backup(Path::new(&p[0]), &plan, &mut |s| println!("  {s}"))?;
+            println!();
+            for r in o.rows.iter().filter(|r| r.status != "UNCHANGED") {
+                println!(
+                    "  {:<9} {:<13} {:<36} {}@{}  {} files, {} refs",
+                    r.status,
+                    r.source,
+                    r.repo,
+                    r.branch,
+                    r.commit.get(..7).unwrap_or(&r.commit),
+                    r.files,
+                    r.refs
+                );
+            }
+            println!("{}", o.summary());
+            if o.failures().is_empty() { Ok(()) } else { Err("the backup did not finish cleanly (see above)".into()) }
+        }
+        "list" => {
+            let a = Args::parse(rest, &[], &[])?;
+            let p = a.positional(1, 0, "git list <dest>")?;
+            let sets = btu_git::sets(Path::new(&p[0]));
+            if sets.is_empty() {
+                println!("No git backups in {}", p[0]);
+            }
+            for s in &sets {
+                println!(
+                    "  {}  {:>10}  {} files  {} copied, {} unchanged{}",
+                    s.name,
+                    btu_git::fmt_size(s.bytes),
+                    s.files,
+                    s.copied,
+                    s.unchanged,
+                    if s.failed > 0 { format!(", {} FAILED", s.failed) } else { String::new() }
+                );
+            }
+            Ok(())
+        }
+        "verify" => {
+            let a = Args::parse(rest, &[], &["--all", "--quick"])?;
+            let p = a.positional(1, 0, "git verify <dest | backup folder> [--all] [--quick]")?;
+            let given = Path::new(&p[0]);
+            let folders: Vec<PathBuf> = if given.join("SHA256SUMS.txt").is_file() {
+                vec![given.to_path_buf()]
+            } else {
+                let sets = btu_git::sets(given);
+                if sets.is_empty() {
+                    return Err(format!("no git backups in {}", given.display()));
+                }
+                if a.flag("--all") {
+                    sets.into_iter().map(|s| s.path).collect()
+                } else {
+                    sets.into_iter().last().map(|s| s.path).into_iter().collect()
+                }
+            };
+            let mut bad = 0;
+            for f in &folders {
+                let mut last = Instant::now();
+                let r = btu_git::check_set(f, !a.flag("--quick"), &mut |m| {
+                    if last.elapsed() > Duration::from_millis(500) {
+                        eprint!("\r  {:<100}", m.chars().take(100).collect::<String>());
+                        last = Instant::now();
+                    }
+                });
+                eprint!("\r{:<104}\r", "");
+                match r {
+                    Ok(w) => println!("OK      {}: {w}", f.display()),
+                    Err(e) => {
+                        bad += 1;
+                        println!("FAILED  {}: {e}", f.display());
+                    }
+                }
+            }
+            if bad == 0 { Ok(()) } else { Err(format!("{bad} of {} backups failed the check", folders.len())) }
+        }
+        "sizes" => {
+            let a = Args::parse(rest, &["--server"], &[])?;
+            a.positional(0, 0, "git sizes --server DIR")?;
+            let dir = a.opt("--server").ok_or("--server DIR is needed")?;
+            let mut reports = Vec::new();
+            for r in btu_git::server_repos(Path::new(dir))? {
+                let (Some(h), Some(g)) = (&r.head, &r.git_dir) else { continue };
+                let rep = btu_git::size::report(&r.name, g, &h.branch, 10);
+                for l in btu_git::size::lines(&rep) {
+                    println!("{l}");
+                }
+                reports.push(rep);
+            }
+            println!("  Largest files across all repos (latest commits)");
+            for (b, w) in btu_git::size::top_files(&reports, 10) {
+                println!("      {:>10}  {w}", btu_git::fmt_size(b));
+            }
+            println!();
+            println!("  Most space in history across all repos (these make the bundles big)");
+            for (b, w) in btu_git::size::top_history(&reports, 10) {
+                println!("      {:>10}  {w}", btu_git::fmt_size(b));
+            }
+            Ok(())
+        }
+        _ => Err(USE.into()),
+    }
+}
+
 fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
     let (sub, rest) = rest
         .split_first()
@@ -1854,6 +2048,7 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     "--skip-on-battery",
                     "--no-shared-skip",
                     "--check-copies",
+                    "--no-loose",
                 ],
             )?;
             let p = a.positional(
@@ -1862,11 +2057,11 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 "job add <name> --kind K --source DIR --dest D [options]",
             )?;
             let kind = a.opt("--kind").ok_or(
-                "--kind is required (versioned, folders, mirror, update, sync or partition)",
+                "--kind is required (versioned, folders, mirror, update, sync, partition or git)",
             )?;
             let kind = btu_jobs::Kind::parse(kind).ok_or_else(|| {
                 format!(
-                    "unknown kind '{kind}' (versioned, folders, mirror, update, sync or partition)"
+                    "unknown kind '{kind}' (versioned, folders, mirror, update, sync, partition or git)"
                 )
             })?;
             let full_every: u32 = match a.opt("--full-every") {
@@ -1889,6 +2084,8 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 .map(|s| {
                     if kind == btu_jobs::Kind::Partition {
                         Ok(partitions::normalize_root(s).unwrap_or_else(|| s.to_string()))
+                    } else if kind == btu_jobs::Kind::Git && btu_git::is_github(s) {
+                        Ok(btu_git::GITHUB.to_string())
                     } else {
                         abs(s)
                     }
@@ -1965,6 +2162,7 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                 skip_on_battery: a.flag("--skip-on-battery"),
                 shared_skip: !a.flag("--no-shared-skip"),
                 hyperv: false,
+                git_loose: !a.flag("--no-loose"),
                 undo_days: a.num("--undo-days")?.unwrap_or(0),
                 conflict,
                 check_copies: a.flag("--check-copies"),
@@ -2057,6 +2255,12 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                         (true, 0) => println!("    files: one per backup"),
                         (true, n) => println!("    files: one per backup, in pieces of at most {n} MB"),
                     }
+                }
+                if j.kind == btu_jobs::Kind::Git && j.sources.iter().any(|s| !btu_git::is_github(s)) {
+                    println!(
+                        "    loose-backups folder: {}",
+                        if j.git_loose { "copied" } else { "left out" }
+                    );
                 }
                 if let Some(c) = j.compression {
                     println!("    compression: {}", c.as_str());

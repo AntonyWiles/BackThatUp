@@ -71,6 +71,10 @@ pub struct Editor {
     skip_on_battery: bool,
     shared_skip: bool,
     hyperv: bool,
+    /// Git: also copy the server folder's loose-backups.
+    git_loose: bool,
+    /// Git: the server folder last counted, and its repos (or why not).
+    git_count: Option<(String, Result<usize, String>)>,
     retention: Retention,
     keep_deleted: bool,
     undo_days: u32,
@@ -138,6 +142,8 @@ impl Editor {
                 skip_on_battery: j.skip_on_battery,
                 shared_skip: j.shared_skip,
                 hyperv: j.hyperv,
+                git_loose: j.git_loose,
+                git_count: None,
                 retention: j.retention,
                 keep_deleted: j.keep_deleted,
                 undo_days: j.undo_days,
@@ -187,6 +193,8 @@ impl Editor {
                 skip_on_battery: false,
                 shared_skip: true,
                 hyperv: false,
+                git_loose: true,
+                git_count: None,
                 // Keep the latest few as well as one a day, so a second run
                 // today doesn't replace the first.
                 retention: Retention {
@@ -271,18 +279,20 @@ impl Editor {
         let versions = self.kind_keeps_versions();
         let one_way = !versions;
         let is_partition = self.kind == Kind::Partition;
+        // A git job has no file tree, rules or watching.
+        let git = self.kind == Kind::Git;
         let job = Job {
             name: self.name.trim().to_string(),
             kind: self.kind,
             sources: self.sel.sources.clone(),
             // Only skips inside a source mean anything.
-            skip: self.skips(),
-            skip_types: self.skip.types.clone(),
+            skip: if git { Vec::new() } else { self.skips() },
+            skip_types: if git { Vec::new() } else { self.skip.types.clone() },
             destination: self.destination.trim().to_string(),
-            exclude: self.skip.rules(),
-            max_size: self.skip.max_size(),
+            exclude: if git { Vec::new() } else { self.skip.rules() },
+            max_size: if git { None } else { self.skip.max_size() },
             schedule: self.sched.build()?,
-            watch: !is_partition && self.watch,
+            watch: !is_partition && !git && self.watch,
             catch_up: self.catch_up,
             skip_on_battery: self.skip_on_battery,
             shared_skip: self.shared_skip,
@@ -318,6 +328,7 @@ impl Editor {
                 Vss::Auto
             },
             enabled: self.enabled,
+            git_loose: !git || self.git_loose,
         };
         Ok(job)
     }
@@ -362,7 +373,7 @@ impl Editor {
         }
         // A partition backup's size comes straight from the partition's used/total
         // volume metrics; no need to walk every file on the drive in the background.
-        if self.kind == Kind::Partition {
+        if matches!(self.kind, Kind::Partition | Kind::Git) {
             return;
         }
         let rules = self.rules.1.clone();
@@ -415,6 +426,14 @@ impl Editor {
 
     /// Switch the job kind, keeping dependent fields valid and sensible.
     fn set_kind(&mut self, k: Kind) {
+        // Git sources (a server folder, GitHub) mean nothing to other
+        // kinds, and folders ticked for them nothing to a git job.
+        if (k == Kind::Git) != (self.kind == Kind::Git) {
+            self.sel = Selection::default();
+        }
+        if k == Kind::Git {
+            self.watch = false;
+        }
         self.kind = k;
         if !self.kind_many_sources() && self.sel.sources.len() > 1 {
             self.sel.sources.truncate(1);
@@ -688,7 +707,7 @@ impl Editor {
     /// update and sync: a file source becomes its folder, the rest of it
     /// left out.
     fn fix_file_sources(&mut self) {
-        if self.kind == Kind::Partition {
+        if matches!(self.kind, Kind::Partition | Kind::Git) {
             return;
         }
         if self.kind_many_sources() {
@@ -947,9 +966,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            // Six tabs share the width.
-            let tab_w = ((ui.available_width() - 5.0 * 6.0) / 6.0 - 30.0).max(90.0);
-            let files_sub = if ed.kind == Kind::Partition {
+            // The tabs share the width (a git job has no exclusions or options).
+            let git = ed.kind == Kind::Git;
+            let n_tabs = if git { 4.0 } else { 6.0 };
+            let tab_w = ((ui.available_width() - (n_tabs - 1.0) * 6.0) / n_tabs - 30.0).max(90.0);
+            let files_sub = if git {
+                let server = ed.sel.sources.iter().any(|s| !btu_git::is_github(s));
+                let github = ed.sel.sources.iter().any(|s| btu_git::is_github(s));
+                match (server, github) {
+                    (true, true) => ("Git server and GitHub".to_string(), false),
+                    (true, false) => ("Git server".to_string(), false),
+                    (false, true) => ("GitHub".to_string(), false),
+                    (false, false) => ("Nothing chosen".to_string(), true),
+                }
+            } else if ed.kind == Kind::Partition {
                 if ed.sel.sources.is_empty() {
                     ("Pick a partition".to_string(), true)
                 } else {
@@ -1019,7 +1049,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 dest_sub
             };
             let (_, type_sub) = kind_word(ed.kind);
-            let (files_ic, files_title) = if ed.kind == Kind::Partition {
+            let (files_ic, files_title) = if git {
+                (icon::CODE, "Repositories")
+            } else if ed.kind == Kind::Partition {
                 (icon::DISC, "Partition")
             } else {
                 (icon::FOLDER, "What to back up")
@@ -1037,6 +1069,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 (Section::Schedule, icon::CALENDAR, "Schedule", (sched_sub, false)),
                 (Section::Options, icon::SETTINGS, opt_title, (opt_sub, false)),
             ] {
+                if git && matches!(s, Section::Skip | Section::Options) {
+                    continue;
+                }
                 if section_tab(ui, tab_w, ed.section == s, ic, title, &sub, warn).clicked() {
                     ed.section = s;
                 }
@@ -1050,9 +1085,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         if ed.section != Section::Skip {
             ed.excl_seen = false;
         }
+        if ed.kind == Kind::Git && matches!(ed.section, Section::Skip | Section::Options) {
+            ed.section = Section::Files;
+        }
         match ed.section {
             Section::Files => {
-                if ed.kind == Kind::Partition {
+                if ed.kind == Kind::Git {
+                    egui::ScrollArea::vertical()
+                        .id_salt("git_scroll")
+                        .show(ui, |ui| git_sources(ed, &mut app.picker, ui));
+                } else if ed.kind == Kind::Partition {
                     egui::ScrollArea::vertical()
                         .id_salt("partition_scroll")
                         .show(ui, |ui| pick_partition(ed, ui));
@@ -1150,7 +1192,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             &mut ed.sched,
                             schedule::Extras {
                                 watch: &mut ed.watch,
-                                allow_watch: ed.kind != Kind::Partition,
+                                allow_watch: !matches!(ed.kind, Kind::Partition | Kind::Git),
                                 catch_up: &mut ed.catch_up,
                                 skip_on_battery: &mut ed.skip_on_battery,
                                 last,
@@ -1229,6 +1271,7 @@ pub fn kind_word(k: Kind) -> (&'static str, &'static str) {
         Kind::Mirror => (icon::COPY, "Mirror"),
         Kind::Update => (icon::FORWARD, "Copy new and changed"),
         Kind::Sync => (icon::SYNC, "Two-way sync"),
+        Kind::Git => (icon::CODE, "Git repositories"),
     }
 }
 
@@ -1442,7 +1485,7 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
     style::card(ui, |ui| {
         ui.set_width(ui.available_width());
         style::title(ui, icon::SLIDERS, "Type of backup");
-        // Six cards: up to 3 per row for two balanced rows.
+        // Up to 3 cards per row.
         let kinds = [
             Kind::Folders,
             Kind::Versioned,
@@ -1450,6 +1493,7 @@ fn type_of_backup(ed: &mut Editor, ui: &mut egui::Ui) {
             Kind::Mirror,
             Kind::Update,
             Kind::Sync,
+            Kind::Git,
         ];
         let gap = ui.spacing().item_spacing.x;
         let per_row = (((ui.available_width() + gap) / (220.0 + 30.0 + gap)) as usize).clamp(1, 3);
@@ -1581,7 +1625,7 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
             ui,
             icon::DRIVE,
             match ed.kind {
-                Kind::Versioned | Kind::Folders | Kind::Partition => "Save backups in",
+                Kind::Versioned | Kind::Folders | Kind::Partition | Kind::Git => "Save backups in",
                 Kind::Mirror | Kind::Update => "Copy to",
                 Kind::Sync => "Keep in sync with",
             },
@@ -1620,6 +1664,9 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
                 );
             });
         }
+        if ed.kind == Kind::Git {
+            return;
+        }
         let (est_bytes, est_done) = if ed.kind == Kind::Partition {
             (ed.partition_estimated_bytes().unwrap_or(0), true)
         } else {
@@ -1646,7 +1693,18 @@ fn destination(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui
         });
     });
     ui.add_space(10.0);
-    if ed.kind_keeps_versions() {
+    if ed.kind == Kind::Git {
+        style::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            style::title(ui, icon::HISTORY, "What is kept");
+            ui.label(
+                RichText::new(
+                    "Each run makes a dated folder holding only the repositories that changed since their last backup; its manifest.csv names the earlier folder holding each unchanged one. Nothing is deleted: remove old folders on the Destinations page once a newer one holds every repository.",
+                )
+                .color(MUTED()),
+            );
+        });
+    } else if ed.kind_keeps_versions() {
         versions_to_keep(ed, ui);
     } else {
         style::card(ui, |ui| {
@@ -2454,6 +2512,111 @@ fn partition_row(ui: &mut egui::Ui, p: &Partition, is_sel: bool) -> egui::Respon
 }
 
 /// The tree, with what is in and what is left out underneath.
+/// How many bare repositories (`name.git` folders) `dir` holds.
+fn count_git_repos(dir: &str) -> Result<usize, String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("{dir}: {e}"))?;
+    Ok(rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".git"))
+        .count())
+}
+
+/// A git job's sources: a git server folder, GitHub, or both.
+fn git_sources(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui::Ui) {
+    let mut server = ed.sel.sources.iter().find(|s| !btu_git::is_github(s)).cloned().unwrap_or_default();
+    let mut github = ed.sel.sources.iter().any(|s| btu_git::is_github(s));
+    let before = (server.clone(), github);
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        style::title(ui, icon::FOLDER, "Git server folder");
+        ui.label(
+            RichText::new(
+                "A folder of bare repositories (name.git folders), such as the one a git server serves over SSH. Leave it empty to back up GitHub only.",
+            )
+            .color(MUTED()),
+        );
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut server)
+                    .desired_width(460.0)
+                    .margin(Margin::symmetric(8, 5)),
+            );
+            picker::button(pick, ui, PickTarget::GitServer, &server);
+        });
+        if let Some(p) = picker::inline(pick, ui, PickTarget::GitServer) {
+            server = p;
+        }
+        let dir = server.trim().to_string();
+        if !dir.is_empty() {
+            if ed.git_count.as_ref().is_none_or(|(d, _)| *d != dir) {
+                ed.git_count = Some((dir.clone(), count_git_repos(&dir)));
+            }
+            if let Some((_, found)) = &ed.git_count {
+                ui.horizontal(|ui| match found {
+                    Ok(0) => {
+                        ui.colored_label(style::AMBER(), style::label(icon::WARNING, "No repositories (name.git folders) in it"));
+                    }
+                    Ok(n) => {
+                        ui.colored_label(
+                            style::GREEN(),
+                            style::label(icon::CHECK, &format!("{n} {}", if *n == 1 { "repository" } else { "repositories" })),
+                        );
+                    }
+                    Err(e) => {
+                        ui.colored_label(RED(), style::label(icon::WARNING, e));
+                    }
+                });
+            }
+            ui.add_space(4.0);
+            style::switch_row(
+                ui,
+                &mut ed.git_loose,
+                icon::BOX,
+                &format!("Also copy its {} folder, as it is", btu_git::LOOSE_DIR),
+            );
+        }
+    });
+    ui.add_space(10.0);
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        style::title(ui, icon::CODE, "GitHub");
+        style::switch_row(ui, &mut github, icon::LINK, "Every GitHub repository you own");
+        ui.label(
+            RichText::new(
+                "Read with the GitHub CLI (gh), signed in for the Windows account the run uses (gh auth login). Repositories that haven't changed are checked without downloading them.",
+            )
+            .color(MUTED()),
+        );
+    });
+    ui.add_space(10.0);
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        style::title(ui, icon::INFO, "What each backup holds");
+        for line in [
+            "A dated folder in the destination per run, with only what changed since its last backup.",
+            "Per repository: a zip of the default branch's latest commit, and a bundle of every branch, tag and commit (git clone x.bundle restores it).",
+            "The server folder's own files (scripts, notes) in _server-scripts.zip.",
+            "manifest.csv (every repository and which folder holds its copy), size-report.txt (where the space goes) and SHA256SUMS.txt (checked after each run, and by Check on the Destinations page).",
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("•").color(MUTED()));
+                ui.label(line);
+            });
+        }
+    });
+    if (server.clone(), github) != before {
+        let mut sources = Vec::new();
+        if !server.trim().is_empty() {
+            sources.push(server.trim().to_string());
+        }
+        if github {
+            sources.push(btu_git::GITHUB.to_string());
+        }
+        ed.sel = Selection::new(&sources, &[]);
+    }
+}
+
 fn what_to_back_up(ed: &mut Editor, pick: &mut Option<picker::Picker>, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         legend(ui, files::Mark::On, "Backed up");
@@ -2722,7 +2885,7 @@ impl Editor {
         // Apply `kind` first so explicit fields in the same call override kind defaults.
         if let Some(v) = obj.get("kind") {
             let k = Kind::parse(&s(v)?).ok_or(
-                "kind is versioned, folders, mirror, update, sync or partition",
+                "kind is versioned, folders, mirror, update, sync, partition or git",
             )?;
             self.set_kind(k);
         }
@@ -2732,6 +2895,7 @@ impl Editor {
                 "name" => self.name = s(v)?,
                 "sources" => self.sel = Selection::new(&list(v)?, &self.sel.skip),
                 "hyperv" => self.hyperv = b(v)?,
+                "git_loose" => self.git_loose = b(v)?,
                 "vdisks" => self.vdisks = list(v)?,
                 "skip" => self.sel = Selection::new(&self.sel.sources, &list(v)?),
                 "skip_types" => {
@@ -2874,6 +3038,7 @@ impl Editor {
             "folder": self.details.folder,
             "picked": self.details.picked,
         });
+        v["git_loose"] = self.git_loose.into();
         v["split_files"] = self.split_files.into();
         v["piece_mb"] = self.piece_mb.into();
         v

@@ -49,7 +49,8 @@ is used.
 3. **Backup in the explorer**: backup status column and the commander's
    details pane in every folder view; right-click: back up now, add to job,
    exclude, restore earlier version. Then retire the separate commander page.
-4. **Git backup page**: port the existing git backup script
+4. **Git backup page**: *(done: the `btu-git` crate, the `git` job kind
+   and `btu git` commands; SSH key tools still to do)* port the existing git backup script
    (bundle + zip per repo, changed-only, SHA-256 verify, GitHub via `gh`)
    into a `btu-git` crate and a page; scheduled like any job. SSH key tools
    alongside.

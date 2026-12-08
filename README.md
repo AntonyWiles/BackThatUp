@@ -44,6 +44,7 @@ The explorer plan is in `docs\plans\explorer\PLAN.md`.
 | **Versioned** | Every change kept as a version, deduplicated, restorable to any point |
 | **Plain folders** | A dated, ordinary copy per run, unchanged files hard-linked; readable without the app |
 | **Full OS image** | Whole system volume via Volume Shadow Copy (VSS), restorable to bare metal |
+| **Git repositories** | Every repo in a git server folder and on GitHub: a zip of the latest commit and a full-history bundle each, only what changed |
 
 - **Virtual disks** (`.vhd`, `.vhdx`, with `.avhdx` checkpoints): partitions
   and folders inside a VM's disk file are backed up like any drive, whether
@@ -142,6 +143,7 @@ crates/
   watch/     change journal + directory watcher
   jobs/      sync, mirror, versioned, scheduling, retention
   vss/       Volume Shadow Copy snapshots (done)
+  git/       git repository backups: server folder and GitHub (done)
   image/     full-volume imaging and bare-metal restore
   clean/     disk cleanup rules (done)
   mount/     a partition backup as a read-only drive (done)
@@ -525,6 +527,42 @@ fails instead of falling back (`btu job add ... --vss MODE` for jobs; the
 Files that can't be read (locked, access denied) are listed after the backup
 and recorded in the snapshot; the backup carries on without them. Junctions and
 symlinks are not followed.
+
+**Git repository backups** (--kind git jobs, or tu git ... by hand)
+back up a git server folder of bare repositories (
+ame.git folders)
+and, with the source github:, every GitHub repository the GitHub CLI
+(gh, signed in for the account the run uses) says you own:
+
+```
+btu job add repos --kind git --source D:\Git\server --source github: --dest E:\Backups\git --schedule "daily 03:00"
+btu git repos --server D:\Git\server --github   what there is to back up
+btu git backup E:\Backups\git --server D:\Git\server --github [--force] [--only app,notes]
+btu git list E:\Backups\git                       the backups there
+btu git verify E:\Backups\git [--all] [--quick]   re-hash against SHA256SUMS.txt
+btu git sizes --server D:\Git\server            where the space goes in each repo
+```
+
+Each run makes one folder, E:\Backups\git\2026-12-08_030000\, with per
+repo local-server\<repo>\ or github\<repo>\ holding
+<repo>_<branch>_<commit>.zip (the default branch's latest commit) and
+<repo>_full-history.bundle (every branch, tag and commit: git clone
+x.bundle restores it); local-server\_server-scripts.zip (the server
+folder's own files); loose-backups\ (the server folder's
+loose-backups, as it is; the job's *Also copy its loose-backups folder*,
+--no-loose to leave it out); manifest.csv, size-report.txt,
+README-RESTORE.txt, SHA256SUMS.txt and ackup-log.txt. Only what
+changed since its last backup is copied: each repo's branch and tag tips
+are compared with the newest manifest that has it (GitHub's are read with
+ls-remote, so unchanged repos are not downloaded), and an unchanged repo
+gets a manifest row naming the folder that holds its copy. A repo moved
+from GitHub to the server counts as backed up by its GitHub copy. Empty
+repos are skipped. The folder is written as <name>.partial, every zip
+and bundle read back and checked (file count, git bundle verify, ref
+count), every file hashed, and only then renamed. It reads and writes the
+same layout and manifest as the earlier ackup-repos.ps1, so backups
+made by either count for both. The Destinations page lists the folders,
+checks them against their hashes and deletes old ones.
 
 Disk cleanup:
 
