@@ -52,6 +52,7 @@ pub fn run(fill: bool, make_app: MakeApp, place: Option<WindowPlace>, save: Save
         drawn_with: (egui::Color32::TRANSPARENT, 0.0),
         redraw_all: true,
         last_paint: None,
+        opened: None,
         next_paint: None,
         frame_ms: 0.0,
         threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
@@ -69,6 +70,12 @@ pub fn run(fill: bool, make_app: MakeApp, place: Option<WindowPlace>, save: Save
 
 /// Shortest time from one frame to the next that egui asked for itself.
 const MIN_FRAME: Duration = Duration::from_micros(16_667);
+
+/// For this long after the window opens, frames are not held to
+/// `MIN_FRAME`: the window fills in over a few dozen frames as the
+/// session's tabs, folder lists and icons come in, and holding each of
+/// them back a 60th of a second made it visibly slower to fill in.
+const SETTLE: Duration = Duration::from_secs(1);
 
 /// Sent from any thread when egui wants a repaint at `0`.
 struct Wake(Instant);
@@ -99,6 +106,8 @@ struct Soft {
     redraw_all: bool,
     /// When the last frame began.
     last_paint: Option<Instant>,
+    /// When the window was opened (see `SETTLE`).
+    opened: Option<Instant>,
     /// When egui last asked to be repainted (earliest wins).
     next_paint: Option<Instant>,
     /// Cost of the previous frame, for the control API.
@@ -193,6 +202,7 @@ impl Soft {
                 .with_drag_and_drop(!self.elevated)
         };
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
+        self.opened = Some(Instant::now());
         let mut hwnd = 0;
         {
             use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -300,6 +310,7 @@ impl Soft {
         };
         let t0 = Instant::now();
         self.last_paint = Some(t0);
+        let settling = self.opened.is_some_and(|t| t.elapsed() < SETTLE);
         // `bench_frames` times whole frames.
         if app.benching() {
             self.redraw_all = true;
@@ -425,8 +436,9 @@ impl Soft {
             // "Repaint now" is capped at 60 frames a second, as vsync does
             // for the GPU path: without it, anything that asks for a frame
             // every frame (an animation) keeps a core busy drawing. Input
-            // still redraws at once; `bench_frames` wants frames back to back.
-            let delay = if app.benching() {
+            // still redraws at once; `bench_frames` wants frames back to back,
+            // and so does the window filling in as it opens.
+            let delay = if app.benching() || settling {
                 vo.repaint_delay
             } else {
                 vo.repaint_delay.max(MIN_FRAME.saturating_sub(t0.elapsed()))
@@ -500,8 +512,9 @@ impl ApplicationHandler<Wake> for Soft {
         // egui asks for frames this way too (on hover changes, among
         // others): the same 60 a second as in `paint`.
         let benching = self.app.as_ref().is_some_and(App::benching);
+        let settling = self.opened.is_some_and(|t| t.elapsed() < SETTLE);
         let at = match self.last_paint {
-            Some(t) if !benching => at.max(t + MIN_FRAME),
+            Some(t) if !benching && !settling => at.max(t + MIN_FRAME),
             _ => at,
         };
         self.next_paint = Some(self.next_paint.map_or(at, |n| n.min(at)));
