@@ -1678,7 +1678,7 @@ fn details(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, 
                 rename_box(v, ui, edit_rect, &e, acts, salt);
             } else {
                 let name_rect = Rect::from_min_max(rect.left_top() + vec2(34.0, 0.0), egui::pos2(rect.left() + name_w - 8.0, rect.bottom()));
-                let galley = ui.painter().layout(e.name.clone(), egui::FontId::proportional(13.0), text_col, f32::INFINITY);
+                let galley = elided(ui.painter(), &e.name, egui::FontId::proportional(13.0), text_col, name_rect.width());
                 let p = ui.painter().with_clip_rect(name_rect);
                 p.galley(egui::pos2(name_rect.left(), rect.center().y - galley.size().y / 2.0), galley, text_col);
             }
@@ -1686,13 +1686,10 @@ fn details(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, 
             let p = ui.painter();
             let mut x = rect.left() + name_w;
             let cell = |x: f32, s: String, right: bool, w: f32, c: egui::Color32| {
-                let (pos, al) = if right {
-                    (egui::pos2(x + w - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER)
-                } else {
-                    (egui::pos2(x + 8.0, rect.center().y), egui::Align2::LEFT_CENTER)
-                };
+                let g = elided(p, &s, egui::FontId::proportional(12.5), c, (w - 18.0).max(0.0));
+                let left = if right { x + w - 10.0 - g.size().x } else { x + 8.0 };
                 p.with_clip_rect(Rect::from_min_size(egui::pos2(x, rect.top()), vec2(w, row_h)))
-                    .text(pos, al, s, egui::FontId::proportional(12.5), c);
+                    .galley(egui::pos2(left, rect.center().y - g.size().y / 2.0), g, c);
             };
             for &(c, w) in &shown {
                 match c {
@@ -1743,6 +1740,30 @@ fn details(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, 
         }
     }
     out.inner_rect
+}
+
+/// A name laid out on one line no wider than `max_w`: when it does not
+/// fit, its start, three dots and its last three letters ("Quarterly-rep...ort").
+fn elided(p: &egui::Painter, text: &str, font: egui::FontId, color: egui::Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
+    let g = p.layout_no_wrap(text.to_string(), font.clone(), color);
+    if g.size().x <= max_w {
+        return g;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let tail: String = chars[chars.len().saturating_sub(3)..].iter().collect();
+    let head_max = chars.len().saturating_sub(3);
+    let make = |k: usize| format!("{}...{tail}", chars[..k].iter().collect::<String>().trim_end());
+    // The longest start that still fits.
+    let (mut lo, mut hi) = (0, head_max);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if p.layout_no_wrap(make(mid), font.clone(), color).size().x <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    p.layout_no_wrap(make(lo), font, color)
 }
 
 /// Each layout's cell size and icon size.
@@ -1864,7 +1885,7 @@ fn grid_item(v: &mut View, app: &mut App, ui: &mut egui::Ui, r: &egui::Response,
         }
         let clip = p.with_clip_rect(text_rect);
         if mode == ViewMode::List {
-            let g = p.layout_no_wrap(e.name.clone(), font, text_col);
+            let g = elided(&p, &e.name, font, text_col, text_rect.width());
             clip.galley(egui::pos2(tx, rect.center().y - g.size().y / 2.0), g, text_col);
         } else {
             let mut lines = vec![(e.name.clone(), text_col, 13.0)];
@@ -1872,7 +1893,7 @@ fn grid_item(v: &mut View, app: &mut App, ui: &mut egui::Ui, r: &egui::Response,
             if !e.dir {
                 lines.push((explorer_size(e.size), MUTED(), 12.0));
             }
-            let gs: Vec<_> = lines.into_iter().map(|(t, c, s)| (p.layout_no_wrap(t, egui::FontId::proportional(s), c), c)).collect();
+            let gs: Vec<_> = lines.into_iter().map(|(t, c, s)| (elided(&p, &t, egui::FontId::proportional(s), c, text_rect.width()), c)).collect();
             let total: f32 = gs.iter().map(|g| g.0.size().y).sum();
             let mut y = rect.center().y - total / 2.0;
             for (g, c) in gs {
