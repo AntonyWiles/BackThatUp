@@ -744,10 +744,28 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
                 let n = app.tabs.len();
                 // Keep some title bar free to drag the window by.
                 let room = ui.available_width() - 40.0 - 3.0 * WIN_BUTTON - 56.0;
-                let w = (room / n as f32).clamp(90.0, 240.0);
+                let drive = app.settings.tab_drive;
+                // Pinned tabs are as wide as their title (icon, text, pin);
+                // the others share what is left.
+                let font = egui::FontId::proportional(12.5);
+                let widths: Vec<Option<f32>> = (0..n)
+                    .map(|i| {
+                        if !app.tabs[i].pinned {
+                            return None;
+                        }
+                        let page = if i == app.cur { app.tab } else { app.tabs[i].panes[app.tabs[i].active].page };
+                        let (title, _, _) = tab_label(&app.tabs[i], page, drive);
+                        let text = ui.painter().layout_no_wrap(title, font.clone(), TEXT()).size().x;
+                        let renaming = app.tab_rename.as_ref().is_some_and(|(k, _)| *k == i);
+                        let min: f32 = if renaming { 160.0 } else { 0.0 };
+                        Some((34.0 + text.ceil() + 30.0).clamp(min.max(70.0), 320.0))
+                    })
+                    .collect();
+                let fixed: f32 = widths.iter().flatten().sum::<f32>() + 2.0 * n as f32;
+                let rest = widths.iter().filter(|w| w.is_none()).count().max(1);
+                let w = ((room - fixed) / rest as f32).clamp(90.0, 240.0);
                 let mut switch_to = None;
                 let mut cmd = None;
-                let drive = app.settings.tab_drive;
                 // Tab being dragged, and the one let go of; each tab's slot.
                 let (mut dragging, mut dropped) = (None, None);
                 let mut slots = Vec::with_capacity(n);
@@ -756,7 +774,7 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
                     let (title, path, ic) = tab_label(&app.tabs[i], page, drive);
                     let pinned = app.tabs[i].pinned;
                     let active = i == app.cur;
-                    let (slot, _) = ui.allocate_exact_size(vec2(w, STRIP), Sense::hover());
+                    let (slot, _) = ui.allocate_exact_size(vec2(widths[i].unwrap_or(w), STRIP), Sense::hover());
                     slots.push(slot);
                     let rect = Rect::from_min_max(slot.left_top() + vec2(0.0, 6.0), slot.right_bottom());
                     let r = ui.interact(rect, egui::Id::unique(("tab", i)), Sense::click_and_drag());
@@ -789,7 +807,7 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
                     if renaming {
                         rename_tab(app, ui, i, text_r);
                     } else {
-                        let g = ui.painter().layout_no_wrap(title.clone(), egui::FontId::proportional(12.5), col);
+                        let g = ui.painter().layout_no_wrap(title.clone(), font.clone(), col);
                         ui.painter().with_clip_rect(text_r).galley(egui::pos2(text_r.left(), rect.center().y - g.size().y / 2.0), g, col);
                     }
                     if pinned {
