@@ -552,6 +552,36 @@ fn backup_commander_shows_every_job_together_and_acts_on_the_selection() {
 }
 
 #[test]
+fn a_job_whose_backups_are_gone_from_the_destination_is_not_green() {
+    let w = Win::open("gone");
+    let docs = w.path("data").join("docs");
+    make_source(&docs);
+    let dest = w.path("dest").join("docs");
+    w.add_job("Docs", "folders", &docs, &dest, json!({}));
+    w.ok("menu", json!({ "job": "Docs", "action": "run" }));
+    w.wait_ok();
+    // Looked at a second after the run (looks in the run's second don't count).
+    std::thread::sleep(Duration::from_millis(1100));
+    w.ok("dest_select", json!({ "job": "Docs" }));
+    w.ok("dest_act", json!({ "act": "read" }));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let healthy = |w: &Win| w.job("Docs")["health"].as_str().unwrap().starts_with("Last good run");
+    while !healthy(&w) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(healthy(&w), "{}", w.job("Docs"));
+
+    // The backups are moved away: the destination answers but holds none.
+    fs::remove_dir_all(&dest).unwrap();
+    w.ok("dest_act", json!({ "act": "read" }));
+    let gone = |w: &Win| w.job("Docs")["health"] == json!("No backups found at the destination");
+    while !gone(&w) && Instant::now() < deadline + Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(gone(&w), "{}", w.job("Docs"));
+}
+
+#[test]
 fn backup_commander_keyboard_and_folders_changed_since_backup() {
     let w = Win::open("cmdkeys");
     let photos = w.path("data").join("photos");

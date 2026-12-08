@@ -2131,18 +2131,31 @@ fn read_partitions(app: &App, ctx: &egui::Context) {
     ctx.request_repaint_after(Duration::from_secs(5));
 }
 
-/// Whole-disk partition jobs: the drive roots in their newest backup.
+/// Whole-disk partition jobs: the drive roots in their newest backup, or,
+/// before the first backup, the lettered drives on the disk now.
 pub fn disk_mounts(app: &App) -> HashMap<String, Vec<String>> {
+    type Roots = Option<Vec<(String, Vec<String>)>>;
+    let mut now: Option<Roots> = None;
     app.cfg
         .jobs
         .iter()
-        .filter(|j| {
-            j.kind == Kind::Partition
-                && j.sources.iter().any(|s| btu_scan::partitions::parse_disk_source(s).is_some())
-        })
+        .filter(|j| j.kind == Kind::Partition)
         .filter_map(|j| {
-            let l = app.backups.look(&j.name)?;
-            Some((j.name.clone(), l.items.last()?.mounts.clone()))
+            let ids: Vec<&str> = j.sources.iter().filter_map(|s| btu_scan::partitions::parse_disk_source(s)).collect();
+            if ids.is_empty() {
+                return None;
+            }
+            let backed = app.backups.look(&j.name).and_then(|l| l.items.last().map(|i| i.mounts.clone()));
+            if let Some(m) = backed.filter(|m| !m.is_empty()) {
+                return Some((j.name.clone(), m));
+            }
+            let live = now.get_or_insert_with(btu_jobs::newpart::disk_roots_now).as_ref()?;
+            let m: Vec<String> = live
+                .iter()
+                .filter(|(id, _)| ids.iter().any(|i| i.eq_ignore_ascii_case(id)))
+                .flat_map(|(_, r)| r.iter().cloned())
+                .collect();
+            Some((j.name.clone(), m))
         })
         .collect()
 }

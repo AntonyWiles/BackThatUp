@@ -811,6 +811,9 @@ fn job_health(job: &Job, state: &State, now: u64) -> (Color32, String) {
     let Some(ok) = ok else {
         return (AMBER(), "Never run".into());
     };
+    if state.missing.contains(&job.name) {
+        return (RED(), "No backups found at the destination".into());
+    }
     // Overdue once more runs were due since the last good one than a busy
     // or sleeping PC explains.
     let allowed = match job.schedule {
@@ -939,6 +942,10 @@ impl App {
         if self.task.is_none() && self.loaded.elapsed() > Duration::from_secs(10) {
             self.reload();
         }
+        // Look at each destination once, and again after each run, so a
+        // job whose backups have gone from it shows it.
+        self.backups.look_after_runs(&ctx,&self.cfg.jobs, &self.state);
+        self.state.missing = self.backups.missing(&self.state);
         // Keep "x minutes ago" and the agent fresh.
         ctx.request_repaint_after(if !runner::running().is_empty() {
             Duration::from_millis(250)

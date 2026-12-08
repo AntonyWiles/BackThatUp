@@ -917,6 +917,11 @@ pub struct State {
     /// The latest check of each kind on each job's destination.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checks: BTreeMap<String, Checks>,
+    /// Jobs whose backups are gone from their destination: it answers, but
+    /// nothing the job wrote is there any more. Never saved; the app fills
+    /// it in from its looks at the destinations.
+    #[serde(skip)]
+    pub missing: std::collections::BTreeSet<String>,
 }
 
 impl State {

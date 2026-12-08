@@ -120,9 +120,37 @@ pub fn prefetch_disk_ids() {
     });
 }
 
+/// The lettered drive roots (`C:\`) on each disk now, by disk id as
+/// `disk:<id>` sources name it, without waiting: `None` until known, then
+/// read again in the background every few minutes.
+pub fn disk_roots_now() -> Option<Vec<(String, Vec<String>)>> {
+    let c = ROOTS.try_lock().ok()?;
+    let known = c.as_ref().map(|(at, r)| (at.elapsed() < Duration::from_secs(300), r.clone()));
+    drop(c);
+    if known.as_ref().is_none_or(|(fresh, _)| !fresh) && !READING_ROOTS.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(|| {
+            let ids = disk_ids();
+            let parts = btu_scan::partitions::list();
+            let roots = ids
+                .into_iter()
+                .map(|(n, id)| {
+                    let r = parts.iter().filter(|p| p.disk_number == Some(n) && p.lettered()).map(|p| p.root.clone()).collect();
+                    (id, r)
+                })
+                .collect();
+            *ROOTS.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), roots));
+            READING_ROOTS.store(false, Ordering::SeqCst);
+        });
+    }
+    known.map(|(_, r)| r)
+}
+
 type Ids = Vec<(u32, String)>;
 static IDS: Mutex<Option<(Instant, Ids)>> = Mutex::new(None);
 static READING: AtomicBool = AtomicBool::new(false);
+type Roots = Vec<(String, Vec<String>)>;
+static ROOTS: Mutex<Option<(Instant, Roots)>> = Mutex::new(None);
+static READING_ROOTS: AtomicBool = AtomicBool::new(false);
 
 fn fresh(c: &Option<(Instant, Ids)>) -> Option<Ids> {
     c.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(60)).map(|(_, ids)| ids.clone())

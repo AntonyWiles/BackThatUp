@@ -38,6 +38,9 @@ pub struct View {
 
 /// Look again after this long while the page is open.
 const STALE: Duration = Duration::from_secs(60);
+/// Look again after this long anywhere in the app, so backups moved away
+/// show on the jobs' health.
+const RELOOK: Duration = Duration::from_secs(300);
 
 impl View {
     /// Look at `job`'s destination again, on its own thread (a slow share
@@ -91,6 +94,46 @@ impl View {
                 }
             })
             .cloned()
+            .collect()
+    }
+
+    /// Look at each job's destination if it never was, was a while ago, or
+    /// was before the job's last run (or its destination changed since).
+    pub fn look_after_runs(&self, ctx: &egui::Context, jobs: &[Job], state: &btu_jobs::State) {
+        let due: Vec<&Job> = {
+            let l = self.looks.lock().expect("looks");
+            jobs.iter()
+                .filter(|j| match l.get(&j.name) {
+                    None => true,
+                    Some(e) if e.reading => false,
+                    Some(e) => e.at.is_none_or(|t| t.elapsed() > RELOOK) || e.look.as_ref().is_none_or(|i| {
+                        i.destination != j.destination || state.last.get(&j.name).is_some_and(|r| i.at <= r.finished)
+                    }),
+                })
+                .collect()
+        };
+        for j in due {
+            self.read(ctx, j);
+        }
+    }
+
+    /// Jobs that have run, whose destination answers but holds none of
+    /// their backups (looked at after their last good run; a look in the
+    /// same second may have been taken while it was still writing).
+    pub fn missing(&self, state: &btu_jobs::State) -> BTreeSet<String> {
+        self.looks
+            .lock()
+            .expect("looks")
+            .iter()
+            .filter(|(name, e)| {
+                e.look.as_ref().is_some_and(|l| {
+                    l.reachable
+                        && l.problem.is_some()
+                        && l.items.is_empty()
+                        && state.last_ok.get(*name).is_some_and(|ok| l.at > ok.finished)
+                })
+            })
+            .map(|(name, _)| name.clone())
             .collect()
     }
 
