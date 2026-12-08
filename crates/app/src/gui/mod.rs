@@ -384,6 +384,7 @@ impl App {
         sizes::init(&app.store.dir(), ctx);
         tags::init(&app.store.dir());
         if !recovery {
+            app.icons.remember(app.store.dir().join("icons.cache"));
             // The recovery window keeps the dark colours.
             style::set_light(ctx, app.settings.light);
             app.tidy_jobs();
@@ -895,6 +896,7 @@ impl App {
     fn on_exit(&mut self) {
         if !self.recovery {
             self.save_session(true);
+            self.icons.save();
         }
         if let Some((stop, _)) = &self.agent {
             stop.store(true, Ordering::Relaxed);
