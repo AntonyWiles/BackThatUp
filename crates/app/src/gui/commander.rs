@@ -1582,7 +1582,7 @@ impl chrome::Folders for Rail {
             l
         });
         let dim = self.look.as_ref().is_some_and(|l| l.status == Status::Excluded);
-        chrome::Deco { mark: true, right, dim }
+        chrome::Deco { mark: true, right, dim, drag: false }
     }
 
     fn row(&mut self, app: &mut App, ui: &mut egui::Ui, _: usize, path: &str, _: bool, row: chrome::Row) {

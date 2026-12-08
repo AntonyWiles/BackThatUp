@@ -609,6 +609,8 @@ enum TabCmd {
     Pin(usize, bool),
     Rename(usize),
     DriveNames,
+    /// Dragged from one place in the strip to another (see [`move_tab`]).
+    Move(usize, usize),
 }
 
 /// Move tab `from` to `to` (an index once it is taken out), keeping the
@@ -746,15 +748,25 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
                 let mut switch_to = None;
                 let mut cmd = None;
                 let drive = app.settings.tab_drive;
+                // Tab being dragged, and the one let go of; each tab's slot.
+                let (mut dragging, mut dropped) = (None, None);
+                let mut slots = Vec::with_capacity(n);
                 for i in 0..n {
                     let page = if i == app.cur { app.tab } else { app.tabs[i].panes[app.tabs[i].active].page };
                     let (title, path, ic) = tab_label(&app.tabs[i], page, drive);
                     let pinned = app.tabs[i].pinned;
                     let active = i == app.cur;
                     let (slot, _) = ui.allocate_exact_size(vec2(w, STRIP), Sense::hover());
+                    slots.push(slot);
                     let rect = Rect::from_min_max(slot.left_top() + vec2(0.0, 6.0), slot.right_bottom());
-                    let r = ui.interact(rect, egui::Id::unique(("tab", i)), Sense::click());
+                    let r = ui.interact(rect, egui::Id::unique(("tab", i)), Sense::click_and_drag());
                     hot.push(rect);
+                    if r.dragged() {
+                        dragging = Some(i);
+                    }
+                    if r.drag_stopped() {
+                        dropped = Some(i);
+                    }
                     let p = ui.painter();
                     let rounding = egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
                     if active {
@@ -829,6 +841,23 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
                         }
                     });
                 }
+                if let Some(from) = dragging.or(dropped)
+                    && let Some(x) = ui.input(|i| i.pointer.latest_pos()).map(|p| p.x)
+                {
+                    let to = drop_slot(&app.tabs, &slots, from, x);
+                    if dropped.is_some() {
+                        if to != from {
+                            cmd = Some(TabCmd::Move(from, to));
+                        }
+                    } else {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        if to != from {
+                            // A bar where it will go.
+                            let lx = if to > from { slots[to].right() + 1.0 } else { slots[to].left() - 1.0 };
+                            ui.painter().vline(lx, slots[to].top() + 10.0..=slots[to].bottom() - 4.0, Stroke::new(2.0, ACCENT()));
+                        }
+                    }
+                }
                 let (slot, _) = ui.allocate_exact_size(vec2(32.0, STRIP), Sense::hover());
                 let rect = Rect::from_center_size(slot.center() + vec2(0.0, 3.0), vec2(32.0, 30.0));
                 let r = ui.interact(rect, egui::Id::unique("tab_new"), Sense::click());
@@ -877,7 +906,22 @@ fn tab_cmd(app: &mut App, c: TabCmd) {
             app.settings.tab_drive = !app.settings.tab_drive;
             app.save_settings();
         }
+        TabCmd::Move(from, to) => {
+            move_tab(app, from, to);
+            app.tab_rename = None;
+        }
     }
+}
+
+/// Where tab `from`, dragged to `x` along the strip (its tabs in `slots`),
+/// goes: the index it takes once moved. Pinned tabs stay among the pinned
+/// ones at the left, the others after them.
+fn drop_slot(tabs: &[BTab], slots: &[Rect], from: usize, x: f32) -> usize {
+    let pinned = tabs.iter().filter(|t| t.pinned).count();
+    let (lo, hi) = if tabs[from].pinned { (0, pinned.max(1) - 1) } else { (pinned, tabs.len() - 1) };
+    // The tabs it is past, not counting itself.
+    let past = slots.iter().enumerate().filter(|(k, s)| *k != from && s.center().x < x).count();
+    past.clamp(lo, hi)
 }
 
 /// The text box renaming pinned tab `i`: Enter keeps the name (an empty
@@ -1335,6 +1379,8 @@ pub(super) struct Deco {
     pub right: Option<(String, Color32)>,
     /// Struck through and dimmed (left out of the backups).
     pub dim: bool,
+    /// Can be dragged (a pinned folder, to sort the pins).
+    pub drag: bool,
 }
 
 /// What happened to a sidebar row.
@@ -1353,7 +1399,8 @@ pub(super) struct Row {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Option<bool>, selected: bool, g: Glyph, text: &str, drop_on: Option<&str>, deco: &Deco) -> Row {
     let row_h = app.settings.explorer.side_row_height();
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+    let sense = if deco.drag { Sense::click_and_drag() } else { Sense::click() };
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), sense);
     let indent = depth as f32 * 14.0;
     let mut dropped = None;
     let mut drop_hover = false;
@@ -1429,9 +1476,11 @@ pub(super) fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Opt
     Row { r, toggled, dropped, mark }
 }
 
-/// `deletable`: offer Delete (not for a drive or a pinned folder itself).
-/// `tree`: the sidebar root it shows under, to offer Expand and Collapse all.
-fn folder_menu(r: &egui::Response, path: &str, pinned: bool, deletable: bool, tree: Option<&str>) -> Option<explorer::Act> {
+/// `pin`: offer Unpin (`Some(true)`, it is pinned) or Pin to sidebar
+/// (`Some(false)`). `deletable`: offer Delete (not for a drive or a pinned
+/// folder itself). `tree`: the sidebar root it shows under, to offer Expand
+/// and Collapse all.
+fn folder_menu(r: &egui::Response, path: &str, pin: Option<bool>, deletable: bool, tree: Option<&str>) -> Option<explorer::Act> {
     if explorer::shift_right_click(r) {
         return Some(explorer::Act::ShellMenu(vec![path.to_string()]));
     }
@@ -1441,8 +1490,10 @@ fn folder_menu(r: &egui::Response, path: &str, pinned: bool, deletable: bool, tr
         let p = || path.to_string();
         explorer::menu_item(ui, &mut acts, icon::ADD, "Open in new tab", explorer::Act::NewTab(p()));
         explorer::menu_item(ui, &mut acts, icon::SPLIT, "Open in other pane", explorer::Act::OtherPane(p()));
-        if pinned {
-            explorer::menu_item(ui, &mut acts, icon::UNPIN, "Unpin from sidebar", explorer::Act::Unpin(p()));
+        match pin {
+            Some(true) => explorer::menu_item(ui, &mut acts, icon::UNPIN, "Unpin from sidebar", explorer::Act::Unpin(p())),
+            Some(false) => explorer::menu_item(ui, &mut acts, icon::PIN, "Pin to sidebar", explorer::Act::Pin(p())),
+            None => {}
         }
         explorer::menu_item(ui, &mut acts, icon::TERMINAL, "Open in Terminal", explorer::Act::Terminal(p()));
         ui.separator();
@@ -1593,6 +1644,9 @@ struct Places<'a> {
     usage: Option<f32>,
     /// The root's own path.
     root: String,
+    /// A pinned root's row is being dragged, or was just let go of.
+    dragging: bool,
+    dropped: bool,
 }
 
 /// A folder path to compare: any case, with or without a trailing `\`.
@@ -1621,8 +1675,9 @@ impl Folders for Places<'_> {
         }
     }
 
-    fn deco(&mut self, _: &mut App, _: &egui::Ui, _: usize, _: &str, _: &str) -> Deco {
-        Deco::default()
+    /// A pin is dragged to sort the pins.
+    fn deco(&mut self, _: &mut App, _: &egui::Ui, depth: usize, _: &str, _: &str) -> Deco {
+        Deco { drag: depth == 0 && self.pinned, ..Deco::default() }
     }
 
     fn drop(&self) -> bool {
@@ -1636,6 +1691,10 @@ impl Folders for Places<'_> {
 
     fn row(&mut self, app: &mut App, ui: &mut egui::Ui, depth: usize, path: &str, sel: bool, row: Row) {
         let root = depth == 0;
+        if root && self.pinned {
+            self.dragging = row.r.dragged();
+            self.dropped = row.r.drag_stopped();
+        }
         if root && let Some(used) = self.usage {
             let rr = row.r.rect;
             let full = Rect::from_min_size(rr.left_bottom() + vec2(48.0, -5.0), vec2(rr.width() - 60.0, 2.0));
@@ -1665,7 +1724,14 @@ impl Folders for Places<'_> {
             self.acts.push(explorer::Act::DropInto(d, path.to_string()));
         }
         let r = row.r.on_hover_text(if root { self.hover.as_str() } else { path });
-        if let Some(a) = folder_menu(&r, path, root && self.pinned, !root, Some(&self.root)) {
+        // Any folder but a drive itself can be pinned; a pin is unpinned
+        // from its own row (its copy under its drive offers neither).
+        let pin = if app.settings.pins.iter().any(|p| same_dir(p, path)) {
+            (root && self.pinned).then_some(true)
+        } else {
+            (!root).then_some(false)
+        };
+        if let Some(a) = folder_menu(&r, path, pin, !root, Some(&self.root)) {
             if matches!(a, explorer::Act::NewTab(_) | explorer::Act::OtherPane(_)) {
                 app.tree_pick = Some(self.root.clone());
             }
@@ -1717,9 +1783,42 @@ fn sidebar_section(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, sec: S
     match sec {
         SideSection::Home => {}
         SideSection::Pinned => {
-            for path in app.settings.pins.clone() {
-                let mut f = Places { here, acts: &mut *acts, pinned: true, hover: path.clone(), usage: None, root: path.clone() };
-                folder_tree(ui, app, ctx, &mut f, 0, &folder_title(&path), &path);
+            // Each pin's top (its row, then its open folders), the pin being
+            // dragged and whether it was let go of.
+            let pins = app.settings.pins.clone();
+            let mut tops = Vec::with_capacity(pins.len() + 1);
+            let mut drag = None;
+            for (i, path) in pins.iter().enumerate() {
+                tops.push(ui.cursor().top());
+                let mut f = Places { here, acts: &mut *acts, pinned: true, hover: path.clone(), usage: None, root: path.clone(), dragging: false, dropped: false };
+                folder_tree(ui, app, ctx, &mut f, 0, &folder_title(path), path);
+                if f.dragging || f.dropped {
+                    drag = Some((i, f.dropped));
+                }
+            }
+            tops.push(ui.cursor().top());
+            if let Some((from, dropped)) = drag
+                && let Some(y) = ui.input(|i| i.pointer.latest_pos()).map(|p| p.y)
+            {
+                let half = app.settings.explorer.side_row_height() / 2.0;
+                // Where it goes in, counted before it is taken out: past
+                // every pin whose own row's middle is above the pointer.
+                let at = tops[..pins.len()].iter().filter(|&&t| t + half < y).count();
+                let to = if at > from { at - 1 } else { at };
+                if dropped {
+                    if to != from {
+                        let p = app.settings.pins.remove(from);
+                        app.settings.pins.insert(to, p);
+                        app.save_settings();
+                    }
+                } else {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    if to != from {
+                        let r = ui.max_rect();
+                        let ly = tops[at] - ui.spacing().item_spacing.y / 2.0;
+                        ui.painter().hline(r.left()..=r.right(), ly, Stroke::new(2.0, ACCENT()));
+                    }
+                }
             }
         }
         SideSection::Drives => {
@@ -1729,7 +1828,7 @@ fn sidebar_section(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, sec: S
                     (Some(f), Some(t)) if t > 0 => (format!("{} free of {}", human_bytes(f), human_bytes(t)), Some(1.0 - f as f32 / t as f32)),
                     _ => (String::new(), None),
                 };
-                let mut f = Places { here, acts: &mut *acts, pinned: false, hover, usage, root: d.root.clone() };
+                let mut f = Places { here, acts: &mut *acts, pinned: false, hover, usage, root: d.root.clone(), dragging: false, dropped: false };
                 folder_tree(ui, app, ctx, &mut f, 0, &folder_title(&d.root), &d.root);
             }
         }
@@ -1906,7 +2005,7 @@ pub fn home(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     acts.push(explorer::Act::NewTab(path.clone()));
                 }
                 let r = r.on_hover_text(path);
-                if let Some(a) = folder_menu(&r, path, true, false, None) {
+                if let Some(a) = folder_menu(&r, path, Some(true), false, None) {
                     acts.push(a);
                 }
             }
@@ -2172,5 +2271,23 @@ mod tests {
         let home = std::env::var("USERPROFILE").unwrap();
         assert_eq!(expand_env("%USERPROFILE%\\x"), format!("{home}\\x"));
         assert_eq!(expand_env("%NOPE_NOT_SET%"), "%NOPE_NOT_SET%");
+    }
+
+    #[test]
+    fn dragged_tabs_stay_with_their_kind() {
+        // Two pinned tabs, then three; each 100 wide from x = 0.
+        let mut tabs: Vec<BTab> = (0..5).map(|_| BTab::new(Place::Page(Tab::Home))).collect();
+        tabs[0].pinned = true;
+        tabs[1].pinned = true;
+        let slots: Vec<Rect> = (0..5).map(|k| Rect::from_min_size(egui::pos2(k as f32 * 100.0, 0.0), vec2(100.0, 40.0))).collect();
+        // Unpinned tabs move among themselves, never in front of a pin.
+        assert_eq!(drop_slot(&tabs, &slots, 4, 10.0), 2);
+        assert_eq!(drop_slot(&tabs, &slots, 2, 380.0), 3);
+        assert_eq!(drop_slot(&tabs, &slots, 2, 490.0), 4);
+        assert_eq!(drop_slot(&tabs, &slots, 3, 320.0), 3);
+        // Pinned ones only among the pinned.
+        assert_eq!(drop_slot(&tabs, &slots, 0, 160.0), 1);
+        assert_eq!(drop_slot(&tabs, &slots, 0, 490.0), 1);
+        assert_eq!(drop_slot(&tabs, &slots, 1, 5.0), 0);
     }
 }
