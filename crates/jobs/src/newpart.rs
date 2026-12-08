@@ -4,8 +4,11 @@
 //! (New-Partition, Resize-Partition), so Windows places, shrinks and
 //! labels partitions the way Disk Management would.
 
+use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use btu_core::archive::{Archive, Part, Version};
 use btu_core::disk::Placement;
@@ -36,11 +39,14 @@ pub struct DiskSpace {
 }
 
 const MIB: u64 = 1 << 20;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn powershell(script: &str) -> Result<String, String> {
     let full = format!("$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; {script}");
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &full])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("could not run PowerShell: {e}"))?;
     if out.status.success() {
@@ -75,7 +81,33 @@ pub fn disks() -> Result<Vec<DiskSpace>, String> {
 /// Every disk's number and id as `disk:<id>` sources name it (GPT disk
 /// GUID, or `mbr-` and the signature). Unlike reading the partition table
 /// this needs no administrator rights.
+///
+/// PowerShell takes a second or more to start, so the answer is kept for a
+/// minute; callers at the same time wait for one read instead of each
+/// starting their own. [`prefetch_disk_ids`] reads it ahead of time.
 pub fn disk_ids() -> Vec<(u32, String)> {
+    type Ids = Vec<(u32, String)>;
+    static CACHE: Mutex<Option<(Instant, Ids)>> = Mutex::new(None);
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, ids)) = c.as_ref()
+        && at.elapsed() < Duration::from_secs(60)
+    {
+        return ids.clone();
+    }
+    let ids = read_disk_ids();
+    *c = Some((Instant::now(), ids.clone()));
+    ids
+}
+
+/// Start reading the disk ids in the background, so [`disk_ids`] answers
+/// at once later.
+pub fn prefetch_disk_ids() {
+    std::thread::spawn(|| {
+        let _ = disk_ids();
+    });
+}
+
+fn read_disk_ids() -> Vec<(u32, String)> {
     #[derive(Deserialize)]
     struct D {
         number: u32,

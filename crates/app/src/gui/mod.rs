@@ -394,6 +394,15 @@ impl App {
                 chrome::restore_session(&mut app, &s);
             }
             chrome::restore_layout(&mut app);
+            // A job that backs up a whole disk needs the disk ids, and
+            // without admin rights those come from a slow PowerShell call:
+            // read them now, in the background, not when Jobs is clicked.
+            let disk_jobs = app.cfg.jobs.iter().any(|j| {
+                j.sources.iter().any(|s| btu_scan::partitions::parse_disk_source(s).is_some())
+            });
+            if disk_jobs {
+                btu_jobs::newpart::prefetch_disk_ids();
+            }
         }
         if api {
             match api::start(&app.store.dir(), ctx) {

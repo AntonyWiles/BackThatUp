@@ -3,6 +3,7 @@
 //! All of it needs administrator rights.
 
 use std::ffi::OsStr;
+use std::os::windows::process::CommandExt;
 use std::os::windows::ffi::OsStrExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -338,6 +339,8 @@ fn powershell(script: &str) -> Result<String, String> {
     let full = format!("$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; {script}");
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &full])
+        .stdin(std::process::Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
         .map_err(|e| format!("could not run PowerShell: {e}"))?;
     if out.status.success() {
