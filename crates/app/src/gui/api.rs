@@ -201,6 +201,66 @@ fn toast_json(app: &App) -> Value {
     }
 }
 
+/// The `tags` command: everything the Tags menus and Settings do.
+fn tags_cmd(app: &mut App, ctx: &egui::Context, body: &Value) -> Result<Value, String> {
+    use super::explorer::{self, Act};
+    use super::tags;
+    let id = || -> Result<u32, String> {
+        if let Some(n) = body.get("id").and_then(Value::as_u64) {
+            return Ok(n as u32);
+        }
+        let name = arg_str(body, "name")?;
+        tags::read(|t| t.tags.iter().find(|g| g.name.eq_ignore_ascii_case(name)).map(|g| g.id)).ok_or_else(|| format!("no tag called {name}"))
+    };
+    let paths = || -> Result<Vec<String>, String> {
+        match arg(body, "paths")? {
+            Value::Array(a) => Ok(a.iter().filter_map(Value::as_str).map(str::to_string).collect()),
+            Value::String(t) => Ok(vec![t.clone()]),
+            _ => Err("'paths' must be text or a list".into()),
+        }
+    };
+    let mut run = |a: Act| explorer::apply(app, ctx, a).map(|m| json!(m));
+    match arg_str(body, "action")? {
+        "list" => Ok(json!(tags::read(|t| t
+            .tags
+            .iter()
+            .map(|g| json!({ "id": g.id, "name": g.name, "color": g.color, "count": t.count(g.id), "paths": t.paths(g.id) }))
+            .collect::<Vec<_>>()))),
+        "create" => {
+            let color = body.get("color").map(|c| serde_json::from_value::<[u8; 3]>(c.clone()).map_err(|_| "'color' must be [r,g,b]".to_string())).transpose()?;
+            tags::create(arg_str(body, "name")?, color).map(|id| json!(id))
+        }
+        "tag" => match body.get("id") {
+            Some(_) => run(Act::Tag(paths()?, id()?, true)),
+            None => run(Act::NewTag(paths()?, arg_str(body, "name")?.to_string())),
+        },
+        "untag" => run(Act::Tag(paths()?, id()?, false)),
+        "rename" => {
+            let i = id()?;
+            let to = arg_str(body, "to")?.to_string();
+            tags::edit(|t| t.rename(i, &to)).and_then(|r| r).map(|()| json!(to))
+        }
+        "color" => {
+            let c: [u8; 3] = serde_json::from_value(arg(body, "color")?.clone()).map_err(|_| "'color' must be [r,g,b]".to_string())?;
+            run(Act::TagColor(id()?, c))
+        }
+        "move" => {
+            let n = |k: &str| arg(body, k).ok().and_then(Value::as_u64).map(|v| v as usize).ok_or(format!("'{k}' must be a number"));
+            run(Act::TagMove(n("from")?, n("to")?))
+        }
+        "delete" => run(Act::TagDelete(id()?)),
+        "open" => {
+            let new_tab = body.get("new_tab").is_some_and(|v| v.as_bool() == Some(true));
+            let i = id()?;
+            run(Act::OpenTag(i, new_tab))?;
+            Ok(json!(tags::view_dir(i)))
+        }
+        // What the pane in front lists now, in order.
+        "items" => Ok(json!(app.pane().ex.shown_paths())),
+        a => Err(format!("unknown action {a}")),
+    }
+}
+
 fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result<Value, String> {
     match cmd {
         "help" => Ok(json!([
@@ -224,6 +284,8 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             "commander_key key=up|down|pageup|pagedown|home|end|enter|backspace|back|all|escape|f5 [shift=]",
             "commander_act action=backup|new_job|add_to|exclude|include|run|edit|restore [job=] [paths=[...]]",
             "sizes action=scan|get|status|stop|rescan_all|forget|bars [path=] [on=]",
+            "tags action=list|create|tag|untag|rename|color|move|delete|open|items [id=] [name=] [paths=] [color=[r,g,b]] [from=] [to=] [new_tab=]",
+            "sidebar [order=[home,pinned,drives,tags,backup,tools]] [hidden=[...]]",
             "cancel", "stop_job name=", "wait [timeout_ms=]", "screenshot path=", "quit",
             "pointer_click x= y= [button=left|right] [double=]", "pointer_drag x= y= x2= y2= [steps=]",
             "picker_open [path=]", "picker_close", "bench_frames [n=60]",
@@ -282,6 +344,36 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             Ok(json!(format!("drawing {n} frames; read state.perf.bench_ms")))
         }
         "state" => Ok(state(app)),
+        "tags" => tags_cmd(app, ctx, body),
+        "sidebar" => {
+            use crate::settings::{SideItem, SideSection};
+            let parse = |v: &Value| -> Result<SideSection, String> {
+                serde_json::from_value(v.clone()).map_err(|_| format!("unknown section {v}"))
+            };
+            let mut items = app.settings.sidebar_items();
+            if let Some(order) = body.get("order").and_then(Value::as_array) {
+                let mut sorted: Vec<SideItem> = Vec::new();
+                for v in order {
+                    let sec = parse(v)?;
+                    if let Some(k) = items.iter().position(|i| i.section == sec) {
+                        sorted.push(items.remove(k));
+                    }
+                }
+                sorted.append(&mut items);
+                items = sorted;
+            }
+            if let Some(hidden) = body.get("hidden").and_then(Value::as_array) {
+                let hidden: Vec<SideSection> = hidden.iter().map(parse).collect::<Result<_, _>>()?;
+                for i in &mut items {
+                    i.shown = !hidden.contains(&i.section);
+                }
+            }
+            if body.get("order").is_some() || body.get("hidden").is_some() {
+                app.settings.sidebar = items;
+                app.save_settings();
+            }
+            Ok(json!(app.settings.sidebar_items()))
+        }
         "files_open" => {
             let path = arg_str(body, "path")?.to_string();
             let tab = body

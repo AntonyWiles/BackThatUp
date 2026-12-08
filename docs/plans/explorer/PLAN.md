@@ -55,6 +55,8 @@ is used.
    into a `btu-git` crate and a page; scheduled like any job. SSH key tools
    alongside.
 5. **Explorer depth**: native shell context menu (IContextMenu), folder
-   change watching, recursive search, preview pane, multiple layouts (grid/thumbnails), tags of pinned folders.
+   change watching, recursive search, preview pane, multiple layouts (grid/thumbnails). *(done)* Tags
+   on files and folders (sidebar section, tag lists, Tags/Drive/Full path
+   columns) and a customisable sidebar order.
 6. **Replace Explorer**: optional registration as the default folder handler
    (HKCU Folder/Directory open verbs, Win+E), with a one-click undo.

@@ -130,6 +130,8 @@ pub mod icon {
     pub const SPLIT: &str = "\u{E8A0}";
     pub const UNSPLIT: &str = "\u{E89F}";
     pub const CAMERA: &str = "\u{E722}";
+    pub const GRIP: &str = "\u{E76F}";
+    pub const COLOR: &str = "\u{E790}";
 }
 
 /// Text in the semibold face, for titles.
@@ -306,6 +308,50 @@ pub fn danger(ui: &mut egui::Ui, strong: bool, icon: &str, text: &str) -> Respon
 pub fn icon_button(ui: &mut egui::Ui, icon: &str, hover: &str) -> Response {
     ui.add(egui::Button::new(RichText::new(icon).size(12.0)).frame_when_inactive(false))
         .on_hover_text(hover)
+}
+
+/// What [`reorder_rows`] drags: which list, and which row.
+struct Reorder(egui::Id, usize);
+
+/// Rows that can be put in another order: each starts with a handle to
+/// drag it by, then `row` lays out the rest. A line shows where it will
+/// go. Returns (from, to) when one is dropped in a new place.
+pub fn reorder_rows(ui: &mut egui::Ui, salt: &str, n: usize, mut row: impl FnMut(&mut egui::Ui, usize)) -> Option<(usize, usize)> {
+    let list = egui::Id::unique(salt);
+    let dragging = egui::DragAndDrop::payload::<Reorder>(ui.ctx()).filter(|p| p.0 == list).map(|p| p.1);
+    let pointer = ui.input(|i| i.pointer.latest_pos());
+    let released = ui.input(|i| i.pointer.any_released());
+    let mut out = None;
+    for k in 0..n {
+        let rect = ui
+            .horizontal(|ui| {
+                let (rect, h) = ui.allocate_exact_size(Vec2::new(18.0, 24.0), Sense::drag());
+                let lit = h.hovered() || h.dragged();
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon::GRIP, FontId::proportional(13.0), if lit { TEXT() } else { MUTED() });
+                if h.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                h.dnd_set_drag_payload(Reorder(list, k));
+                row(ui, k);
+            })
+            .response
+            .rect;
+        let Some(from) = dragging else { continue };
+        let Some(p) = pointer else { continue };
+        let band = rect.expand2(Vec2::new(0.0, ui.spacing().item_spacing.y / 2.0 + 0.5));
+        if from == k || !band.y_range().contains(p.y) {
+            continue;
+        }
+        let y = if from > k { band.top() } else { band.bottom() };
+        ui.painter().hline(rect.x_range(), y, Stroke::new(2.0, ACCENT()));
+        if released {
+            out = Some((from, k));
+        }
+    }
+    if out.is_some() {
+        egui::DragAndDrop::clear_payload(ui.ctx());
+    }
+    out
 }
 
 /// A card: a rounded panel a little lighter than the background.

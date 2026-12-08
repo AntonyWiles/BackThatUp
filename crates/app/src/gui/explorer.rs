@@ -18,7 +18,7 @@ use egui::{self, Key, Rect, RichText, Sense, Stroke, vec2};
 
 use super::menu::{self, PathAct};
 use super::style::{self, ACCENT, ACCENT_BG, BORDER, HOVER, MUTED, SURFACE, TEXT, icon};
-use super::{App, Tab, chrome};
+use super::{App, Tab, chrome, tags};
 use crate::history::{Entry as HistEntry, Kind as HistKind};
 
 const ICON: f32 = 16.0;
@@ -38,8 +38,11 @@ pub struct Entry {
     /// Unix seconds.
     pub created: u64,
     pub hidden: bool,
-    /// Lower-case name: selection and type-ahead use it.
+    /// Lower-case path: selection uses it (a tag's list can hold two
+    /// items of the same name).
     key: String,
+    /// Lower-case name: the filter and type-ahead use it.
+    lname: String,
 }
 
 pub use crate::settings::{ExplorerPrefs as Prefs, FolderView, SortCol as Col, ViewMode, cols};
@@ -51,10 +54,13 @@ enum Column {
     Created,
     Type,
     Size,
+    Tags,
+    Drive,
+    Path,
 }
 
 impl Column {
-    const ALL: [Column; 4] = [Column::Modified, Column::Created, Column::Type, Column::Size];
+    const ALL: [Column; 7] = [Column::Modified, Column::Created, Column::Type, Column::Size, Column::Tags, Column::Drive, Column::Path];
 
     fn bit(self) -> u8 {
         match self {
@@ -62,6 +68,9 @@ impl Column {
             Column::Created => cols::CREATED,
             Column::Type => cols::TYPE,
             Column::Size => cols::SIZE,
+            Column::Tags => cols::TAGS,
+            Column::Drive => cols::DRIVE,
+            Column::Path => cols::PATH,
         }
     }
 
@@ -71,6 +80,9 @@ impl Column {
             Column::Created => "Date created",
             Column::Type => "Type",
             Column::Size => "Size",
+            Column::Tags => "Tags",
+            Column::Drive => "Drive",
+            Column::Path => "Full path",
         }
     }
 
@@ -80,6 +92,9 @@ impl Column {
             Column::Created => Col::Created,
             Column::Type => Col::Type,
             Column::Size => Col::Size,
+            Column::Tags => Col::Tags,
+            Column::Drive => Col::Drive,
+            Column::Path => Col::Path,
         }
     }
 
@@ -89,6 +104,9 @@ impl Column {
             Column::Created => v.created_w,
             Column::Type => v.col_w[2],
             Column::Size => v.col_w[3],
+            Column::Tags => v.extra_w[0],
+            Column::Drive => v.extra_w[1],
+            Column::Path => v.extra_w[2],
         }
     }
 
@@ -98,6 +116,9 @@ impl Column {
             Column::Created => v.created_w = w,
             Column::Type => v.col_w[2] = w,
             Column::Size => v.col_w[3] = w,
+            Column::Tags => v.extra_w[0] = w,
+            Column::Drive => v.extra_w[1] = w,
+            Column::Path => v.extra_w[2] = w,
         }
     }
 
@@ -134,31 +155,50 @@ pub fn norm_dir(d: &str) -> String {
     }
 }
 
-fn read(dir: &str) -> Result<Vec<Entry>, String> {
+fn entry(path: String, name: String, md: &std::fs::Metadata) -> Entry {
     use std::os::windows::fs::MetadataExt;
+    let attrs = md.file_attributes();
+    let ft = md.last_write_time();
+    let ct = md.creation_time();
+    Entry {
+        key: path.to_lowercase(),
+        lname: name.to_lowercase(),
+        path,
+        dir: attrs & ATTR_DIR != 0,
+        size: md.file_size(),
+        modified: (ft / 10_000_000).saturating_sub(11_644_473_600),
+        created: (ct / 10_000_000).saturating_sub(11_644_473_600),
+        hidden: attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0,
+        name,
+    }
+}
+
+fn read(dir: &str) -> Result<Vec<Entry>, String> {
     let rd = std::fs::read_dir(btu_shell::disk_path(dir)).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for e in rd.flatten() {
         // On Windows this comes with the directory listing: no extra call.
         let Ok(md) = e.metadata() else { continue };
-        let attrs = md.file_attributes();
         let name = e.file_name().to_string_lossy().into_owned();
-        let ft = md.last_write_time();
-        let ct = md.creation_time();
-        out.push(Entry {
-            key: name.to_lowercase(),
-            // Built from `dir`, not `e.path()`, which carries `\\?\` when
-            // the folder has an odd name.
-            path: Path::new(dir).join(&name).to_string_lossy().into_owned(),
-            dir: attrs & ATTR_DIR != 0,
-            size: md.file_size(),
-            modified: (ft / 10_000_000).saturating_sub(11_644_473_600),
-            created: (ct / 10_000_000).saturating_sub(11_644_473_600),
-            hidden: attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0,
-            name,
-        });
+        // Built from `dir`, not `e.path()`, which carries `\\?\` when
+        // the folder has an odd name.
+        let path = Path::new(dir).join(&name).to_string_lossy().into_owned();
+        out.push(entry(path, name, &md));
     }
     Ok(out)
+}
+
+/// A tag's items, from wherever they are. Those not there now (deleted,
+/// or on a drive not plugged in) are left out.
+fn read_tagged(paths: &[String]) -> Vec<Entry> {
+    paths
+        .iter()
+        .filter_map(|p| {
+            let md = std::fs::metadata(btu_shell::disk_path(p)).ok()?;
+            let name = Path::new(p).file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned());
+            Some(entry(p.clone(), name, &md))
+        })
+        .collect()
 }
 
 /// Explorer's order for names: digits compare as numbers, case is ignored.
@@ -256,6 +296,8 @@ pub struct View {
     page: usize,
     /// Ctrl+wheel turned less than a notch so far.
     wheel: f32,
+    /// The tags' generation the list was made with.
+    shown_tags: u64,
 }
 
 impl Default for View {
@@ -288,6 +330,7 @@ impl Default for View {
             cols: 1,
             page: 20,
             wheel: 0.0,
+            shown_tags: 0,
         }
     }
 }
@@ -331,18 +374,38 @@ impl View {
         self.error = None;
         let (tx, rx) = mpsc::channel();
         let (dir, g) = (self.dir.clone(), self.generation);
+        // A tag's list: its items now, looked up on this thread.
+        let tagged = tags::view_id(&dir).map(|id| tags::read(|t| t.get(id).is_some().then(|| t.paths(id))));
+        self.shown_tags = tags::generation();
         std::thread::spawn(move || {
-            let r = read(&dir);
+            let r = match tagged {
+                Some(Some(paths)) => Ok(read_tagged(&paths)),
+                Some(None) => Err("This tag has been deleted.".to_string()),
+                None => read(&dir),
+            };
             let _ = tx.send((g, dir, r));
         });
         self.loading = Some(rx);
     }
 
+    /// The items listed, in the order shown (once read and sorted).
+    pub fn shown_paths(&self) -> Vec<String> {
+        (0..self.order.len()).map(|i| self.row(i).path.clone()).collect()
+    }
+
+    /// Whether this lists a tag's items rather than a folder.
+    pub fn is_tag(&self) -> bool {
+        tags::is_view(&self.dir)
+    }
+
     pub fn title(&self) -> String {
-        folder_title(&self.dir)
+        tags::title(&self.dir).unwrap_or_else(|| folder_title(&self.dir))
     }
 
     pub fn parent(&self) -> Option<String> {
+        if self.is_tag() {
+            return None;
+        }
         Path::new(&self.dir)
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
@@ -377,7 +440,7 @@ impl View {
                             // can't be read: that loops, flashing the error.
                             self.watch = None;
                             self.reread_at = None;
-                            if self.read_once && !Path::new(&self.dir).exists() {
+                            if self.read_once && !self.is_tag() && !Path::new(&self.dir).exists() {
                                 // It was deleted or moved while open: go to
                                 // the nearest folder still there, as
                                 // Explorer does.
@@ -394,7 +457,7 @@ impl View {
                         }
                     }
                     self.shown = None;
-                    if self.watch.is_none() && self.error.is_none() {
+                    if self.watch.is_none() && self.error.is_none() && !self.is_tag() {
                         let c = ctx.clone();
                         self.watch = btu_shell::watch::Watch::new(&self.dir, move || {
                             c.request_repaint_after(Duration::from_millis(200))
@@ -418,6 +481,16 @@ impl View {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
+        // Tags changed: a tag's list is read again, a folder sorted again.
+        let tagged = self.shown_tags != tags::generation();
+        if tagged && self.is_tag() {
+            if self.loading.is_none() {
+                self.reload();
+            }
+        } else if tagged {
+            self.shown_tags = tags::generation();
+            self.shown = None;
+        }
         let sized = prefs.sort == Col::Size && self.shown_sizes != super::sizes::generation();
         if self.shown != Some(prefs) || self.shown_filter != self.filter || sized {
             self.sort(prefs);
@@ -429,7 +502,7 @@ impl View {
         let mut order: Vec<usize> = (0..self.entries.len())
             .filter(|&i| {
                 let e = &self.entries[i];
-                (prefs.show_hidden || !e.hidden) && (f.is_empty() || e.key.contains(&f))
+                (prefs.show_hidden || !e.hidden) && (f.is_empty() || e.lname.contains(&f))
             })
             .collect();
         let e = &self.entries;
@@ -450,6 +523,17 @@ impl View {
             Default::default()
         };
         let bytes = |i: usize| if e[i].dir { sized.get(&i).copied() } else { Some(e[i].size) };
+        // By tag: where each item's first tag is in the list; untagged last.
+        let tag_rank: std::collections::HashMap<usize, usize> = if prefs.sort == Col::Tags {
+            tags::read(|t| {
+                order
+                    .iter()
+                    .map(|&i| (i, t.of(&e[i].path).first().and_then(|g| t.tags.iter().position(|x| x.id == g.id)).unwrap_or(usize::MAX)))
+                    .collect()
+            })
+        } else {
+            Default::default()
+        };
         order.sort_by(|&a, &b| {
             let (x, y) = (&e[a], &e[b]);
             // Folders first whichever way the list is sorted, as in Explorer.
@@ -459,6 +543,9 @@ impl View {
                 Col::Created => x.created.cmp(&y.created),
                 Col::Type => ext(&x.name).cmp(&ext(&y.name)),
                 Col::Size => bytes(a).cmp(&bytes(b)),
+                Col::Tags => tag_rank.get(&a).cmp(&tag_rank.get(&b)),
+                Col::Drive => drive_letter(&x.path).cmp(&drive_letter(&y.path)),
+                Col::Path => natural(&x.path, &y.path),
             }
             .then_with(|| natural(&x.name, &y.name));
             y.dir.cmp(&x.dir).then(if prefs.ascending { o } else { o.reverse() })
@@ -474,7 +561,7 @@ impl View {
             self.focus = None;
         }
         if let Some((name, rename)) = self.select_after.clone()
-            && let Some(e) = self.entries.iter().find(|e| e.key == name)
+            && let Some(e) = self.entries.iter().find(|e| e.lname == name)
         {
             self.select_after = None;
             self.sel = HashSet::from([e.key.clone()]);
@@ -632,7 +719,7 @@ impl View {
         let want = self.typed.0.clone();
         let n = self.order.len();
         let start = self.focus_index().map_or(0, |i| if want.chars().count() == 1 { i + 1 } else { i });
-        if let Some(i) = (0..n).map(|k| (start + k) % n).find(|&i| self.row(i).key.starts_with(&want)) {
+        if let Some(i) = (0..n).map(|k| (start + k) % n).find(|&i| self.row(i).lname.starts_with(&want)) {
             self.set_focus(i, false, false);
         }
     }
@@ -715,6 +802,18 @@ pub enum Act {
     ExpandAll(String, String),
     /// Close (root, folder) in the sidebar tree and everything below it.
     CollapseAll(String, String),
+    /// Put a tag on these items (true) or take it off.
+    Tag(Vec<String>, u32, bool),
+    /// Make a tag with this name (or find it) and put it on these items.
+    NewTag(Vec<String>, String),
+    /// List a tag's items, here or in a new tab.
+    OpenTag(u32, bool),
+    TagColor(u32, [u8; 3]),
+    /// Move a tag in the list, (from, to).
+    TagMove(usize, usize),
+    TagDelete(u32),
+    /// Open Settings at its Tags part.
+    TagSettings,
 }
 
 /// Windows' own right-click menu, to show once the frame is drawn.
@@ -844,6 +943,7 @@ pub fn poll_ops(app: &mut App) {
         }
         match d.result {
             Ok(Outcome::Done) => {
+                tags::follow(&d.hist);
                 for e in d.hist {
                     app.record(e);
                 }
@@ -917,6 +1017,10 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
             let Some((paths, cut)) = btu_shell::clipboard::get_files() else {
                 return Err("there are no files on the clipboard".into());
             };
+            // Pasted into a tag's list: tagged, not copied.
+            if let Some(id) = tags::view_id(&dir) {
+                return apply(app, ctx, Act::Tag(paths, id, true));
+            }
             if cut {
                 app.cut.clear();
             }
@@ -930,6 +1034,10 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
             file_op(app, ctx, what, select, hist, move || fileop::transfer(op, &paths, &dir));
             Ok(None)
         }
+        Act::DropInto(paths, dir) if tags::is_view(&dir) => match tags::view_id(&dir) {
+            Some(id) => apply(app, ctx, Act::Tag(paths, id, true)),
+            None => Ok(None),
+        },
         Act::DropInto(paths, dir) => {
             let Some(op) = drop_op(&paths, &dir, ctx.input(|i| i.modifiers)) else {
                 return Ok(None);
@@ -965,6 +1073,7 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
             file_op(app, ctx, what, Some((dir, to.clone())), hist, move || fileop::rename(&from, &to));
             Ok(None)
         }
+        Act::NewFolder(dir) | Act::Terminal(dir) | Act::Properties(dir) if tags::is_view(&dir) => Ok(None),
         Act::NewFolder(dir) => {
             let mut name = "New folder".to_string();
             let mut n = 2;
@@ -1052,6 +1161,35 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
             app.tree.collapse_all(&root, &dir);
             Ok(None)
         }
+        Act::Tag(paths, id, on) => {
+            if paths.is_empty() {
+                return Ok(None);
+            }
+            tags::edit(|t| t.set(&paths, id, on))?;
+            let name = tags::read(|t| t.get(id).map(|t| t.name.clone())).unwrap_or_default();
+            let what = count(paths.len(), "item");
+            Ok(Some(if on { format!("Tagged {what} with {name}") } else { format!("Took {name} off {what}") }))
+        }
+        Act::NewTag(paths, name) => {
+            let id = tags::edit(|t| t.find_or_create(&name)).and_then(|r| r)?;
+            apply(app, ctx, Act::Tag(paths, id, true))
+        }
+        Act::OpenTag(id, new_tab) => {
+            chrome::open_folder(app, &tags::view_dir(id), new_tab);
+            Ok(None)
+        }
+        Act::TagColor(id, c) => tags::edit(|t| t.recolor(id, c)).map(|_| None),
+        Act::TagMove(from, to) => tags::edit(|t| t.reorder(from, to)).map(|_| None),
+        Act::TagDelete(id) => {
+            let name = tags::read(|t| t.get(id).map(|t| t.name.clone())).unwrap_or_default();
+            tags::edit(|t| t.delete(id))?;
+            Ok(Some(format!("Deleted the tag {name}")))
+        }
+        Act::TagSettings => {
+            app.prefs.section = super::prefs::Section::Tags;
+            app.tab = Tab::Settings;
+            Ok(None)
+        }
     }
 }
 
@@ -1060,7 +1198,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let prefs = app.settings.prefs_for(&app.pane().ex.dir);
     let salt = (app.cur, app.tabs[app.cur].active);
     let mut v = std::mem::take(&mut app.pane_mut().ex);
-    if !v.dir.is_empty() {
+    if !v.dir.is_empty() && !v.is_tag() {
         app.last_folder = v.dir.clone();
     }
     v.poll(ctx, prefs);
@@ -1208,7 +1346,7 @@ fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Ac
             ui.horizontal(|ui| {
                 let sel = v.selected();
                 let any = !sel.is_empty();
-                let here = !v.dir.is_empty() && v.error.is_none();
+                let here = !v.dir.is_empty() && v.error.is_none() && !v.is_tag();
                 if bar_button(ui, nav.0, icon::BACK, "", "Back (Alt+Left)").clicked() {
                     acts.push(Act::Back);
                 }
@@ -1231,7 +1369,16 @@ fn command_bar(v: &View, ui: &mut egui::Ui, prefs: &mut Prefs, acts: &mut Vec<Ac
                 }
                 ui.add(egui::Separator::default().vertical().spacing(10.0));
                 ui.menu_button(RichText::new(format!("{}  Sort", icon::SORT)), |ui| {
-                    for (c, name) in [(Col::Name, "Name"), (Col::Modified, "Date modified"), (Col::Created, "Date created"), (Col::Type, "Type"), (Col::Size, "Size")] {
+                    for (c, name) in [
+                        (Col::Name, "Name"),
+                        (Col::Modified, "Date modified"),
+                        (Col::Created, "Date created"),
+                        (Col::Type, "Type"),
+                        (Col::Size, "Size"),
+                        (Col::Tags, "Tags"),
+                        (Col::Drive, "Drive"),
+                        (Col::Path, "Full path"),
+                    ] {
                         if ui.radio(prefs.sort == c, name).clicked() {
                             prefs.sort = c;
                         }
@@ -1457,7 +1604,7 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
         ui.add_space(30.0);
         ui.vertical_centered(|ui| {
             ui.label(RichText::new(icon::WARNING).size(28.0).color(MUTED()));
-            ui.label(RichText::new(format!("Can't open {}", v.dir)).size(15.0));
+            ui.label(RichText::new(format!("Can't open {}", v.title())).size(15.0));
             ui.label(RichText::new(e).color(MUTED()));
         });
         return;
@@ -1470,7 +1617,16 @@ fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
     if v.order.is_empty() && v.loading.is_none() {
         ui.put(
             Rect::from_center_size(inner.center_top() + vec2(0.0, 60.0), vec2(300.0, 30.0)),
-            egui::Label::new(RichText::new(if v.filter.is_empty() { "This folder is empty." } else { "No items match your search." }).color(MUTED())),
+            egui::Label::new(
+                RichText::new(if !v.filter.is_empty() {
+                    "No items match your search."
+                } else if v.is_tag() {
+                    "Nothing has this tag yet. Drop files or folders here to tag them."
+                } else {
+                    "This folder is empty."
+                })
+                .color(MUTED()),
+            ),
         );
     }
 }
@@ -1651,6 +1807,7 @@ fn details(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, 
     let out = area.show_rows(ui, row_h, n, |ui, range| {
         for i in range {
             let e = v.row(i).clone();
+            let item_tags = tags::read(|t| t.of(&e.path).into_iter().cloned().collect::<Vec<_>>());
             let selected = v.sel.contains(&e.key);
             let marquee = v.marquee.is_some();
             let focused = v.focus.as_deref() == Some(e.key.as_str());
@@ -1678,9 +1835,15 @@ fn details(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, 
                 rename_box(v, ui, edit_rect, &e, acts, salt);
             } else {
                 let name_rect = Rect::from_min_max(rect.left_top() + vec2(34.0, 0.0), egui::pos2(rect.left() + name_w - 8.0, rect.bottom()));
-                let galley = elided(ui.painter(), &e.name, egui::FontId::proportional(13.0), text_col, name_rect.width());
+                // Without the Tags column, a dot per tag after the name.
+                let dots = if prefs.cols & cols::TAGS == 0 && !item_tags.is_empty() { item_tags.len().min(6) as f32 * 11.0 + 6.0 } else { 0.0 };
+                let galley = elided(ui.painter(), &e.name, egui::FontId::proportional(13.0), text_col, (name_rect.width() - dots).max(20.0));
                 let p = ui.painter().with_clip_rect(name_rect);
+                let gw = galley.size().x;
                 p.galley(egui::pos2(name_rect.left(), rect.center().y - galley.size().y / 2.0), galley, text_col);
+                if dots > 0.0 {
+                    tags::paint_dots(&p, egui::pos2(name_rect.left() + gw + 8.0, rect.center().y), &item_tags);
+                }
             }
             let type_name = if prefs.cols & cols::TYPE != 0 { app.icons.type_name(&e.name, e.dir).to_string() } else { String::new() };
             let p = ui.painter();
@@ -1703,6 +1866,19 @@ fn details(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, 
                             cell(x, explorer_size(s.bytes), true, w, super::sizes::color(s.bytes));
                         }
                     }
+                    Column::Tags => tags::paint_pills(p, Rect::from_min_size(egui::pos2(x, rect.top()), vec2(w, row_h)), &item_tags),
+                    Column::Drive => match drive_letter(&e.path) {
+                        Some(l) => {
+                            // A dot in the drive's colour (as on pinned folders' badges).
+                            let [r, g, b] = app.settings.drive_color(l);
+                            if w > 30.0 {
+                                p.circle_filled(egui::pos2(x + 13.0, rect.center().y), 4.0, egui::Color32::from_rgb(r, g, b));
+                            }
+                            cell(x + 12.0, format!("{l}:"), false, w - 12.0, MUTED());
+                        }
+                        None => cell(x, "Network".into(), false, w, MUTED()),
+                    },
+                    Column::Path => cell(x, e.path.clone(), false, w, MUTED()),
                 }
                 x += w;
             }
@@ -1862,6 +2038,11 @@ fn grid_item(v: &mut View, app: &mut App, ui: &mut egui::Ui, r: &egui::Response,
     }
     let dim = e.hidden || app.cut.contains(&e.path.to_lowercase());
     let text_col = if dim { MUTED() } else { TEXT() };
+    let item_tags = tags::read(|t| t.of(&e.path).into_iter().cloned().collect::<Vec<_>>());
+    if !item_tags.is_empty() {
+        let w = item_tags.len().min(6) as f32 * 11.0 - 3.0;
+        tags::paint_dots(&p, egui::pos2(rect.right() - 6.0 - w, rect.top() + 8.0), &item_tags);
+    }
     let renaming = v.rename.as_ref().is_some_and(|rn| rn.path == e.path);
     let side = matches!(mode, ViewMode::List | ViewMode::Tiles);
     let icon_rect = if side {
@@ -1948,9 +2129,13 @@ fn item_menu(r: &egui::Response, e: &Entry, sel: Vec<String>, dir: &str, pins: &
         acts.push(Act::ShellMenu(sel));
         return;
     }
+    let tag = tags::view_id(dir);
     r.context_menu(|ui| {
         ui.set_min_width(220.0);
         menu_item(ui, acts, icon::OPEN_FOLDER, "Open", Act::Open(sel.clone()));
+        if tag.is_some() {
+            menu_item(ui, acts, icon::FOLDER, "Open file location", Act::Locate(e.path.clone()));
+        }
         if e.dir {
             menu_item(ui, acts, icon::ADD, "Open in new tab", Act::NewTab(e.path.clone()));
             menu_item(ui, acts, icon::SPLIT, "Open in other pane", Act::OtherPane(e.path.clone()));
@@ -1977,8 +2162,13 @@ fn item_menu(r: &egui::Response, e: &Entry, sel: Vec<String>, dir: &str, pins: &
             menu_item(ui, acts, icon::TERMINAL, "Open in Terminal", Act::Terminal(e.path.clone()));
         }
         ui.separator();
+        tags::menu(ui, &sel, acts);
+        if let Some(id) = tag {
+            menu_item(ui, acts, icon::CLOSE, "Remove from this tag", Act::Tag(sel.clone(), id, false));
+        }
         ui.menu_button(format!("{}   Backup", icon::SHIELD), |ui| {
-            let folder = if e.dir { e.path.clone() } else { dir.to_string() };
+            let parent = Path::new(&e.path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            let folder = if e.dir { e.path.clone() } else if tag.is_some() { parent } else { dir.to_string() };
             menu_item(ui, acts, icon::DRIVE, "Show in Backup commander", Act::Commander(folder));
             if e.dir {
                 menu_item(ui, acts, icon::LAYERS, "Map this folder", Act::Path(e.path.clone(), PathAct::Map));
@@ -1993,6 +2183,17 @@ fn item_menu(r: &egui::Response, e: &Entry, sel: Vec<String>, dir: &str, pins: &
 }
 
 fn background_menu(r: &egui::Response, dir: &str, acts: &mut Vec<Act>) {
+    if let Some(id) = tags::view_id(dir) {
+        r.context_menu(|ui| {
+            ui.set_min_width(200.0);
+            menu_item(ui, acts, icon::PASTE, "Tag the copied files", Act::Paste(dir.to_string()));
+            menu_item(ui, acts, icon::REFRESH, "Refresh", Act::Refresh);
+            ui.separator();
+            menu_item(ui, acts, icon::SETTINGS, "Tag settings", Act::TagSettings);
+            let _ = id;
+        });
+        return;
+    }
     if shift_right_click(r) {
         acts.push(Act::ShellBackground(dir.to_string()));
         return;
@@ -2009,6 +2210,15 @@ fn background_menu(r: &egui::Response, dir: &str, acts: &mut Vec<Act>) {
         ui.separator();
         menu_item(ui, acts, icon::MORE, "More options", Act::ShellBackground(dir.to_string()));
     });
+}
+
+/// The drive letter a path is on; `None` for a network path.
+pub(super) fn drive_letter(path: &str) -> Option<char> {
+    let mut c = path.chars();
+    match (c.next(), c.next()) {
+        (Some(l), Some(':')) if l.is_ascii_alphabetic() => Some(l.to_ascii_uppercase()),
+        _ => None,
+    }
 }
 
 /// Sizes as Explorer shows them: whole kilobytes, at least 1 KB.
@@ -2078,6 +2288,11 @@ mod tests {
         assert_eq!(explorer_size(1024 * 1500), "1,500 KB");
     }
 
+    /// The focused item's name.
+    fn focused(v: &View) -> Option<&str> {
+        v.focus_index().map(|i| v.row(i).name.as_str())
+    }
+
     #[test]
     fn reads_a_folder_and_selects_by_keys() {
         let dir = std::env::temp_dir().join(format!("btu-ex-{}", std::process::id()));
@@ -2095,19 +2310,19 @@ mod tests {
         assert_eq!(v.selected().len(), 3);
         v.set_focus(0, false, false);
         v.type_ahead("c");
-        assert_eq!(v.focus.as_deref(), Some("c9.txt"));
+        assert_eq!(focused(&v), Some("c9.txt"));
         v.type_ahead("1");
-        assert_eq!(v.focus.as_deref(), Some("c10.txt"));
+        assert_eq!(focused(&v), Some("c10.txt"));
 
         // A selection rectangle from the middle of row 1 up into row 0,
         // then down into row 3; Ctrl keeps what was selected.
         v.marquee_start(egui::pos2(500.0, 30.0), egui::Modifiers::NONE);
         v.marquee_to(5.0, 20.0);
         assert_eq!(v.selected().len(), 2);
-        assert_eq!(v.focus.as_deref(), Some("sub"));
+        assert_eq!(focused(&v), Some("sub"));
         v.marquee_to(61.0, 20.0);
         assert_eq!(v.selected().len(), 3);
-        assert_eq!(v.focus.as_deref(), Some("c9.txt"));
+        assert_eq!(focused(&v), Some("c9.txt"));
         v.marquee = None;
         v.marquee_start(egui::pos2(500.0, 90.0), egui::Modifiers::COMMAND);
         v.marquee_to(85.0, 20.0);

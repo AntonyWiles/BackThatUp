@@ -16,8 +16,8 @@ use egui::{self, Color32, Key, Rect, RichText, Sense, Stroke, vec2};
 
 use super::explorer::{self, folder_title};
 use super::style::{self, ACCENT, ACCENT_BG, BG, BORDER, FIELD, HOVER, MUTED, NAV, SURFACE, TEXT, icon};
-use super::{App, Tab, commander, job_health, now_secs, tree};
-use crate::settings::{Layout, SavedTab, Session};
+use super::{App, Tab, commander, job_health, now_secs, tags, tree};
+use crate::settings::{Layout, SavedTab, Session, SideSection};
 
 /// Where a tab is.
 #[derive(Clone, Debug)]
@@ -181,6 +181,9 @@ fn place_text(p: &Place) -> String {
 fn place_from(s: &str) -> Place {
     if let Some(name) = s.strip_prefix("page:") {
         return Place::Page(PAGE_NAMES.iter().find(|x| x.1 == name).map_or(Tab::Home, |x| x.0));
+    }
+    if let Some(id) = tags::view_id(s) {
+        return if tags::read(|t| t.get(id).is_some()) { Place::Folder(s.to_string()) } else { Place::Page(Tab::Home) };
     }
     if btu_shell::disk_path(s).is_dir() { Place::Folder(s.to_string()) } else { Place::Page(Tab::Home) }
 }
@@ -761,6 +764,7 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
                     }
                     let ir = Rect::from_center_size(rect.left_center() + vec2(18.0, 0.0), vec2(16.0, 16.0));
                     match &path {
+                        Some(d) if tags::is_view(d) => tags::paint_glyph(p, ir, tags::view_color(d).unwrap_or(MUTED())),
                         Some(d) => app.icons.paint(p, ir, d, true, true),
                         None => {
                             p.text(ir.center(), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(14.0), if active { ACCENT() } else { MUTED() });
@@ -950,7 +954,7 @@ fn window_buttons(ui: &mut egui::Ui, full: Rect, hot: &mut Vec<Rect>) {
 
 /// The address bar's text when typing: the folder's path.
 fn address_text(app: &App) -> String {
-    if app.tab == Tab::Files {
+    if app.tab == Tab::Files && !app.pane().ex.is_tag() {
         app.pane().ex.dir.clone()
     } else {
         String::new()
@@ -1158,7 +1162,17 @@ fn address_bar(app: &mut App, ui: &mut egui::Ui, width: f32) {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let mut target = None;
-            if app.tab == Tab::Files {
+            if app.tab == Tab::Files && app.pane().ex.is_tag() {
+                let dir = app.pane().ex.dir.clone();
+                let ir = ui.allocate_exact_size(vec2(22.0, 16.0), Sense::hover()).0;
+                tags::paint_glyph(ui.painter(), Rect::from_center_size(ir.center(), vec2(16.0, 16.0)), tags::view_color(&dir).unwrap_or(MUTED()));
+                ui.add_space(6.0);
+                ui.label(RichText::new("Tags").size(13.0).color(MUTED()));
+                ui.add_space(8.0);
+                ui.label(RichText::new(icon::CHEVRON_RIGHT).size(12.0).color(MUTED()));
+                ui.add_space(8.0);
+                ui.label(RichText::new(app.pane().ex.title()).size(13.0));
+            } else if app.tab == Tab::Files {
                 let dir = app.pane().ex.dir.clone();
                 let ir = ui.allocate_exact_size(vec2(22.0, 16.0), Sense::hover()).0;
                 app.icons.paint(ui.painter(), Rect::from_center_size(ir.center(), vec2(16.0, 16.0)), &dir, true, true);
@@ -1275,9 +1289,11 @@ fn search_box(app: &mut App, ui: &mut egui::Ui, width: f32) {
     });
 }
 
-fn section_head(ui: &mut egui::Ui, app: &mut App, key: &'static str, title: &str) -> bool {
+fn section_head(ui: &mut egui::Ui, app: &mut App, key: &'static str, title: &str, first: bool) -> bool {
     let open = !app.collapsed.contains(key);
-    ui.add_space(10.0);
+    if !first {
+        ui.add_space(10.0);
+    }
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
     let col = if r.hovered() { TEXT() } else { MUTED() };
     ui.painter().text(rect.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, title, egui::FontId::new(12.0, style::semibold()), col);
@@ -1305,6 +1321,8 @@ pub(super) enum Glyph<'a> {
     Shell(&'a str),
     /// A pinned folder's icon with its drive badge ([`pin_glyph`]).
     Pin(&'a str),
+    /// A font glyph in its own colour (a tag's).
+    Color(&'a str, Color32),
 }
 
 /// What a sidebar row shows besides its glyph and name.
@@ -1373,6 +1391,9 @@ pub(super) fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Opt
             ui.painter().text(ir.center(), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(14.0), if selected { ACCENT() } else { MUTED() });
         }
         Glyph::Shell(path) => app.icons.paint(ui.painter(), ir, path, true, true),
+        Glyph::Color(ic, c) => {
+            ui.painter().text(ir.center(), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(14.0), c);
+        }
         Glyph::Pin(path) => {
             let bg = if selected {
                 ACCENT_BG()
@@ -1601,6 +1622,10 @@ fn reveal(app: &mut App, here: &Place, ctx: &egui::Context) {
         app.tree_at.clear();
         return;
     };
+    if tags::is_view(dir) {
+        app.tree_at.clear();
+        return;
+    }
     let roots: Vec<String> = app
         .settings
         .pins
@@ -1623,8 +1648,64 @@ fn reveal(app: &mut App, here: &Place, ctx: &egui::Context) {
     app.pane_mut().tree_root = root;
 }
 
-/// The sidebar: Home, pinned folders and drives (each a folder tree), the
-/// backup pages, tools and settings.
+/// One section of the sidebar, under its heading.
+fn sidebar_section(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context, sec: SideSection, here: &Place, acts: &mut Vec<explorer::Act>) {
+    match sec {
+        SideSection::Home => {}
+        SideSection::Pinned => {
+            for path in app.settings.pins.clone() {
+                let mut f = Places { here, acts: &mut *acts, pinned: true, hover: path.clone(), usage: None, root: path.clone() };
+                folder_tree(ui, app, ctx, &mut f, 0, &folder_title(&path), &path);
+            }
+        }
+        SideSection::Drives => {
+            let ds = app.drives.clone();
+            for d in ds.iter().filter(|d| d.total.is_some()) {
+                let (hover, usage) = match (d.free, d.total) {
+                    (Some(f), Some(t)) if t > 0 => (format!("{} free of {}", human_bytes(f), human_bytes(t)), Some(1.0 - f as f32 / t as f32)),
+                    _ => (String::new(), None),
+                };
+                let mut f = Places { here, acts: &mut *acts, pinned: false, hover, usage, root: d.root.clone() };
+                folder_tree(ui, app, ctx, &mut f, 0, &folder_title(&d.root), &d.root);
+            }
+        }
+        SideSection::Tags => {
+            let dir = match here {
+                Place::Folder(d) => Some(d.as_str()),
+                Place::Page(_) => None,
+            };
+            tags::sidebar(ui, app, dir, acts);
+        }
+        SideSection::Backup | SideSection::Tools => {
+            let pages = if sec == SideSection::Backup { &BACKUP_PAGES[..] } else { &TOOL_PAGES[..] };
+            let here = here.clone();
+            for (t, ic, name) in pages {
+                // The Backup commander's folder tree opens under it.
+                let tree = *t == Tab::Commander && !app.recovery;
+                let open = tree.then_some(app.commander.rail_open);
+                let row = side_row(ui, app, 0, open, here == Place::Page(*t), Glyph::Font(ic), name, None, &Deco::default());
+                if row.toggled {
+                    app.commander.rail_open = !app.commander.rail_open;
+                } else if row.r.clicked() {
+                    go(app, Place::Page(*t));
+                }
+                if row.r.middle_clicked() {
+                    new(app, Place::Page(*t), true);
+                }
+                if tree && app.commander.rail_open {
+                    let page_open = here == Place::Page(Tab::Commander);
+                    if commander::rail(app, ui, ctx, page_open) && !page_open {
+                        go(app, Place::Page(Tab::Commander));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The sidebar: Home, pinned folders, drives (each a folder tree), tags,
+/// the backup pages and tools, in the order and as many as Settings says,
+/// and Settings at the bottom.
 pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let w = if app.sidebar_w > 0.0 { app.sidebar_w } else { Layout::SIDEBAR_W };
     let shown = egui::Panel::left(("sidebar", app.layout_gen))
@@ -1644,48 +1725,29 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    if side_row(ui, app, 0, None, here == Place::Page(Tab::Home), Glyph::Font(icon::HOME), "Home", None, &Deco::default()).r.clicked() {
-                        go(app, Place::Page(Tab::Home));
-                    }
-                    if section_head(ui, app, "pinned", "Pinned") {
-                        for path in app.settings.pins.clone() {
-                            let mut f = Places { here: &here, acts: &mut acts, pinned: true, hover: path.clone(), usage: None, root: path.clone() };
-                            folder_tree(ui, app, ctx, &mut f, 0, &folder_title(&path), &path);
-                        }
-                    }
-                    if section_head(ui, app, "drives", "Drives") {
-                        let ds = app.drives.clone();
-                        for d in ds.iter().filter(|d| d.total.is_some()) {
-                            let (hover, usage) = match (d.free, d.total) {
-                                (Some(f), Some(t)) if t > 0 => (format!("{} free of {}", human_bytes(f), human_bytes(t)), Some(1.0 - f as f32 / t as f32)),
-                                _ => (String::new(), None),
-                            };
-                            let mut f = Places { here: &here, acts: &mut acts, pinned: false, hover, usage, root: d.root.clone() };
-                            folder_tree(ui, app, ctx, &mut f, 0, &folder_title(&d.root), &d.root);
-                        }
-                    }
-                    for (key, title, pages) in [("backup", "Backup", &BACKUP_PAGES[..]), ("tools", "Tools", &TOOL_PAGES[..])] {
-                        if section_head(ui, app, key, title) {
-                            for (t, ic, name) in pages {
-                                // The Backup commander's folder tree opens under it.
-                                let tree = *t == Tab::Commander && !app.recovery;
-                                let open = tree.then_some(app.commander.rail_open);
-                                let row = side_row(ui, app, 0, open, here == Place::Page(*t), Glyph::Font(ic), name, None, &Deco::default());
-                                if row.toggled {
-                                    app.commander.rail_open = !app.commander.rail_open;
-                                } else if row.r.clicked() {
-                                    go(app, Place::Page(*t));
-                                }
-                                if row.r.middle_clicked() {
-                                    new(app, Place::Page(*t), true);
-                                }
-                                if tree && app.commander.rail_open {
-                                    let page_open = here == Place::Page(Tab::Commander);
-                                    if commander::rail(app, ui, ctx, page_open) && !page_open {
-                                        go(app, Place::Page(Tab::Commander));
-                                    }
-                                }
+                    // The sections in the order Settings has them; the
+                    // first one shown gets no gap above it.
+                    let mut first = true;
+                    for item in app.settings.sidebar_items().into_iter().filter(|i| i.shown) {
+                        let sec = item.section;
+                        if sec == SideSection::Home {
+                            if !first {
+                                ui.add_space(10.0);
                             }
+                            first = false;
+                            if side_row(ui, app, 0, None, here == Place::Page(Tab::Home), Glyph::Font(icon::HOME), "Home", None, &Deco::default()).r.clicked() {
+                                go(app, Place::Page(Tab::Home));
+                            }
+                            continue;
+                        }
+                        // Tags are not kept in the recovery window.
+                        if sec == SideSection::Tags && app.recovery {
+                            continue;
+                        }
+                        let open = section_head(ui, app, sec.key(), sec.title(), first);
+                        first = false;
+                        if open {
+                            sidebar_section(ui, app, ctx, sec, &here, &mut acts);
                         }
                     }
                 });

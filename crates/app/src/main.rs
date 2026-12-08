@@ -10,6 +10,7 @@ mod mount;
 mod netsession;
 mod service;
 mod settings;
+mod tags;
 mod winkey;
 
 use std::io::Write;

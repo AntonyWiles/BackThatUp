@@ -51,6 +51,56 @@ pub struct Settings {
     pub tab_drive: bool,
     /// Saved sets of tabs, to open again later.
     pub snapshots: Vec<TabSnapshot>,
+    /// The sidebar's sections, in order, and whether each is shown (see
+    /// [`Settings::sidebar_items`]).
+    pub sidebar: Vec<SideItem>,
+}
+
+/// A section of the sidebar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SideSection {
+    Home,
+    Pinned,
+    Drives,
+    Tags,
+    Backup,
+    Tools,
+}
+
+impl SideSection {
+    /// Every section, in the order they start in.
+    pub const ALL: [SideSection; 6] = [SideSection::Home, SideSection::Pinned, SideSection::Drives, SideSection::Tags, SideSection::Backup, SideSection::Tools];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SideSection::Home => "Home",
+            SideSection::Pinned => "Pinned",
+            SideSection::Drives => "Drives",
+            SideSection::Tags => "Tags",
+            SideSection::Backup => "Backup",
+            SideSection::Tools => "Tools",
+        }
+    }
+
+    /// Its name in [`Layout::closed`] when folded away.
+    pub fn key(self) -> &'static str {
+        match self {
+            SideSection::Home => "home",
+            SideSection::Pinned => "pinned",
+            SideSection::Drives => "drives",
+            SideSection::Tags => "tags",
+            SideSection::Backup => "backup",
+            SideSection::Tools => "tools",
+        }
+    }
+}
+
+/// A sidebar section and whether it is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SideItem {
+    pub section: SideSection,
+    pub shown: bool,
 }
 
 /// A named set of tabs and their panes, saved to open again.
@@ -81,6 +131,30 @@ pub fn default_drive_color(letter: char) -> [u8; 3] {
 }
 
 impl Settings {
+    /// The sidebar's sections in order: as saved, with any section not
+    /// saved yet (new in this version) shown, after the one it starts
+    /// after.
+    pub fn sidebar_items(&self) -> Vec<SideItem> {
+        let mut out: Vec<SideItem> = Vec::new();
+        for i in &self.sidebar {
+            if !out.iter().any(|o| o.section == i.section) {
+                out.push(*i);
+            }
+        }
+        for (k, s) in SideSection::ALL.iter().enumerate() {
+            if out.iter().any(|o| o.section == *s) {
+                continue;
+            }
+            let at = SideSection::ALL[..k]
+                .iter()
+                .rev()
+                .find_map(|prev| out.iter().position(|o| o.section == *prev))
+                .map_or(0, |p| p + 1);
+            out.insert(at, SideItem { section: *s, shown: true });
+        }
+        out
+    }
+
     /// The badge colour for drive `letter`.
     pub fn drive_color(&self, letter: char) -> [u8; 3] {
         let l = letter.to_ascii_uppercase();
@@ -110,6 +184,8 @@ pub struct FolderView {
     pub col_w: [u16; 4],
     /// Width of the Date created column.
     pub created_w: u16,
+    /// Widths of the Tags, Drive and Path columns.
+    pub extra_w: [u16; 3],
     /// The columns shown besides Name ([`cols`] bits).
     pub cols: u8,
     /// Details, list, tiles or icons.
@@ -123,6 +199,12 @@ pub mod cols {
     pub const CREATED: u8 = 2;
     pub const TYPE: u8 = 4;
     pub const SIZE: u8 = 8;
+    /// The item's tags.
+    pub const TAGS: u8 = 16;
+    /// The drive it is on.
+    pub const DRIVE: u8 = 32;
+    /// Its full path.
+    pub const PATH: u8 = 64;
     /// As File Explorer starts: everything but Date created.
     pub const DEFAULT: u8 = MODIFIED | TYPE | SIZE;
 }
@@ -201,6 +283,10 @@ impl Layout {
     pub const SIDEBAR_W: f32 = 240.0;
 }
 
+/// How a tag's list of items is named where a folder's path would be:
+/// `tag:<id>`.
+pub const TAG_VIEW: &str = "tag:";
+
 /// A folder's key in [`Settings::folders`]: lowercased, without a trailing
 /// backslash but for a drive's (`c:` alone is another place).
 pub fn folder_key(dir: &str) -> String {
@@ -244,6 +330,9 @@ pub enum SortCol {
     Type,
     Size,
     Created,
+    Tags,
+    Drive,
+    Path,
 }
 
 /// How every folder view is shown.
@@ -261,6 +350,8 @@ pub struct ExplorerPrefs {
     pub col_w: [u16; 4],
     /// Width of the Date created column.
     pub created_w: u16,
+    /// Widths of the Tags, Drive and Path columns.
+    pub extra_w: [u16; 3],
     /// The columns shown besides Name ([`cols`] bits).
     pub cols: u8,
     pub mode: ViewMode,
@@ -269,6 +360,7 @@ pub struct ExplorerPrefs {
 impl ExplorerPrefs {
     pub const COL_W: [u16; 4] = [0, 150, 170, 96];
     pub const CREATED_W: u16 = 150;
+    pub const EXTRA_W: [u16; 3] = [180, 70, 360];
 
     /// The view part (what can differ per folder).
     pub fn view(&self) -> FolderView {
@@ -278,6 +370,7 @@ impl ExplorerPrefs {
             show_hidden: self.show_hidden,
             col_w: self.col_w,
             created_w: self.created_w,
+            extra_w: self.extra_w,
             cols: self.cols,
             mode: self.mode,
         }
@@ -290,6 +383,7 @@ impl ExplorerPrefs {
             show_hidden: v.show_hidden,
             col_w: v.col_w,
             created_w: v.created_w,
+            extra_w: v.extra_w,
             cols: v.cols,
             mode: v.mode,
             ..self
@@ -307,6 +401,7 @@ impl Default for ExplorerPrefs {
             tree_double_click: false,
             col_w: ExplorerPrefs::COL_W,
             created_w: ExplorerPrefs::CREATED_W,
+            extra_w: ExplorerPrefs::EXTRA_W,
             cols: cols::DEFAULT,
             mode: ViewMode::Details,
         }
@@ -367,6 +462,7 @@ impl Default for Settings {
             drive_colors: Default::default(),
             tab_drive: false,
             snapshots: Vec::new(),
+            sidebar: Vec::new(),
         }
     }
 }
@@ -387,12 +483,19 @@ pub fn path(store: &Store) -> PathBuf {
 }
 
 impl Settings {
+    /// How `dir` is shown when it has no view of its own: the default
+    /// view, and a tag's list (`tag:<id>`) with each item's path too.
+    fn base_view(&self, dir: &str) -> FolderView {
+        let mut v = self.explorer.view();
+        if dir.starts_with(TAG_VIEW) {
+            v.cols |= cols::PATH;
+        }
+        v
+    }
+
     /// How `dir` is shown: its own view, else the default one.
     pub fn prefs_for(&self, dir: &str) -> ExplorerPrefs {
-        match self.folders.get(&folder_key(dir)) {
-            Some(v) => self.explorer.with_view(*v),
-            None => self.explorer,
-        }
+        self.explorer.with_view(self.folders.get(&folder_key(dir)).copied().unwrap_or_else(|| self.base_view(dir)))
     }
 
     /// Show `dir` this way from now on. A view like the default one is not
@@ -401,7 +504,7 @@ impl Settings {
         if dir.is_empty() {
             return;
         }
-        if v == self.explorer.view() {
+        if v == self.base_view(dir) {
             self.folders.remove(&folder_key(dir));
         } else {
             self.folders.insert(folder_key(dir), v);
@@ -569,6 +672,42 @@ mod tests {
         assert_eq!(s.layout, Layout::default());
         assert_eq!(folder_key("C:"), folder_key(r"c:\"));
         assert_eq!(folder_key(r"C:\X\"), "c:\\x");
+    }
+
+    #[test]
+    fn sidebar_sections_keep_their_order_and_new_ones_join_in_place() {
+        let s = Settings::default();
+        let all: Vec<SideSection> = s.sidebar_items().iter().map(|i| i.section).collect();
+        assert_eq!(all, SideSection::ALL);
+        assert!(s.sidebar_items().iter().all(|i| i.shown));
+        // Saved before Tags existed, reordered, one hidden and one repeated.
+        let saved = r#"{"sidebar":[{"section":"tools","shown":true},{"section":"home","shown":true},{"section":"pinned","shown":false},
+            {"section":"drives","shown":true},{"section":"backup","shown":true},{"section":"tools","shown":false}]}"#;
+        let s: Settings = serde_json::from_str(saved).unwrap();
+        let items = s.sidebar_items();
+        let order: Vec<SideSection> = items.iter().map(|i| i.section).collect();
+        use SideSection::*;
+        assert_eq!(order, [Tools, Home, Pinned, Drives, Tags, Backup]);
+        assert!(!items[2].shown && items[0].shown && items[4].shown);
+    }
+
+    #[test]
+    fn tag_lists_show_paths_unless_set_otherwise() {
+        let mut s = Settings::default();
+        let t = "tag:3";
+        assert_ne!(s.prefs_for(t).cols & cols::PATH, 0);
+        assert_eq!(s.prefs_for(r"C:\x").cols & cols::PATH, 0);
+        // Its own view without the path column is kept, and one like the
+        // tag default is not.
+        let mut v = s.prefs_for(t).view();
+        v.cols &= !cols::PATH;
+        s.set_view(t, v);
+        assert_eq!(s.prefs_for(t).cols & cols::PATH, 0);
+        v.cols |= cols::PATH;
+        s.set_view(t, v);
+        assert!(s.folders.is_empty());
+        let old: FolderView = serde_json::from_str(r#"{"cols":3}"#).unwrap();
+        assert_eq!(old.extra_w, ExplorerPrefs::EXTRA_W);
     }
 
     #[test]

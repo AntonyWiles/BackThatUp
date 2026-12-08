@@ -46,14 +46,18 @@ pub struct View {
 pub enum Section {
     #[default]
     View,
+    Sidebar,
+    Tags,
     History,
     Admin,
     Recovery,
     About,
 }
 
-const SECTIONS: [(Section, &str, &str); 5] = [
+const SECTIONS: [(Section, &str, &str); 7] = [
     (Section::View, icon::LIST, "View"),
+    (Section::Sidebar, icon::LAYERS, "Sidebar"),
+    (Section::Tags, icon::TAG, "Tags"),
     (Section::History, icon::HISTORY, "History"),
     (Section::Admin, icon::SHIELD, "Administrator and service"),
     (Section::Recovery, icon::DISC, "Recovery ISO"),
@@ -327,6 +331,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         egui::ScrollArea::vertical().id_salt("settings_scroll").show(ui, |ui| {
             ui.set_max_width(1100.0);
 
+            if sec == Section::Sidebar {
+                sidebar_section(ui, app);
+            }
+            if sec == Section::Tags {
+                super::tags::settings(ui, app);
+            }
             if sec == Section::View {
                 style::card(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -757,6 +767,57 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             }
             Err(e) => app.toast(e, false),
         }
+    }
+}
+
+/// The Sidebar section: which sections the sidebar shows, in what order.
+fn sidebar_section(ui: &mut egui::Ui, app: &mut App) {
+    use crate::settings::SideSection;
+    let mut items = app.settings.sidebar_items();
+    let mut changed = false;
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        style::title(ui, icon::LAYERS, "Sidebar sections");
+        ui.label(
+            RichText::new("Tick the sections to show and drag the handles to put them in order. Click a section's heading in the sidebar to fold it away. Settings stays at the bottom.")
+                .color(MUTED()),
+        );
+        ui.add_space(6.0);
+        let n = items.len();
+        let moved = style::reorder_rows(ui, "settings_sidebar", n, |ui, k| {
+            let it = &mut items[k];
+            let glyph = match it.section {
+                SideSection::Home => icon::HOME,
+                SideSection::Pinned => icon::PIN,
+                SideSection::Drives => icon::DRIVE,
+                SideSection::Tags => icon::TAG,
+                SideSection::Backup => icon::SHIELD,
+                SideSection::Tools => icon::BROOM,
+            };
+            if ui.checkbox(&mut it.shown, "").changed() {
+                changed = true;
+            }
+            ui.label(RichText::new(glyph).color(if it.shown { style::ACCENT() } else { MUTED() }));
+            ui.label(RichText::new(it.section.title()).color(if it.shown { style::TEXT() } else { MUTED() }));
+            let folded = app.collapsed.contains(it.section.key());
+            if it.section != SideSection::Home && folded {
+                ui.label(RichText::new("folded").size(11.5).color(MUTED()));
+            }
+        });
+        if let Some((from, to)) = moved {
+            let it = items.remove(from);
+            items.insert(to, it);
+            changed = true;
+        }
+        ui.add_space(6.0);
+        if ui.button("Back to how it starts").on_hover_text("Every section shown, in the starting order").clicked() {
+            items = crate::settings::Settings::default().sidebar_items();
+            changed = true;
+        }
+    });
+    if changed {
+        app.settings.sidebar = items;
+        app.save_settings();
     }
 }
 

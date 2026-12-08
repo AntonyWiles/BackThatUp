@@ -32,6 +32,7 @@ mod skip;
 mod skiplist;
 mod soft;
 mod style;
+mod tags;
 mod tree;
 
 use std::path::PathBuf;
@@ -381,6 +382,7 @@ impl App {
         };
         app.reload();
         sizes::init(&app.store.dir(), ctx);
+        tags::init(&app.store.dir());
         if !recovery {
             // The recovery window keeps the dark colours.
             style::set_light(ctx, app.settings.light);
@@ -472,6 +474,7 @@ impl App {
         s.drive_colors = self.settings.drive_colors.clone();
         s.tab_drive = self.settings.tab_drive;
         s.snapshots = self.settings.snapshots.clone();
+        s.sidebar = self.settings.sidebar.clone();
         if let Err(e) = s.save(&self.store) {
             self.toast(e, false);
         }

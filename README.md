@@ -688,6 +688,21 @@ Backspace or Alt+Up goes up a folder (selecting the one you came out of),
 Alt+Left goes back, Ctrl+A selects all, Escape clears the selection, and F5
 reads everything again.
 
+**Tags** label files and folders with coloured names. Tag items from their
+right-click menu (*Tags*, which also makes new tags), or drop them on a tag
+in the sidebar's Tags section. Clicking a tag lists everything with it, from
+every drive, like a folder (pasting or dropping files there tags them).
+Tagged items show a dot per tag after their name; the file list can also
+show *Tags*, *Drive* and *Full path* columns (right-click a column heading,
+or View, Columns), and sort by them. Rename, recolour, reorder or delete
+tags from the sidebar's right-click menu or Settings, Tags. Tags follow
+items renamed or moved in BTU, and go with items deleted for good. They are
+kept in `tags.json` next to the job file.
+
+The sidebar's sections (Home, Pinned, Drives, Tags, Backup, Tools) can be
+shown, hidden and put in any order in Settings, Sidebar; click a section's
+heading to fold it away.
+
 Win+E can open BTU instead of File Explorer: turn it on in Settings,
 View. It only changes your own account's settings (no administrator rights),
 opens Home in a new tab of the window already open (next to the current tab

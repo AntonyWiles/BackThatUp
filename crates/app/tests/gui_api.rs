@@ -1416,3 +1416,81 @@ fn partition_backup_file_browses_and_restores_files() {
     assert!(msg.contains("Wrote backup #1"), "{msg}");
     assert!(fs::read(&img).unwrap() == disk, "restored image differs");
 }
+
+/// What the pane in front lists, once it has been read (tags' lists are
+/// read on a worker thread).
+fn items_settle(w: &Win, want: usize) -> Vec<String> {
+    let mut last = Vec::new();
+    for _ in 0..100 {
+        let v = w.ok("tags", json!({ "action": "items" }));
+        last = v.as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect();
+        if last.len() == want {
+            return last;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("expected {want} items, the list has {last:?}");
+}
+
+#[test]
+fn files_and_folders_are_tagged_listed_by_tag_and_kept() {
+    let w = Win::open("tags");
+    let data = w.path("data");
+    write(&data.join("one").join("report.txt"), b"1");
+    write(&data.join("two").join("report.txt"), b"2");
+    write(&data.join("photo.jpg"), b"3");
+    let s = |p: &Path| p.to_string_lossy().to_string();
+    let (r1, r2, folder, photo) = (s(&data.join("one").join("report.txt")), s(&data.join("two").join("report.txt")), s(&data.join("one")), s(&data.join("photo.jpg")));
+
+    let work = w.ok("tags", json!({ "action": "create", "name": "Work" })).as_u64().unwrap();
+    assert!(w.err("tags", json!({ "action": "create", "name": "work" })).contains("already"));
+    // Tagging with a new name makes the tag.
+    w.ok("tags", json!({ "action": "tag", "name": "Family", "paths": [photo.clone()] }));
+    w.ok("tags", json!({ "action": "tag", "id": work, "paths": [r1.clone(), r2.clone(), folder.clone()] }));
+    let list = w.ok("tags", json!({ "action": "list" }));
+    assert_eq!(list.as_array().unwrap().len(), 2, "{list}");
+    assert_eq!(list[0]["name"], json!("Work"));
+    assert_eq!(list[0]["count"], json!(3));
+    assert_ne!(list[0]["color"], list[1]["color"], "new tags get different colours");
+
+    // The tag's list: files of the same name from two folders, and a folder.
+    assert_eq!(w.ok("tags", json!({ "action": "open", "id": work })), json!(format!("tag:{work}")));
+    let mut items = items_settle(&w, 3);
+    items.sort();
+    let mut want = vec![folder.clone(), r1.clone(), r2.clone()];
+    want.sort();
+    assert_eq!(items, want);
+    let tabs = w.ok("files_tabs", json!({}));
+    assert!(tabs.to_string().contains(&format!("tag:{work}")), "{tabs}");
+
+    // Untagged: gone from the list; a file deleted outside is left out.
+    w.ok("tags", json!({ "action": "untag", "id": work, "paths": [r2.clone()] }));
+    items_settle(&w, 2);
+    fs::remove_file(&r1).unwrap();
+    w.ok("reload", json!({}));
+    w.ok("tags", json!({ "action": "color", "id": work, "color": [1, 2, 3] }));
+    assert_eq!(items_settle(&w, 1), [folder.clone()]);
+
+    // Renamed and reordered; kept in tags.json beside the jobs.
+    w.ok("tags", json!({ "action": "rename", "id": work, "to": "Office" }));
+    w.ok("tags", json!({ "action": "move", "from": 1, "to": 0 }));
+    let kept: Value = serde_json::from_str(&fs::read_to_string(w.path("cfg").join("tags.json")).unwrap()).unwrap();
+    assert_eq!(kept["tags"][0]["name"], json!("Family"));
+    assert_eq!(kept["tags"][1]["name"], json!("Office"));
+    assert_eq!(kept["tags"][1]["color"], json!([1, 2, 3]));
+
+    // Deleting the tag takes it off everything; the files stay.
+    w.ok("tags", json!({ "action": "delete", "id": work }));
+    let list = w.ok("tags", json!({ "action": "list" }));
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert!(Path::new(&folder).exists());
+
+    // The sidebar's sections: reordered and hidden, saved in settings.
+    let sb = w.ok("sidebar", json!({ "order": ["tags", "drives"], "hidden": ["tools"] }));
+    assert_eq!(sb[0]["section"], json!("tags"));
+    assert_eq!(sb[1]["section"], json!("drives"));
+    assert!(sb.as_array().unwrap().iter().any(|i| i["section"] == json!("tools") && i["shown"] == json!(false)));
+    let settings: Value = serde_json::from_str(&fs::read_to_string(w.path("cfg").join("settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["sidebar"][0]["section"], json!("tags"));
+    assert!(w.err("sidebar", json!({ "order": ["nope"] })).contains("unknown section"));
+}
