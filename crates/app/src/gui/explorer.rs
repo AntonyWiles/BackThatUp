@@ -2069,7 +2069,12 @@ fn grid_item(v: &mut View, app: &mut App, ui: &mut egui::Ui, r: &egui::Response,
         let s = icon_s.min(rect.width() - 8.0);
         Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 6.0 + s / 2.0), vec2(s, s))
     };
-    app.icons.paint(&p, icon_rect, &e.path, e.dir, false);
+    // The icon views show files' thumbnails; the type icon until it is
+    // ready, or if there is none.
+    let thumb = !side && !e.dir && app.thumbs.paint(&p, icon_rect, &e.path, e.modified, e.size);
+    if !thumb {
+        app.icons.paint(&p, icon_rect, &e.path, e.dir, false);
+    }
     if dim {
         p.rect_filled(icon_rect, 0, style::BG().gamma_multiply(0.5));
     }

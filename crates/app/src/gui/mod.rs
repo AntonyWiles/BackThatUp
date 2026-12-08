@@ -33,6 +33,7 @@ mod skiplist;
 mod soft;
 mod style;
 mod tags;
+mod thumbs;
 mod tree;
 
 use std::path::PathBuf;
@@ -227,6 +228,7 @@ pub struct App {
     tabs: Vec<chrome::BTab>,
     cur: usize,
     icons: icons::Icons,
+    thumbs: thumbs::Thumbs,
     /// The app-wide settings the explorer uses (pins, sort, hidden files).
     settings: crate::settings::Settings,
     /// Folders and files opened, and changes made, for the Home page.
@@ -355,6 +357,7 @@ impl App {
             tabs: vec![chrome::BTab::new(chrome::Place::Page(Tab::Home))],
             cur: 0,
             icons: icons::Icons::new(ctx),
+            thumbs: thumbs::Thumbs::new(ctx),
             settings: crate::settings::Settings::load(&store_for_settings),
             history: crate::history::History::none(),
             home: history_view::View::default(),
@@ -975,6 +978,7 @@ impl App {
             recovery::nav(self, ui);
         } else {
             self.icons.frame(&ctx);
+            self.thumbs.frame(&ctx);
             self.tree.poll(&ctx);
             self.commander.tree.poll(&ctx);
             explorer::poll_ops(self);

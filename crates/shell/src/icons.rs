@@ -4,14 +4,15 @@
 use std::ffi::c_void;
 
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, SelectObject,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP, SelectObject,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows_sys::Win32::UI::Controls::{HIMAGELIST, ILD_TRANSPARENT, ImageList_GetIcon};
 use windows_sys::Win32::UI::Shell::{
-    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_TYPENAME,
-    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList, SHIL_EXTRALARGE, SHIL_JUMBO,
+    SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_SYSICONINDEX,
+    SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList, SHIL_EXTRALARGE, SHIL_JUMBO,
+    SIIGBF_THUMBNAILONLY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, GetSystemMetrics, HICON, SM_CXICON, SM_CXSMICON,
@@ -139,6 +140,114 @@ fn from_list(list: u32, index: i32, size: i32) -> Option<Icon> {
     }
 }
 
+/// A file's thumbnail: `w` x `h` premultiplied RGBA, row by row.
+pub struct Thumbnail {
+    pub w: usize,
+    pub h: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// The shell's thumbnail of the file at `path` (a photo, a video's frame,
+/// a document's first page), fitted within `size` x `size` pixels with its
+/// shape kept; a small picture stays small. None for a file the shell has
+/// no thumbnail for (it shows an icon instead). Can be slow: it may read
+/// and decode the whole file.
+pub fn thumbnail(path: &str, size: i32) -> Option<Thumbnail> {
+    const IID_ISHELLITEMIMAGEFACTORY: GUID = GUID::from_u128(0xbcc18b79_ba16_442f_80c4_8a59c30c463b);
+    #[repr(C)]
+    struct Size {
+        cx: i32,
+        cy: i32,
+    }
+    #[repr(C)]
+    struct FactoryVtbl {
+        _qi: usize,
+        _add_ref: usize,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_image: unsafe extern "system" fn(*mut c_void, Size, i32, *mut HBITMAP) -> i32,
+    }
+    com_init();
+    let size = size.clamp(8, 1024);
+    let p = wide(path);
+    let mut f: *mut c_void = std::ptr::null_mut();
+    // SAFETY: SHCreateItemFromParsingName hands back an
+    // IShellItemImageFactory, called through its vtable and released once;
+    // the bitmap it makes is ours to delete.
+    unsafe {
+        if SHCreateItemFromParsingName(p.as_ptr(), std::ptr::null_mut(), &IID_ISHELLITEMIMAGEFACTORY, &mut f) < 0
+            || f.is_null()
+        {
+            return None;
+        }
+        let vt = &**(f as *const *const FactoryVtbl);
+        let mut bmp: HBITMAP = std::ptr::null_mut();
+        let hr = (vt.get_image)(f, Size { cx: size, cy: size }, SIIGBF_THUMBNAILONLY, &mut bmp);
+        (vt.release)(f);
+        if hr < 0 || bmp.is_null() {
+            return None;
+        }
+        let out = read_bitmap(bmp);
+        DeleteObject(bmp);
+        out
+    }
+}
+
+/// The pixels of a bitmap the shell made, as premultiplied RGBA.
+fn read_bitmap(bmp: HBITMAP) -> Option<Thumbnail> {
+    // SAFETY: GetObjectW fills a BITMAP for a live bitmap; GetDIBits copies
+    // its pixels into a buffer of exactly w*h 32-bit pixels, top row first.
+    unsafe {
+        let mut b: BITMAP = std::mem::zeroed();
+        if GetObjectW(bmp, std::mem::size_of::<BITMAP>() as i32, (&raw mut b).cast()) == 0 {
+            return None;
+        }
+        let (w, h) = (b.bmWidth, b.bmHeight.abs());
+        if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) {
+            return None;
+        }
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..std::mem::zeroed()
+        };
+        let mut px = vec![0u8; w as usize * h as usize * 4];
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let lines = GetDIBits(dc, bmp, 0, h as u32, px.as_mut_ptr().cast(), &mut bmi, DIB_RGB_COLORS);
+        DeleteDC(dc);
+        if lines != h {
+            return None;
+        }
+        Some(Thumbnail { w: w as usize, h: h as usize, rgba: to_rgba(px) })
+    }
+}
+
+/// BGRA as the shell gives it to premultiplied RGBA. A picture with no
+/// alpha at all (most photos) comes with it all zero: that is opaque.
+fn to_rgba(mut px: Vec<u8>) -> Vec<u8> {
+    let opaque = px.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+    for p in px.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+        if opaque {
+            p[3] = 255;
+        } else {
+            // Premultiplied already; a colour above its alpha is not.
+            let a = p[3];
+            for c in &mut p[..3] {
+                *c = (*c).min(a);
+            }
+        }
+    }
+    px
+}
+
 /// Draw `icon` into a 32-bit bitmap and read the pixels back.
 fn draw(icon: HICON, size: i32) -> Option<Icon> {
     let n = size as usize;
@@ -224,6 +333,41 @@ mod tests {
         assert!(a.index.is_some());
         assert_eq!(a.index, b.index);
         assert_eq!(a.rgba, b.rgba);
+    }
+
+    /// A made-up 64x32 picture: the left half opaque red, the right half
+    /// red at half alpha. Its thumbnail keeps its shape and comes back
+    /// premultiplied; a text file has none.
+    #[test]
+    fn picture_thumbnail() {
+        let dir = std::env::temp_dir().join(format!("btu-thumb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pic.png");
+        let mut enc = png::Encoder::new(std::fs::File::create(&file).unwrap(), 64, 32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let px: Vec<u8> = (0..64 * 32).flat_map(|i| [255, 0, 0, if i % 64 < 32 { 255 } else { 128 }]).collect();
+        enc.write_header().unwrap().write_image_data(&px).unwrap();
+        let text = dir.join("note.txt");
+        std::fs::write(&text, "hello").unwrap();
+
+        let t = thumbnail(file.to_str().unwrap(), 32).expect("png thumbnail");
+        assert_eq!((t.w, t.h), (32, 16), "fitted, shape kept");
+        assert_eq!(t.rgba.len(), 32 * 16 * 4);
+        let at = |x: usize, y: usize| &t.rgba[(y * 32 + x) * 4..][..4];
+        let left = at(4, 8);
+        assert!(left[0] > 240 && left[1] < 16 && left[3] == 255, "opaque red: {left:?}");
+        let right = at(28, 8);
+        assert!((110..=145).contains(&right[3]), "half alpha: {right:?}");
+        assert!(right[0] <= right[3] && right[0] >= right[3] - 16, "premultiplied: {right:?}");
+        assert!(thumbnail(text.to_str().unwrap(), 32).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn opaque_pictures_without_alpha() {
+        assert_eq!(to_rgba(vec![1, 2, 3, 0]), vec![3, 2, 1, 255]);
+        assert_eq!(to_rgba(vec![200, 50, 90, 100, 0, 0, 0, 0]), vec![90, 50, 100, 100, 0, 0, 0, 0]);
     }
 
     #[test]

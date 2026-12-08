@@ -85,11 +85,19 @@ struct Win {
 
 impl Win {
     // The child moves into `Win`, whose Drop quits, kills and waits on it.
-    #[allow(clippy::zombie_processes)]
     fn open(tag: &str) -> Win {
+        Win::open_with(tag, None)
+    }
+
+    /// A window that starts with `settings` as its settings.json.
+    #[allow(clippy::zombie_processes)]
+    fn open_with(tag: &str, settings: Option<&str>) -> Win {
         let dir = TempDir::new(tag);
         let cfg = dir.0.join("cfg").join("config.json");
         fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        if let Some(s) = settings {
+            fs::write(cfg.parent().unwrap().join("settings.json"), s).unwrap();
+        }
         let mut child = Command::new(env!("CARGO_BIN_EXE_btu"))
             .arg("--config")
             .arg(&cfg)
@@ -1493,4 +1501,52 @@ fn files_and_folders_are_tagged_listed_by_tag_and_kept() {
     let settings: Value = serde_json::from_str(&fs::read_to_string(w.path("cfg").join("settings.json")).unwrap()).unwrap();
     assert_eq!(settings["sidebar"][0]["section"], json!("tags"));
     assert!(w.err("sidebar", json!({ "order": ["nope"] })).contains("unknown section"));
+}
+
+#[test]
+fn icon_views_show_thumbnails() {
+    let w = Win::open_with("thumbs", Some(r#"{"explorer":{"mode":"large_icons"}}"#));
+    // A made-up picture: 200 x 100, all one green.
+    let pics = w.path("pics");
+    fs::create_dir_all(&pics).unwrap();
+    let mut enc = png::Encoder::new(fs::File::create(pics.join("green.png")).unwrap(), 200, 100);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    let px: Vec<u8> = (0..200 * 100).flat_map(|_| [0u8, 200, 0]).collect();
+    enc.write_header().unwrap().write_image_data(&px).unwrap();
+    w.ok("files_open", json!({ "path": pics.to_string_lossy() }));
+
+    // Its thumbnail, not the PNG type icon, shows up: a patch of that green
+    // as big as the thumbnail, half as tall as it is wide.
+    let shot = w.path("shot.png");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        w.ok("screenshot", json!({ "path": shot.to_string_lossy() }));
+        let dec = png::Decoder::new(std::io::BufReader::new(fs::File::open(&shot).unwrap()));
+        let mut r = dec.read_info().unwrap();
+        let mut buf = vec![0; r.output_buffer_size().unwrap()];
+        let info = r.next_frame(&mut buf).unwrap();
+        let ch = info.color_type.samples();
+        let (width, height) = (info.width as usize, info.height as usize);
+        let green = |x: usize, y: usize| {
+            let p = &buf[(y * width + x) * ch..][..3];
+            p == [0, 200, 0]
+        };
+        let (mut x0, mut y0, mut x1, mut y1, mut n) = (usize::MAX, usize::MAX, 0, 0, 0);
+        for y in 0..height {
+            for x in 0..width {
+                if green(x, y) {
+                    (x0, y0, x1, y1, n) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y), n + 1);
+                }
+            }
+        }
+        if n > 0 {
+            let (gw, gh) = (x1 - x0 + 1, y1 - y0 + 1);
+            if n == gw * gh && gw >= 64 && gw.abs_diff(gh * 2) <= 2 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "no thumbnail drawn ({n} green pixels)");
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
