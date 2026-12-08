@@ -1445,6 +1445,8 @@ fn folder_menu(r: &egui::Response, path: &str, pinned: bool, deletable: bool, tr
             explorer::menu_item(ui, &mut acts, icon::UNPIN, "Unpin from sidebar", explorer::Act::Unpin(p()));
         }
         explorer::menu_item(ui, &mut acts, icon::TERMINAL, "Open in Terminal", explorer::Act::Terminal(p()));
+        ui.separator();
+        tags::menu(ui, &[p()], &mut acts);
         if let Some(root) = tree {
             ui.separator();
             explorer::menu_item(ui, &mut acts, icon::CHEVRON_DOWN, "Expand all", explorer::Act::ExpandAll(root.to_string(), p()));

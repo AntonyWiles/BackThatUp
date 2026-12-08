@@ -168,10 +168,21 @@ pub fn color_picker(ui: &mut egui::Ui, rgb: &mut [u8; 3]) -> bool {
     changed
 }
 
+/// Menus that stay open when clicked inside (typing a name, ticking
+/// tags, picking colours); only a click elsewhere closes them.
+fn keep_open() -> egui::containers::menu::MenuConfig {
+    egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+}
+
+/// A submenu of a right-click menu that stays open while used.
+fn sub_menu(ui: &mut egui::Ui, text: String, content: impl FnOnce(&mut egui::Ui)) {
+    egui::containers::menu::SubMenuButton::new(text).config(keep_open()).ui(ui, content);
+}
+
 /// The Tags submenu of a right-click menu on `paths`: a tick for each tag
 /// (ticked when every item has it), and a box to make a new one.
 pub fn menu(ui: &mut egui::Ui, paths: &[String], acts: &mut Vec<Act>) {
-    ui.menu_button(format!("{}   Tags", icon::TAG), |ui| {
+    sub_menu(ui, format!("{}   Tags", icon::TAG), |ui| {
         ui.set_min_width(200.0);
         let all = read(|t| t.tags.iter().map(|g| (g.clone(), paths.iter().all(|p| t.has(p, g.id)))).collect::<Vec<_>>());
         for (t, on) in all {
@@ -283,7 +294,7 @@ pub fn sidebar(ui: &mut egui::Ui, app: &mut App, here_dir: Option<&str>, acts: &
                 ed.rename = Some((t.id, t.name.clone()));
                 ui.close();
             }
-            ui.menu_button(format!("{}   Colour", icon::COLOR), |ui| {
+            sub_menu(ui, format!("{}   Colour", icon::COLOR), |ui| {
                 let mut c = t.color;
                 if color_picker(ui, &mut c) {
                     acts.push(Act::TagColor(t.id, c));
@@ -369,7 +380,8 @@ pub fn settings(ui: &mut egui::Ui, app: &mut App) {
             let mut c = t.color;
             let (dot, _) = ui.allocate_exact_size(vec2(18.0, 22.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 7.0, color(c));
-            ui.menu_button(RichText::new("Colour").size(12.0), |ui| {
+            let colour = egui::containers::menu::MenuButton::new(RichText::new("Colour").size(12.0)).config(keep_open());
+            colour.ui(ui, |ui| {
                 if color_picker(ui, &mut c) {
                     acts.push(Act::TagColor(t.id, c));
                 }
