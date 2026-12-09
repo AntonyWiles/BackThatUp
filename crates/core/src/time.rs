@@ -63,6 +63,18 @@ pub fn format(unix_secs: u64) -> String {
     }
 }
 
+/// `DD/MM/YYYY HH:MM:SS` in local time, the way Windows shows dates. For
+/// display only; names and logs use [`format`], which sorts.
+pub fn date(unix_secs: u64) -> String {
+    match Local::of(unix_secs) {
+        Some(l) => format!(
+            "{:02}/{:02}/{:04} {:02}:{:02}:{:02}",
+            l.day, l.month, l.year, l.hour, l.minute, l.second
+        ),
+        None => format!("@{unix_secs}"),
+    }
+}
+
 /// `3 hours ago`, `2 days ago`... relative to `now`.
 pub fn ago(unix_secs: u64, now: u64) -> String {
     let d = now.saturating_sub(unix_secs);

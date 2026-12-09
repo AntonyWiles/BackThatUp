@@ -1328,7 +1328,7 @@ impl App {
                                 Some(t) => format!(
                                     "Last backup {} ({})",
                                     time::ago(t, now),
-                                    time::format(t)
+                                    time::date(t)
                                 ),
                                 None => "No backup has finished yet".into(),
                             }).color(MUTED()));
@@ -1534,7 +1534,7 @@ impl App {
                 let _lock = lock;
                 runner::agent(&store, &st, &mut |m| {
                     let mut l = ln.lock().expect("agent log");
-                    l.push(format!("{}  {m}", time::format(now_secs())));
+                    l.push(format!("{}  {m}", time::date(now_secs())));
                     let n = l.len();
                     if n > 200 {
                         l.drain(..n - 200);
@@ -1608,7 +1608,7 @@ impl App {
                             ui.label(RichText::new(style::label(mark, word)).strong().color(color));
                             ui.label(RichText::new(name).size(14.0).family(style::semibold()).color(text));
                             let mut when = vec![
-                                btu_core::time::format(r.started),
+                                btu_core::time::date(r.started),
                                 rules::took(r.finished.saturating_sub(r.started)),
                             ];
                             if let Some(k) = r.kind {

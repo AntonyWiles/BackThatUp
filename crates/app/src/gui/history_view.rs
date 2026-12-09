@@ -106,14 +106,14 @@ fn when(t: u64) -> String {
             l.minute,
             l.second
         ),
-        None => btu_core::time::format(t),
+        None => btu_core::time::date(t),
     }
 }
 
 /// A day's heading: `Today`, `Yesterday`, else `Friday 4 December 2026`.
 fn day_title(t: u64, now: u64) -> String {
     let (d, today) = (local_day(t), local_day(now));
-    let Some(l) = local(t) else { return btu_core::time::format(t) };
+    let Some(l) = local(t) else { return btu_core::time::date(t) };
     let long = format!(
         "{} {} {} {}",
         WEEKDAYS[(l.days() + 3).rem_euclid(7) as usize],

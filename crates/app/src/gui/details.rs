@@ -665,7 +665,7 @@ impl Details {
                                     125.0,
                                     row_h,
                                     egui::Label::new(
-                                        RichText::new(btu_core::time::format(e.modified)).color(MUTED()),
+                                        RichText::new(btu_core::time::date(e.modified)).color(MUTED()),
                                     )
                                     .truncate(),
                                 );
@@ -755,9 +755,9 @@ fn properties(ui: &mut egui::Ui, e: &Entry, s: Status) {
             } else if let Some(s) = super::sizes::get(&e.full) {
                 row("Size", super::sizes::describe(&s));
             }
-            row("Created", btu_core::time::format(e.created));
-            row("Modified", btu_core::time::format(e.modified));
-            row("Opened", btu_core::time::format(e.accessed));
+            row("Created", btu_core::time::date(e.created));
+            row("Modified", btu_core::time::date(e.modified));
+            row("Opened", btu_core::time::date(e.accessed));
             let a = e.attr_words();
             row("Attributes", if a.is_empty() { "None".into() } else { a.join(", ") });
             row("Backup", s.word().into());

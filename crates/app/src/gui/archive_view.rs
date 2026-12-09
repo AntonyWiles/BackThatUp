@@ -212,7 +212,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         let r = style::select_card(ui, av.selected == Some(v.id), |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(time::format(v.time))
+                                    RichText::new(time::date(v.time))
                                         .family(style::semibold())
                                         .size(13.0),
                                 );
@@ -574,7 +574,7 @@ fn files(av: &mut ArchiveView, v: &Version, ui: &mut egui::Ui) -> Option<String>
                     p.text(
                         egui::pos2(r.left() + name_w + size_w + 6.0, y),
                         Align2::LEFT_CENTER,
-                        time::format(e.modified as u64),
+                        time::date(e.modified as u64),
                         FontId::proportional(12.5),
                         MUTED(),
                     );

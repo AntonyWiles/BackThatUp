@@ -1050,7 +1050,7 @@ fn cmd_backups(a: &Args) -> Result<(), String> {
         println!(
             "#{:<4} {}  {:<11}  {} of data, {} added",
             v.id,
-            time::format(v.time),
+            time::date(v.time),
             if v.full { "full" } else { "incremental" },
             human_bytes(v.data_bytes),
             human_bytes(v.added_bytes)
@@ -1139,7 +1139,7 @@ fn cmd_snapshots(a: &Args) -> Result<(), String> {
         println!(
             "{:<12}  {:<19}  {:>8}  {:>11}  {:>6}  {}{}",
             &id[..12],
-            time::format(s.time),
+            time::date(s.time),
             count,
             human_bytes(s.bytes),
             s.errors.len(),
@@ -1166,7 +1166,7 @@ fn cmd_snapshots(a: &Args) -> Result<(), String> {
         println!(
             "  {:<15} {}  {host}  {src}",
             time::ago(t, now),
-            time::format(t)
+            time::date(t)
         );
     }
     Ok(())
@@ -1815,7 +1815,7 @@ fn cmd_forget(a: &Args) -> Result<(), String> {
         println!(
             "  {}  {}  {}",
             &d.id[..12],
-            time::format(d.time),
+            time::date(d.time),
             if d.keep() {
                 format!("keep ({})", d.reasons.join(", "))
             } else {
@@ -2316,7 +2316,7 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     if t <= now {
                         println!("    next run: due now");
                     } else {
-                        println!("    next run: {}", time::format(t));
+                        println!("    next run: {}", time::date(t));
                     }
                 }
                 let mut notes = Vec::new();
@@ -2372,7 +2372,7 @@ fn cmd_job(store: &Store, rest: &[String]) -> Result<(), String> {
                     Some(r) => println!(
                         "    last good run: {} ({})",
                         time::ago(r.finished, now),
-                        time::format(r.finished)
+                        time::date(r.finished)
                     ),
                     None => println!("    last good run: never"),
                 }
@@ -2777,7 +2777,7 @@ fn cmd_history(store: &Store, rest: &[String]) -> Result<(), String> {
     for r in runs.iter().take(last) {
         println!(
             "{}  {}  {}s  {}",
-            time::format(r.started),
+            time::date(r.started),
             if r.ok { "Success" } else { "FAILED " },
             r.finished.saturating_sub(r.started),
             r.kind.map(|k| k.as_str()).unwrap_or("")
@@ -3000,7 +3000,7 @@ fn cmd_destination(store: &Store, a: &Args) -> Result<(), String> {
             if f.dir { "Folder" } else { "File" },
             f.path.display(),
             if !f.exists { "  MISSING".to_string() } else { f.bytes.map(|b| format!("  {}", human_bytes(b))).unwrap_or_default() },
-            f.modified.map(|t| format!("  modified {}", time::format(t))).unwrap_or_default()
+            f.modified.map(|t| format!("  modified {}", time::date(t))).unwrap_or_default()
         );
     }
     if let Some(s) = d.stored {
@@ -3019,7 +3019,7 @@ fn cmd_destination(store: &Store, a: &Args) -> Result<(), String> {
             Some(r) => println!(
                 "{word:<12} {}  {}  {}",
                 if r.ok { "OK    " } else { "FAILED" },
-                time::format(r.time),
+                time::date(r.time),
                 r.summary
             ),
             None => println!("{word:<12} never"),
@@ -3033,7 +3033,7 @@ fn cmd_destination(store: &Store, a: &Args) -> Result<(), String> {
         println!(
             "{:<14} {}  {:<14} {:>11} {:>11}  {}{}",
             i.short(),
-            time::format(i.time),
+            time::date(i.time),
             i.kind.word(),
             i.data.map(human_bytes).unwrap_or_default(),
             i.added.map(|b| format!("+{}", human_bytes(b))).unwrap_or_default(),

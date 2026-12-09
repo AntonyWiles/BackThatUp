@@ -1810,7 +1810,7 @@ fn list(v: &mut View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec
                                 row_name_x.get_or_insert(nr.rect.left());
                                 size_cell(ui, cw[COL_SIZE], row_h, r, folder_bytes, drive, &dim);
                                 if v.show_dates {
-                                    let m = if r.e.modified == 0 { String::new() } else { time::format(r.e.modified) };
+                                    let m = if r.e.modified == 0 { String::new() } else { time::date(r.e.modified) };
                                     cell(ui, cw[COL_MODIFIED], row_h, egui::Label::new(RichText::new(m).color(dim(MUTED()))).truncate());
                                 }
                                 cell(
@@ -1952,7 +1952,7 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
     ui.add(egui::Label::new(RichText::new(&e.full).size(11.5).color(MUTED())).wrap());
     if !e.dir {
         ui.label(
-            RichText::new(format!("{}, modified {}", human_bytes(e.size), time::format(e.modified)))
+            RichText::new(format!("{}, modified {}", human_bytes(e.size), time::date(e.modified)))
                 .size(11.5)
                 .color(MUTED()),
         );
@@ -1991,7 +1991,7 @@ fn info(v: &View, app: &App, rows: &[Row], ui: &mut egui::Ui, acts: &mut Vec<Act
             });
             if let Some(t) = l.last {
                 ui.label(
-                    RichText::new(format!("Last backed up {} ({})", time::ago(t, now), time::format(t)))
+                    RichText::new(format!("Last backed up {} ({})", time::ago(t, now), time::date(t)))
                         .size(11.5),
                 );
             }
@@ -2275,7 +2275,7 @@ fn partition_card(
                 }
                 let line = |i: &Item, bytes: Option<u64>| {
                     let b = bytes.map(|b| format!("  ·  {}", human_bytes(b))).unwrap_or_default();
-                    format!("#{}  {}  ·  {}{b}", i.id, time::format(i.time), time::ago(i.time, now))
+                    format!("#{}  {}  ·  {}{b}", i.id, time::date(i.time), time::ago(i.time, now))
                 };
                 if let Some(f) = items.iter().rev().find(|i| i.kind == ItemKind::Full) {
                     ui.label(key("Last full"));
@@ -2298,7 +2298,7 @@ fn partition_card(
                 let when = match btu_jobs::runner::next_run(j, &app.state, now) {
                     _ if !j.enabled => "Off".to_string(),
                     Some(t) if t <= now => "Due now".into(),
-                    Some(t) => format!("{}  ·  in {}", time::format(t), until(t - now)),
+                    Some(t) => format!("{}  ·  in {}", time::date(t), until(t - now)),
                     None => "Manual".into(),
                 };
                 let mut next: Vec<String> = [what.to_string(), when].into_iter().filter(|s| !s.is_empty()).collect();

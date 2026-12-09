@@ -329,7 +329,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                     ui.label(RichText::new(human_bytes(b)).color(MUTED()));
                                 }
                                 if let Some(t) = f.modified {
-                                    ui.label(RichText::new(format!("modified {}", time::format(t))).color(MUTED()));
+                                    ui.label(RichText::new(format!("modified {}", time::date(t))).color(MUTED()));
                                 }
                             });
                             ui.end_row();
@@ -473,7 +473,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                                     app.backups.confirm = false;
                                 }
                                 ui.label(RichText::new(short_id(it)).monospace().size(11.5).color(MUTED()));
-                                ui.label(time::format(it.time));
+                                ui.label(time::date(it.time));
                                 ui.label(RichText::new(time::ago(it.time, now)).color(MUTED()));
                                 ui.horizontal(|ui| {
                                     let fg = if it.kind == ItemKind::Full { ACCENT() } else { MUTED() };
@@ -519,7 +519,7 @@ fn check_row(ui: &mut egui::Ui, word: &str, rec: Option<&CheckRecord>, now: u64)
             } else {
                 ui.label(RichText::new(style::label(icon::ERROR, "Failed")).color(RED()));
             }
-            ui.label(format!("{} · {}", time::format(r.time), time::ago(r.time, now)));
+            ui.label(format!("{} · {}", time::date(r.time), time::ago(r.time, now)));
             ui.add(egui::Label::new(RichText::new(&r.summary).color(MUTED())).truncate());
         }
     }

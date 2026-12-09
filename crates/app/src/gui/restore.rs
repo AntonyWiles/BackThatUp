@@ -331,7 +331,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         let r = style::select_card(ui, app.restore.selected == Some(i), |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(time::format(s.time))
+                                    RichText::new(time::date(s.time))
                                         .family(style::semibold())
                                         .size(13.0),
                                 );
@@ -547,7 +547,7 @@ fn folder_versions(app: &mut App, ui: &mut egui::Ui, job: &str) {
                 let x = r.left() + 6.0;
                 p.text(egui::pos2(x, y), Align2::LEFT_CENTER, icon::FOLDER, FontId::proportional(13.0), AMBER());
                 p.text(egui::pos2(x + 22.0, y), Align2::LEFT_CENTER, &v.name, FontId::proportional(13.0), style::TEXT());
-                p.text(egui::pos2(r.left() + name_w + 6.0, y), Align2::LEFT_CENTER, time::format(v.time), FontId::proportional(13.0), MUTED());
+                p.text(egui::pos2(r.left() + name_w + 6.0, y), Align2::LEFT_CENTER, time::date(v.time), FontId::proportional(13.0), MUTED());
                 p.text(egui::pos2(r.left() + name_w + when_w + 6.0, y), Align2::LEFT_CENTER, time::ago(v.time, now), FontId::proportional(12.0), MUTED());
                 let b = egui::Rect::from_min_size(
                     egui::pos2(r.left() + name_w + when_w + ago_w, r.top() + 1.0),
@@ -735,7 +735,7 @@ fn browser(v: &mut View, sel: usize, ui: &mut egui::Ui) {
                     p.text(
                         egui::pos2(r.left() + name_w + size_w + 6.0, y),
                         Align2::LEFT_CENTER,
-                        time::format((e.mtime_ns.max(0) / 1_000_000_000) as u64),
+                        time::date((e.mtime_ns.max(0) / 1_000_000_000) as u64),
                         FontId::proportional(12.5),
                         MUTED(),
                     );

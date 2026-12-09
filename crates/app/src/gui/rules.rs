@@ -371,7 +371,7 @@ pub fn history(ed: &mut Editor, store: &Store, ui: &mut egui::Ui) {
             }
             ui.end_row();
             for r in &runs {
-                cell(ui, btu_core::time::format(r.started));
+                cell(ui, btu_core::time::date(r.started));
                 if r.ok {
                     cell(ui, RichText::new(style::label(icon::DONE, "Success")).color(style::GREEN()));
                 } else {

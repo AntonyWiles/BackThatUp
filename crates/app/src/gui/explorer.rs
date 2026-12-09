@@ -2660,8 +2660,8 @@ fn short_date(t: u64) -> String {
     if t == 0 {
         return String::new();
     }
-    // "2026-12-05 14:03:11" without the seconds.
-    let s = btu_core::time::format(t);
+    // "05/12/2026 14:03:11" without the seconds.
+    let s = btu_core::time::date(t);
     s.get(..16).unwrap_or(&s).to_string()
 }
 

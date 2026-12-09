@@ -938,7 +938,7 @@ fn history_section(ui: &mut egui::Ui, app: &App, hist: &mut crate::history::Pref
             ui.end_row();
             if let Some(first) = entries.iter().map(|e| e.t).min() {
                 ui.label(RichText::new("Oldest").color(MUTED()));
-                ui.label(format!("{} ({})", btu_core::time::format(first), btu_core::time::ago(first, now)));
+                ui.label(format!("{} ({})", btu_core::time::date(first), btu_core::time::ago(first, now)));
                 ui.end_row();
             }
             ui.label(RichText::new("On disk").color(MUTED()));

@@ -154,7 +154,7 @@ fn when(t: u64) -> String {
     if t == 0 {
         return String::new();
     }
-    let s = btu_core::time::format(t);
+    let s = btu_core::time::date(t);
     s.get(..16).unwrap_or(&s).to_string()
 }
 
