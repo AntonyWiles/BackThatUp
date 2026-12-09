@@ -8,6 +8,7 @@
 pub mod caption;
 pub mod clipboard;
 pub mod drag;
+pub mod everything;
 pub mod fileop;
 pub use fileop::{disk_path, verbatim};
 pub mod icons;

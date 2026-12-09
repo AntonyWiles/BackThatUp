@@ -1475,6 +1475,47 @@ fn items_settle(w: &Win, want: usize) -> Vec<String> {
     panic!("expected {want} items, the list has {last:?}");
 }
 
+/// The search box: with Everything running it finds matches anywhere under
+/// the folder, or on every drive; without, it filters the folder.
+#[test]
+fn search_box_uses_everything_under_the_folder() {
+    let w = Win::open("search");
+    let data = w.path("data");
+    let tag = format!("btusearch{}", std::process::id());
+    let top = data.join(format!("{tag}-top.txt"));
+    let deep = data.join("a").join("b").join(format!("{tag}-deep.txt"));
+    write(&top, b"1");
+    write(&deep, b"2");
+    let s = |p: &Path| p.to_string_lossy().to_string();
+    // Wait (Everything picks new files up within a moment) for the list.
+    let settle = |everything: bool, want: &[String]| {
+        let mut last = Value::Null;
+        for _ in 0..100 {
+            last = w.ok("files_items", json!({}));
+            let mut items: Vec<String> = last["items"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect();
+            items.sort();
+            if last["everything"] == json!(everything) && items == want {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("wanted {want:?} (Everything: {everything}), the list has {last}");
+    };
+    w.ok("files_open", json!({ "path": s(&data.join("a")) }));
+    let on = w.ok("files_search", json!({ "text": tag }))["everything"].as_bool().unwrap();
+    if on {
+        // Under the folder, however deep; then every drive.
+        settle(true, &[s(&deep)]);
+        w.ok("files_search", json!({ "text": tag, "everywhere": true }));
+        settle(true, &[s(&deep), s(&top)]);
+    } else {
+        settle(false, &[]);
+    }
+    // Cleared, the folder is listed again.
+    w.ok("files_search", json!({ "text": "" }));
+    settle(false, &[s(&data.join("a").join("b"))]);
+}
+
 #[test]
 fn files_and_folders_are_tagged_listed_by_tag_and_kept() {
     let w = Win::open("tags");

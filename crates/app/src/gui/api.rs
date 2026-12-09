@@ -420,6 +420,20 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
                 })
             }).collect::<Vec<_>>(),
         })),
+        // Type in the Files tab's search box (and pick under the folder or
+        // every drive); `files_items` then shows what it lists.
+        "files_search" => {
+            let text = arg_str(body, "text")?.to_string();
+            let everywhere = body.get("everywhere").is_some_and(|v| v.as_bool() == Some(true));
+            let v = &mut app.pane_mut().ex;
+            v.filter = text;
+            v.everywhere = everywhere;
+            Ok(json!({ "everything": super::explorer::everything_on() }))
+        }
+        "files_items" => {
+            let v = &app.pane().ex;
+            Ok(json!({ "everything": v.found_by_everything(), "items": v.shown_paths() }))
+        }
         "reload" => {
             app.reload();
             Ok(json!("reloaded"))

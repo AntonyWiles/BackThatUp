@@ -688,6 +688,17 @@ Backspace or Alt+Up goes up a folder (selecting the one you came out of),
 Alt+Left goes back, Ctrl+A selects all, Escape clears the selection, and F5
 reads everything again.
 
+**Search** (the box at the top right, Ctrl+F) uses
+[Everything](https://www.voidtools.com/) when it is running: it finds
+matches anywhere under the open folder, however deep, as you type, and
+lists them with a *Full path* column. Everything's search syntax works
+(`*.jpg`, `ext:`, `size:`, `dm:`, `|` and so on). The drive button in the
+box switches to searching every drive and back. The results are checked
+again every few seconds, so new, changed and deleted items show; the first
+1,000 are listed and the status bar says how many Everything found. Without
+Everything (or in a tag's list, or a network folder when not searching
+every drive) the box filters the open folder by name.
+
 **Tags** label files and folders with coloured names. Tag items from their
 right-click menu (*Tags*, which also makes new tags), or drop them on a tag
 in the sidebar's Tags section. Clicking a tag lists everything with it, from

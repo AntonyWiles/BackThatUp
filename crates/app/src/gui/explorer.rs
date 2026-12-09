@@ -298,6 +298,72 @@ pub struct View {
     wheel: f32,
     /// The tags' generation the list was made with.
     shown_tags: u64,
+    /// Search every drive, not just under this folder (with Everything).
+    pub everywhere: bool,
+    /// Everything's results for the search box, listed instead of the
+    /// folder while there are some.
+    found: Option<Found>,
+    /// The search being (or last) asked of Everything, and when to send it.
+    find_key: String,
+    find_at: Option<Instant>,
+    finding: Option<Receiver<(u64, Option<Found>)>>,
+    find_gen: u64,
+}
+
+/// Everything's answer to a search, as entries.
+struct Found {
+    entries: Vec<Entry>,
+    /// How many Everything found in all (`entries` holds the first ones).
+    total: u32,
+}
+
+/// Results listed at most; Everything says how many more there are.
+const FIND_MAX: u32 = 1000;
+
+/// Everything is running with its index loaded. Asked again every few
+/// seconds, so starting or closing it is noticed.
+pub fn everything_on() -> bool {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match *last {
+        Some((at, on)) if at.elapsed() < Duration::from_secs(3) => on,
+        _ => {
+            let on = btu_shell::everything::available();
+            *last = Some((Instant::now(), on));
+            on
+        }
+    }
+}
+
+/// Ask Everything for `search` and read what it found off the disk.
+/// `None` if Everything couldn't answer.
+fn find(search: &str) -> Option<Found> {
+    let f = btu_shell::everything::query(search, FIND_MAX, Duration::from_secs(10))?;
+    let entries = f
+        .hits
+        .into_iter()
+        .map(|h| {
+            let name = Path::new(&h.path).file_name().map_or_else(|| h.path.clone(), |n| n.to_string_lossy().into_owned());
+            match std::fs::metadata(btu_shell::disk_path(&h.path)) {
+                Ok(md) => entry(h.path, name, &md),
+                // Gone since Everything saw it, or not ours to read: list it
+                // anyway, with what Everything knows.
+                Err(_) => Entry {
+                    key: h.path.to_lowercase(),
+                    lname: name.to_lowercase(),
+                    path: h.path,
+                    dir: h.folder,
+                    size: 0,
+                    modified: 0,
+                    created: 0,
+                    hidden: false,
+                    name,
+                },
+            }
+        })
+        .collect();
+    Some(Found { entries, total: f.total })
 }
 
 impl Default for View {
@@ -331,6 +397,12 @@ impl Default for View {
             page: 20,
             wheel: 0.0,
             shown_tags: 0,
+            everywhere: false,
+            found: None,
+            find_key: String::new(),
+            find_at: None,
+            finding: None,
+            find_gen: 0,
         }
     }
 }
@@ -361,6 +433,10 @@ impl View {
         self.anchor = None;
         self.rename = None;
         self.filter.clear();
+        self.found = None;
+        self.find_key.clear();
+        self.find_at = None;
+        self.finding = None;
         self.watch = None;
         self.reread_at = None;
         self.read_once = false;
@@ -386,6 +462,90 @@ impl View {
             let _ = tx.send((g, dir, r));
         });
         self.loading = Some(rx);
+        // Search results may have changed too.
+        if self.found.is_some() && self.finding.is_none() {
+            self.find_at = Some(Instant::now());
+        }
+    }
+
+    /// What is listed: Everything's results while there are some, else
+    /// the folder.
+    fn list(&self) -> &[Entry] {
+        self.found.as_ref().map_or(&self.entries, |f| &f.entries)
+    }
+
+    /// Whether the list shows Everything's results.
+    pub fn found_by_everything(&self) -> bool {
+        self.found.is_some()
+    }
+
+    /// The search to ask Everything for, if it should be asked: there is
+    /// text in the box, Everything is running, and this isn't a tag's list
+    /// or (searching under the folder) a network folder it doesn't index.
+    fn wanted_search(&self) -> Option<String> {
+        let text = self.filter.trim();
+        if text.is_empty() || self.is_tag() || !everything_on() {
+            return None;
+        }
+        if self.everywhere {
+            Some(text.to_string())
+        } else if self.dir.is_empty() || self.dir.starts_with("\\\\") {
+            None
+        } else {
+            Some(btu_shell::everything::under(&self.dir, text))
+        }
+    }
+
+    /// Send the search box's text to Everything once typing pauses, and
+    /// take its answer. Without Everything the box filters the folder.
+    fn poll_find(&mut self, ctx: &egui::Context) {
+        let want = self.wanted_search().unwrap_or_default();
+        if want != self.find_key {
+            self.find_key = want;
+            self.find_gen += 1;
+            self.finding = None;
+            if self.find_key.is_empty() {
+                self.find_at = None;
+                if self.found.take().is_some() {
+                    self.shown = None;
+                }
+            } else {
+                self.find_at = Some(Instant::now() + Duration::from_millis(150));
+            }
+        }
+        if let Some(at) = self.find_at {
+            let now = Instant::now();
+            if now >= at {
+                self.find_at = None;
+                let (tx, rx) = mpsc::channel();
+                let (search, g) = (self.find_key.clone(), self.find_gen);
+                std::thread::spawn(move || {
+                    let _ = tx.send((g, find(&search)));
+                });
+                self.finding = Some(rx);
+            } else {
+                ctx.request_repaint_after(at - now);
+            }
+        }
+        if let Some(rx) = &self.finding {
+            match rx.try_recv() {
+                Ok((g, r)) => {
+                    self.finding = None;
+                    if g == self.find_gen {
+                        // Ask again in a while, so what is added, changed or
+                        // deleted meanwhile shows. If Everything didn't
+                        // answer, the folder is filtered instead.
+                        if r.is_some() {
+                            self.find_at = Some(Instant::now() + Duration::from_secs(3));
+                        }
+                        self.found = r;
+                        self.shown = None;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(30)),
+                Err(mpsc::TryRecvError::Disconnected) => self.finding = None,
+            }
+        }
     }
 
     /// The items listed, in the order shown (once read and sorted).
@@ -491,6 +651,7 @@ impl View {
             self.shown_tags = tags::generation();
             self.shown = None;
         }
+        self.poll_find(ctx);
         let sized = prefs.sort == Col::Size && self.shown_sizes != super::sizes::generation();
         if self.shown != Some(prefs) || self.shown_filter != self.filter || sized {
             self.sort(prefs);
@@ -498,14 +659,12 @@ impl View {
     }
 
     fn sort(&mut self, prefs: Prefs) {
-        let f = self.filter.to_lowercase();
-        let mut order: Vec<usize> = (0..self.entries.len())
-            .filter(|&i| {
-                let e = &self.entries[i];
-                (prefs.show_hidden || !e.hidden) && (f.is_empty() || e.lname.contains(&f))
-            })
+        // Everything has already matched its results.
+        let f = if self.found.is_some() { String::new() } else { self.filter.to_lowercase() };
+        let e = self.list();
+        let mut order: Vec<usize> = (0..e.len())
+            .filter(|&i| (prefs.show_hidden || !e[i].hidden) && (f.is_empty() || e[i].lname.contains(&f)))
             .collect();
-        let e = &self.entries;
         let ext = |s: &str| {
             Path::new(s)
                 .extension()
@@ -555,13 +714,15 @@ impl View {
         self.shown_filter = self.filter.clone();
         self.shown_sizes = super::sizes::generation();
         // Forget what has gone; pick up what was asked for.
-        let live: HashSet<&str> = self.entries.iter().map(|e| e.key.as_str()).collect();
+        // The fields, not `list()`, so `sel` and `focus` can change meanwhile.
+        let listed = self.found.as_ref().map_or(&self.entries, |f| &f.entries);
+        let live: HashSet<&str> = listed.iter().map(|e| e.key.as_str()).collect();
         self.sel.retain(|k| live.contains(k.as_str()));
         if self.focus.as_ref().is_some_and(|f| !live.contains(f.as_str())) {
             self.focus = None;
         }
         if let Some((name, rename)) = self.select_after.clone()
-            && let Some(e) = self.entries.iter().find(|e| e.lname == name)
+            && let Some(e) = self.list().iter().find(|e| e.lname == name).cloned()
         {
             self.select_after = None;
             self.sel = HashSet::from([e.key.clone()]);
@@ -579,7 +740,7 @@ impl View {
     }
 
     fn row(&self, i: usize) -> &Entry {
-        &self.entries[self.order[i]]
+        &self.list()[self.order[i]]
     }
 
     fn focus_index(&self) -> Option<usize> {
@@ -1219,9 +1380,14 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
 
 /// The folder view for the current tab.
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
-    let prefs = app.settings.prefs_for(&app.pane().ex.dir);
+    let saved = app.settings.prefs_for(&app.pane().ex.dir);
     let salt = (app.cur, app.tabs[app.cur].active);
     let mut v = std::mem::take(&mut app.pane_mut().ex);
+    // Everything's results come from many folders: show where each is.
+    let mut prefs = saved;
+    if v.found_by_everything() {
+        prefs.cols |= cols::PATH;
+    }
     if !v.dir.is_empty() && !v.is_tag() {
         app.last_folder = v.dir.clone();
     }
@@ -1259,6 +1425,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         keys(&mut v, app, ctx, &mut acts);
     }
     if new_prefs != prefs {
+        // The Full path column added for the search isn't saved.
+        new_prefs.cols = (new_prefs.cols & !cols::PATH) | (saved.cols & cols::PATH);
         app.settings.set_view(&v.dir, new_prefs.view());
         app.save_settings();
     }
@@ -1472,8 +1640,14 @@ fn status_bar(v: &View, ui: &mut egui::Ui, salt: (usize, usize)) -> egui::Rect {
                         text.push_str(&format!("  {}", human_bytes(files.iter().map(|e| e.size).sum())));
                     }
                 }
+                if let Some(f) = &v.found {
+                    let found = f.total as usize;
+                    let more = if found > f.entries.len() { format!(", showing the first {}", f.entries.len()) } else { String::new() };
+                    let place = if v.everywhere { "on every drive".to_string() } else { format!("under {}", v.title()) };
+                    text.push_str(&format!("   |   Everything found {} {place}{more}", count(found, "item")));
+                }
                 ui.label(RichText::new(text).size(12.0).color(MUTED()));
-                if v.loading.is_some() {
+                if v.loading.is_some() || v.finding.is_some() {
                     super::busy_marker(ui);
                 }
             });
@@ -1623,7 +1797,10 @@ fn wheel_mode(v: &mut View, ui: &egui::Ui, mode: ViewMode) -> Option<ViewMode> {
 }
 
 fn list(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, salt: (usize, usize)) {
-    let prefs = app.settings.prefs_for(&v.dir);
+    let mut prefs = app.settings.prefs_for(&v.dir);
+    if v.found_by_everything() {
+        prefs.cols |= cols::PATH;
+    }
     if let Some(e) = &v.error {
         ui.add_space(30.0);
         ui.vertical_centered(|ui| {
@@ -1786,12 +1963,16 @@ fn details(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, 
     let row_h = prefs.row_height();
     let (name_w, shown) = col_widths(prefs, ui.available_width());
     let head = header(ui, prefs, name_w, &shown, salt);
-    if let Some(fv) = head.view {
+    // Keep the Full path column shown for Everything's results out of the
+    // folder's saved view.
+    let saved_path = app.settings.prefs_for(&v.dir).cols & cols::PATH;
+    if let Some(mut fv) = head.view {
+        fv.cols = (fv.cols & !cols::PATH) | saved_path;
         app.settings.set_view(&v.dir, fv);
     }
     if let Some(c) = head.cols {
         let mut p = app.settings.prefs_for(&v.dir).view();
-        p.cols = c;
+        p.cols = if v.found_by_everything() { (c & !cols::PATH) | saved_path } else { c };
         app.settings.set_view(&v.dir, p);
         app.save_settings();
     }

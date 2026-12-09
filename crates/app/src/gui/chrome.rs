@@ -1362,9 +1362,11 @@ fn expand_env(s: &str) -> String {
     out
 }
 
+/// The search box. With Everything running it searches everything under
+/// the folder (or, toggled, every drive); without, it filters the folder.
 fn search_box(app: &mut App, ui: &mut egui::Ui, width: f32) {
-    let title = app.pane().ex.title();
     let id = egui::Id::unique(("search", app.cur, app.tabs[app.cur].active));
+    let everything = !app.pane().ex.is_tag() && super::explorer::everything_on();
     field_frame().show(ui, |ui| {
         ui.set_width(width - 14.0);
         ui.set_height(30.0);
@@ -1376,9 +1378,19 @@ fn search_box(app: &mut App, ui: &mut egui::Ui, width: f32) {
                 egui::TextEdit::singleline(&mut v.filter)
                     .id(id)
                     .frame(egui::Frame::NONE)
-                    .desired_width(width - 60.0)
-                    .hint_text(format!("Search {title}")),
+                    .desired_width(width - if everything { 86.0 } else { 60.0 }),
             );
+            if everything {
+                let (col, tip) = if v.everywhere {
+                    (ACCENT(), "Searching every drive with Everything. Click to search only under this folder")
+                } else {
+                    (MUTED(), "Searching under this folder with Everything. Click to search every drive")
+                };
+                let b = egui::Button::new(RichText::new(icon::DRIVE).size(13.0).color(col)).frame(false).min_size(vec2(22.0, 22.0));
+                if ui.add(b).on_hover_text(tip).clicked() {
+                    v.everywhere = !v.everywhere;
+                }
+            }
             if focus {
                 r.request_focus();
             }
