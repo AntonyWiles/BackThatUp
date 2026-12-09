@@ -26,6 +26,16 @@ const EVERYTHING_CLASS: &str = "EVERYTHING_TASKBAR_NOTIFICATION";
 const QUERY2W: usize = 18;
 const IS_DB_LOADED: usize = 401;
 const REQUEST_FULL_PATH_AND_NAME: u32 = 0x4;
+const REQUEST_SIZE: u32 = 0x10;
+const REQUEST_DATE_CREATED: u32 = 0x20;
+const REQUEST_DATE_MODIFIED: u32 = 0x40;
+const REQUEST_ATTRIBUTES: u32 = 0x100;
+/// `WM_USER` asking whether Everything keeps a property in its index, and
+/// the properties, for what we would ask for.
+const IS_FILE_INFO_INDEXED: usize = 411;
+const INDEXED: [(isize, u32); 4] = [(1, REQUEST_SIZE), (3, REQUEST_DATE_CREATED), (4, REQUEST_DATE_MODIFIED), (6, REQUEST_ATTRIBUTES)];
+/// No limit on the number of results.
+pub const ALL: u32 = u32::MAX;
 const SORT_NAME_ASCENDING: u32 = 1;
 const ITEM_FOLDER: u32 = 0x1;
 /// Our tag on the reply, so a stray `WM_COPYDATA` isn't taken for it.
@@ -37,6 +47,13 @@ const OUR_CLASS: &str = "BTU_EVERYTHING_REPLY";
 pub struct Hit {
     pub path: String,
     pub folder: bool,
+    /// What Everything knows; `None` where it doesn't (not indexed, and
+    /// it hasn't looked).
+    pub size: Option<u64>,
+    /// FILETIMEs.
+    pub created: Option<u64>,
+    pub modified: Option<u64>,
+    pub attributes: Option<u32>,
 }
 
 /// What a query found: the first `max` hits, and how many there are in all.
@@ -52,17 +69,30 @@ fn everything_window() -> HWND {
     unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) }
 }
 
-/// Everything is running and has its index loaded.
-pub fn available() -> bool {
-    let w = everything_window();
-    if w.is_null() {
-        return false;
-    }
+/// Ask Everything's window a `WM_USER` question; false if it doesn't say yes.
+fn ask(w: HWND, what: usize, arg: isize) -> bool {
     let mut r = 0usize;
     // SAFETY: a plain message to a window that may go away; the timeout
     // keeps a hung Everything from hanging us.
-    let ok = unsafe { SendMessageTimeoutW(w, WM_USER, IS_DB_LOADED, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &mut r) };
+    let ok = unsafe { SendMessageTimeoutW(w, WM_USER, what, arg, SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &mut r) };
     ok != 0 && r != 0
+}
+
+/// Everything is running and has its index loaded.
+pub fn available() -> bool {
+    let w = everything_window();
+    !w.is_null() && ask(w, IS_DB_LOADED, 0)
+}
+
+/// What to ask for with each result: the full path, and those of size,
+/// dates and attributes that Everything has indexed. Anything else it
+/// reads off the disk for every result, which takes it many seconds for a
+/// few hundred thousand.
+fn request(w: HWND) -> u32 {
+    INDEXED
+        .iter()
+        .filter(|(info, _)| ask(w, IS_FILE_INFO_INDEXED, *info))
+        .fold(REQUEST_FULL_PATH_AND_NAME, |r, (_, flag)| r | flag)
 }
 
 /// The search for everything under `dir` matching `text` (Everything's own
@@ -98,21 +128,48 @@ fn dword(d: &[u8], at: usize) -> Option<u32> {
     d.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-/// Read an `EVERYTHING_IPC_LIST2` holding full paths.
+fn qword(d: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from(dword(d, at)?) | u64::from(dword(d, at + 4)?) << 32)
+}
+
+/// Read an `EVERYTHING_IPC_LIST2`. Per item, in this order, whichever of
+/// these it says were asked for: the full path (length in chars, the
+/// chars, a null), size, date created, date modified (8 bytes each, all
+/// ones when unknown) and attributes.
 fn parse(d: &[u8]) -> Option<Found> {
     let total = dword(d, 0)?;
     let n = dword(d, 4)? as usize;
+    let req = dword(d, 12)?;
+    if req & REQUEST_FULL_PATH_AND_NAME == 0 || req & !(REQUEST_FULL_PATH_AND_NAME | INDEXED.iter().fold(0, |r, x| r | x.1)) != 0 {
+        return None;
+    }
+    let known = |v: u64| (v != u64::MAX).then_some(v);
     let mut hits = Vec::with_capacity(n);
     for i in 0..n {
         let item = 20 + i * 8;
         let flags = dword(d, item)?;
-        let at = dword(d, item + 4)? as usize;
+        let mut at = dword(d, item + 4)? as usize;
         let len = dword(d, at)? as usize;
         let chars = d.get(at + 4..at + 4 + len * 2)?;
         let w: Vec<u16> = chars.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        at += 4 + len * 2 + 2;
+        let mut q = |flag: u32| -> Option<Option<u64>> {
+            if req & flag == 0 {
+                return Some(None);
+            }
+            let v = qword(d, at)?;
+            at += 8;
+            Some(known(v))
+        };
+        let (size, created, modified) = (q(REQUEST_SIZE)?, q(REQUEST_DATE_CREATED)?, q(REQUEST_DATE_MODIFIED)?);
+        let attributes = if req & REQUEST_ATTRIBUTES != 0 { Some(dword(d, at)?).filter(|&a| a != u32::MAX) } else { None };
         hits.push(Hit {
             path: String::from_utf16_lossy(&w),
             folder: flags & ITEM_FOLDER != 0,
+            size,
+            created,
+            modified,
+            attributes,
         });
     }
     Some(Found { hits, total })
@@ -134,7 +191,8 @@ fn reply_class() -> Vec<u16> {
     name
 }
 
-/// Search with Everything, sorted by name, the first `max` results.
+/// Search with Everything, sorted by name, the first `max` results (`ALL`
+/// for every one).
 /// `None` if Everything isn't running or didn't answer within `timeout`.
 pub fn query(search: &str, max: u32, timeout: Duration) -> Option<Found> {
     let target = everything_window();
@@ -157,7 +215,7 @@ pub fn query(search: &str, max: u32, timeout: Duration) -> Option<Found> {
 
     // EVERYTHING_IPC_QUERY2: seven DWORDs, then the search, null-terminated.
     let mut req: Vec<u8> = Vec::new();
-    for v in [me as usize as u32, REPLY_TAG, 0, 0, max, REQUEST_FULL_PATH_AND_NAME, SORT_NAME_ASCENDING] {
+    for v in [me as usize as u32, REPLY_TAG, 0, 0, max, request(target), SORT_NAME_ASCENDING] {
         req.extend_from_slice(&v.to_le_bytes());
     }
     for c in wide(search) {
@@ -205,21 +263,32 @@ pub fn query(search: &str, max: u32, timeout: Duration) -> Option<Found> {
 mod tests {
     use super::*;
 
-    fn list(items: &[(&str, u32)], total: u32) -> Vec<u8> {
+    const EVERY: u32 = REQUEST_FULL_PATH_AND_NAME | REQUEST_SIZE | REQUEST_DATE_CREATED | REQUEST_DATE_MODIFIED | REQUEST_ATTRIBUTES;
+
+    /// An `EVERYTHING_IPC_LIST2` as Everything sends it when asked for `req`.
+    fn list(items: &[Hit], total: u32, req: u32) -> Vec<u8> {
         let mut head = Vec::new();
         let mut data = Vec::new();
         let base = 20 + items.len() * 8;
-        for (p, flags) in items {
-            head.extend_from_slice(&flags.to_le_bytes());
+        for h in items {
+            head.extend_from_slice(&u32::from(h.folder).to_le_bytes());
             head.extend_from_slice(&((base + data.len()) as u32).to_le_bytes());
-            let w: Vec<u16> = p.encode_utf16().collect();
+            let w: Vec<u16> = h.path.encode_utf16().collect();
             data.extend_from_slice(&(w.len() as u32).to_le_bytes());
             for c in w.iter().chain(std::iter::once(&0)) {
                 data.extend_from_slice(&c.to_le_bytes());
             }
+            for (v, flag) in [(h.size, REQUEST_SIZE), (h.created, REQUEST_DATE_CREATED), (h.modified, REQUEST_DATE_MODIFIED)] {
+                if req & flag != 0 {
+                    data.extend_from_slice(&v.unwrap_or(u64::MAX).to_le_bytes());
+                }
+            }
+            if req & REQUEST_ATTRIBUTES != 0 {
+                data.extend_from_slice(&h.attributes.unwrap_or(u32::MAX).to_le_bytes());
+            }
         }
         let mut d = Vec::new();
-        for v in [total, items.len() as u32, 0, REQUEST_FULL_PATH_AND_NAME, SORT_NAME_ASCENDING] {
+        for v in [total, items.len() as u32, 0, req, SORT_NAME_ASCENDING] {
             d.extend_from_slice(&v.to_le_bytes());
         }
         d.extend(head);
@@ -227,20 +296,27 @@ mod tests {
         d
     }
 
+    fn hit(path: &str, folder: bool) -> Hit {
+        Hit { path: path.into(), folder, size: None, created: None, modified: None, attributes: None }
+    }
+
     #[test]
     fn parses_a_reply() {
-        let d = list(&[("C:\\a\\b.txt", 0), ("C:\\a\\Ünï", ITEM_FOLDER)], 7);
-        let f = parse(&d).unwrap();
+        let file = Hit { size: Some(12), created: Some(1 << 40), modified: Some((1 << 41) + 3), attributes: Some(0x22), ..hit("C:\\a\\b.txt", false) };
+        let hits = vec![file.clone(), hit("C:\\a\\Ünï", true)];
+        let f = parse(&list(&hits, 7, EVERY)).unwrap();
         assert_eq!(f.total, 7);
-        assert_eq!(
-            f.hits,
-            vec![Hit { path: "C:\\a\\b.txt".into(), folder: false }, Hit { path: "C:\\a\\Ünï".into(), folder: true }]
-        );
+        assert_eq!(f.hits, hits);
+        // Only what is indexed was asked for: the rest is unknown.
+        let req = REQUEST_FULL_PATH_AND_NAME | REQUEST_SIZE | REQUEST_DATE_MODIFIED;
+        let f = parse(&list(&hits, 2, req)).unwrap();
+        assert_eq!(f.hits[0], Hit { created: None, attributes: None, ..file });
+        assert_eq!(f.hits[1], hits[1]);
     }
 
     #[test]
     fn short_reply_is_rejected() {
-        let mut d = list(&[("C:\\x", 0)], 1);
+        let mut d = list(&[hit("C:\\x", false)], 1, EVERY);
         d.truncate(d.len() - 6);
         assert!(parse(&d).is_none());
     }
@@ -251,8 +327,22 @@ mod tests {
     fn live_query() {
         assert!(available());
         let f = query(&under("C:\\Windows\\System32", "notepad.exe"), 50, Duration::from_secs(5)).unwrap();
-        assert!(f.hits.iter().any(|h| h.path.eq_ignore_ascii_case("C:\\Windows\\System32\\notepad.exe") && !h.folder));
+        let n = f.hits.iter().find(|h| h.path.eq_ignore_ascii_case("C:\\Windows\\System32\\notepad.exe")).unwrap();
+        assert!(!n.folder);
+        assert_eq!(n.size, Some(std::fs::metadata(&n.path).unwrap().len()));
         assert!(f.hits.iter().all(|h| h.path.to_lowercase().starts_with("c:\\windows\\system32\\")));
+    }
+
+    /// How long a big search takes; prints what Everything knows of a few.
+    #[test]
+    #[ignore]
+    fn live_big() {
+        let t = Instant::now();
+        let f = query(&under("C:\\Windows", "*"), ALL, Duration::from_secs(60)).unwrap();
+        println!("{} of {} in {:?}", f.hits.len(), f.total, t.elapsed());
+        for h in f.hits.iter().step_by(f.hits.len() / 5 + 1) {
+            println!("{h:?}");
+        }
     }
 
     #[test]

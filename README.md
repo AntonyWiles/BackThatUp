@@ -693,9 +693,14 @@ reads everything again.
 matches anywhere under the open folder, however deep, as you type, and
 lists them with a *Full path* column. Everything's search syntax works
 (`*.jpg`, `ext:`, `size:`, `dm:`, `|` and so on). The drive button in the
-box switches to searching every drive and back. The results are checked
-again every few seconds, so new, changed and deleted items show; the first
-1,000 are listed and the status bar says how many Everything found. Without
+box switches to searching every drive and back. Every result is listed
+(hundreds of thousands come up in under a second), and they are checked
+again every few seconds (less often for very big searches), so new,
+changed and deleted items show. Sizes, dates and whether an item is hidden
+come from Everything's index: whichever of size, date modified, date
+created and attributes it is set to index (Everything's Options, Indexes)
+are shown, the rest are left blank, and hidden items show unless
+attributes are indexed. Without
 Everything (or in a tag's list, or a network folder when not searching
 every drive) the box filters the open folder by name.
 

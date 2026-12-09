@@ -203,6 +203,53 @@ fn read_tagged(paths: &[String]) -> Vec<Entry> {
 
 /// Explorer's order for names: digits compare as numbers, case is ignored.
 pub fn natural(a: &str, b: &str) -> Cmp {
+    if a.is_ascii() && b.is_ascii() {
+        natural_ascii(a.as_bytes(), b.as_bytes())
+    } else {
+        natural_chars(a, b)
+    }
+}
+
+/// `natural` for ASCII names, the same order without allocating: sorting
+/// a search's few hundred thousand results spends most of its time here.
+fn natural_ascii(a: &[u8], b: &[u8]) -> Cmp {
+    let (mut i, mut j) = (0, 0);
+    loop {
+        match (a.get(i), b.get(j)) {
+            (None, None) => return Cmp::Equal,
+            (None, _) => return Cmp::Less,
+            (_, None) => return Cmp::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let run = |s: &[u8], mut k: usize| {
+                    while s.get(k).is_some_and(|&c| c == b'0') {
+                        k += 1;
+                    }
+                    let from = k;
+                    while s.get(k).is_some_and(u8::is_ascii_digit) {
+                        k += 1;
+                    }
+                    (from, k)
+                };
+                let ((n0, n1), (m0, m1)) = (run(a, i), run(b, j));
+                let o = (n1 - n0).cmp(&(m1 - m0)).then_with(|| a[n0..n1].cmp(&b[m0..m1]));
+                if o != Cmp::Equal {
+                    return o;
+                }
+                (i, j) = (n1, m1);
+            }
+            (Some(c), Some(d)) => {
+                let o = c.to_ascii_lowercase().cmp(&d.to_ascii_lowercase());
+                if o != Cmp::Equal {
+                    return o;
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+}
+
+fn natural_chars(a: &str, b: &str) -> Cmp {
     let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
     loop {
         match (x.peek().copied(), y.peek().copied()) {
@@ -308,17 +355,19 @@ pub struct View {
     find_at: Option<Instant>,
     finding: Option<Receiver<(u64, Option<Found>)>>,
     find_gen: u64,
+    /// How long the list last took to sort.
+    sort_took: Duration,
 }
 
 /// Everything's answer to a search, as entries.
 struct Found {
     entries: Vec<Entry>,
-    /// How many Everything found in all (`entries` holds the first ones).
-    total: u32,
+    /// Sums up the results, so asking again and getting the same answer
+    /// leaves the list (and its sort) alone.
+    print: u64,
+    /// How long asking and reading the answer took.
+    took: Duration,
 }
-
-/// Results listed at most; Everything says how many more there are.
-const FIND_MAX: u32 = 1000;
 
 /// Everything is running with its index loaded. Asked again every few
 /// seconds, so starting or closing it is noticed.
@@ -336,34 +385,40 @@ pub fn everything_on() -> bool {
     }
 }
 
-/// Ask Everything for `search` and read what it found off the disk.
-/// `None` if Everything couldn't answer.
+/// FILETIME to Unix seconds.
+fn unix(ft: u64) -> u64 {
+    (ft / 10_000_000).saturating_sub(11_644_473_600)
+}
+
+/// Ask Everything for `search`: every result, with the size, dates and
+/// attributes it has indexed (those it hasn't stay blank; reading them off
+/// the disk would take minutes for a big search). `None` if Everything
+/// couldn't answer.
 fn find(search: &str) -> Option<Found> {
-    let f = btu_shell::everything::query(search, FIND_MAX, Duration::from_secs(10))?;
+    use std::hash::{Hash, Hasher};
+    let t = Instant::now();
+    let f = btu_shell::everything::query(search, btu_shell::everything::ALL, Duration::from_secs(60))?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
     let entries = f
         .hits
         .into_iter()
-        .map(|h| {
-            let name = Path::new(&h.path).file_name().map_or_else(|| h.path.clone(), |n| n.to_string_lossy().into_owned());
-            match std::fs::metadata(btu_shell::disk_path(&h.path)) {
-                Ok(md) => entry(h.path, name, &md),
-                // Gone since Everything saw it, or not ours to read: list it
-                // anyway, with what Everything knows.
-                Err(_) => Entry {
-                    key: h.path.to_lowercase(),
-                    lname: name.to_lowercase(),
-                    path: h.path,
-                    dir: h.folder,
-                    size: 0,
-                    modified: 0,
-                    created: 0,
-                    hidden: false,
-                    name,
-                },
+        .map(|x| {
+            (&x.path, x.folder, x.size, x.modified, x.created, x.attributes).hash(&mut h);
+            let name = Path::new(&x.path).file_name().map_or_else(|| x.path.clone(), |n| n.to_string_lossy().into_owned());
+            Entry {
+                key: x.path.to_lowercase(),
+                lname: name.to_lowercase(),
+                path: x.path,
+                dir: x.folder,
+                size: if x.folder { 0 } else { x.size.unwrap_or(0) },
+                modified: x.modified.map_or(0, unix),
+                created: x.created.map_or(0, unix),
+                hidden: x.attributes.is_some_and(|a| a & (ATTR_HIDDEN | ATTR_SYSTEM) != 0),
+                name,
             }
         })
         .collect();
-    Some(Found { entries, total: f.total })
+    Some(Found { entries, print: h.finish(), took: t.elapsed() })
 }
 
 impl Default for View {
@@ -403,6 +458,7 @@ impl Default for View {
             find_at: None,
             finding: None,
             find_gen: 0,
+            sort_took: Duration::ZERO,
         }
     }
 }
@@ -533,13 +589,27 @@ impl View {
                     self.finding = None;
                     if g == self.find_gen {
                         // Ask again in a while, so what is added, changed or
-                        // deleted meanwhile shows. If Everything didn't
-                        // answer, the folder is filtered instead.
-                        if r.is_some() {
-                            self.find_at = Some(Instant::now() + Duration::from_secs(3));
+                        // deleted meanwhile shows: every 3 s, or less often
+                        // for a search so big that asking and sorting take a
+                        // while. If Everything didn't answer, the folder is
+                        // filtered instead.
+                        if let Some(f) = &r {
+                            let wait = ((f.took + self.sort_took) * 10).max(Duration::from_secs(3));
+                            self.find_at = Some(Instant::now() + wait);
                         }
-                        self.found = r;
-                        self.shown = None;
+                        let same = matches!((&r, &self.found), (Some(a), Some(b)) if a.print == b.print);
+                        // The list not kept, the old one or the same again.
+                        let spare = if same {
+                            r
+                        } else {
+                            self.shown = None;
+                            std::mem::replace(&mut self.found, r)
+                        };
+                        // Freeing a few hundred thousand entries takes a
+                        // moment: not on this thread.
+                        if spare.as_ref().is_some_and(|o| o.entries.len() > 10_000) {
+                            std::thread::spawn(move || drop(spare));
+                        }
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(30)),
@@ -551,6 +621,11 @@ impl View {
     /// The items listed, in the order shown (once read and sorted).
     pub fn shown_paths(&self) -> Vec<String> {
         (0..self.order.len()).map(|i| self.row(i).path.clone()).collect()
+    }
+
+    /// How many items are listed.
+    pub fn shown_count(&self) -> usize {
+        self.order.len()
     }
 
     /// Whether this lists a tag's items rather than a folder.
@@ -659,6 +734,7 @@ impl View {
     }
 
     fn sort(&mut self, prefs: Prefs) {
+        let started = Instant::now();
         // Everything has already matched its results.
         let f = if self.found.is_some() { String::new() } else { self.filter.to_lowercase() };
         let e = self.list();
@@ -710,6 +786,7 @@ impl View {
             y.dir.cmp(&x.dir).then(if prefs.ascending { o } else { o.reverse() })
         });
         self.order = order;
+        self.sort_took = started.elapsed();
         self.shown = Some(prefs);
         self.shown_filter = self.filter.clone();
         self.shown_sizes = super::sizes::generation();
@@ -750,6 +827,10 @@ impl View {
 
     /// Paths of the selected items, in list order.
     pub fn selected(&self) -> Vec<String> {
+        // Asked every frame; a search can list hundreds of thousands.
+        if self.sel.is_empty() {
+            return Vec::new();
+        }
         (0..self.order.len())
             .map(|i| self.row(i))
             .filter(|e| self.sel.contains(&e.key))
@@ -758,6 +839,9 @@ impl View {
     }
 
     fn selected_entries(&self) -> Vec<&Entry> {
+        if self.sel.is_empty() {
+            return Vec::new();
+        }
         (0..self.order.len())
             .map(|i| self.row(i))
             .filter(|e| self.sel.contains(&e.key))
@@ -1391,7 +1475,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if !v.dir.is_empty() && !v.is_tag() {
         app.last_folder = v.dir.clone();
     }
-    v.poll(ctx, prefs);
+    // The saved view: the columns shown don't change the order, so showing
+    // Full path for a search mustn't sort it all again.
+    v.poll(ctx, saved);
     if let Some(d) = v.changed.take() {
         app.tree.refresh(&d, ctx);
     }
@@ -1640,11 +1726,9 @@ fn status_bar(v: &View, ui: &mut egui::Ui, salt: (usize, usize)) -> egui::Rect {
                         text.push_str(&format!("  {}", human_bytes(files.iter().map(|e| e.size).sum())));
                     }
                 }
-                if let Some(f) = &v.found {
-                    let found = f.total as usize;
-                    let more = if found > f.entries.len() { format!(", showing the first {}", f.entries.len()) } else { String::new() };
+                if v.found.is_some() {
                     let place = if v.everywhere { "on every drive".to_string() } else { format!("under {}", v.title()) };
-                    text.push_str(&format!("   |   Everything found {} {place}{more}", count(found, "item")));
+                    text.push_str(&format!("   |   Found by Everything {place}"));
                 }
                 ui.label(RichText::new(text).size(12.0).color(MUTED()));
                 if v.loading.is_some() || v.finding.is_some() {
@@ -2468,6 +2552,25 @@ mod tests {
         v.sort_by(|a, b| natural(a, b));
         assert_eq!(v, ["a", "B", "file1.txt", "File2.txt", "file10.txt"]);
         assert_eq!(natural("x02", "x2"), Cmp::Equal);
+    }
+
+    /// The quick ASCII order is the same as the general one.
+    #[test]
+    fn ascii_order_matches() {
+        let parts = ["", "a", "B", "0", "00", "007", "7", "10", "9", "_", " ", ".", "Z9", "z09x", "file", "File"];
+        let mut names = Vec::new();
+        for a in parts {
+            for b in parts {
+                for c in ["", "1", "x"] {
+                    names.push(format!("{a}{b}{c}"));
+                }
+            }
+        }
+        for x in &names {
+            for y in &names {
+                assert_eq!(natural_ascii(x.as_bytes(), y.as_bytes()), natural_chars(x, y), "{x:?} {y:?}");
+            }
+        }
     }
 
     #[test]

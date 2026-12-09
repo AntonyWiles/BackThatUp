@@ -430,8 +430,12 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             v.everywhere = everywhere;
             Ok(json!({ "everything": super::explorer::everything_on() }))
         }
+        // `count=true`: just how many (a search can list hundreds of thousands).
         "files_items" => {
             let v = &app.pane().ex;
+            if body.get("count").is_some_and(|c| c.as_bool() == Some(true)) {
+                return Ok(json!({ "everything": v.found_by_everything(), "count": v.shown_count() }));
+            }
             Ok(json!({ "everything": v.found_by_everything(), "items": v.shown_paths() }))
         }
         "reload" => {

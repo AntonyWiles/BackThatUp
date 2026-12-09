@@ -1516,6 +1516,38 @@ fn search_box_uses_everything_under_the_folder() {
     settle(false, &[s(&data.join("a").join("b"))]);
 }
 
+/// A search with hundreds of thousands of results lists them all and the
+/// window keeps answering. Needs Everything: `--ignored big_search`.
+#[test]
+#[ignore]
+fn big_search_lists_everything_and_stays_responsive() {
+    let w = Win::open("bigsearch");
+    w.ok("files_open", json!({ "path": "C:\\Windows" }));
+    let t = Instant::now();
+    w.ok("files_search", json!({ "text": "*" }));
+    let mut n = 0;
+    while t.elapsed() < Duration::from_secs(60) {
+        n = w.ok("files_items", json!({ "count": true }))["count"].as_u64().unwrap();
+        if n > 100_000 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    println!("{n} listed after {:?}", t.elapsed());
+    assert!(n > 100_000);
+    // Each call waits for a frame: time a few over two refreshes.
+    let mut worst = Duration::ZERO;
+    let end = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < end {
+        let c = Instant::now();
+        w.ok("files_items", json!({ "count": true }));
+        worst = worst.max(c.elapsed());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("slowest answer {worst:?}");
+    assert!(worst < Duration::from_secs(1), "{worst:?}");
+}
+
 #[test]
 fn files_and_folders_are_tagged_listed_by_tag_and_kept() {
     let w = Win::open("tags");
