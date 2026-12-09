@@ -346,6 +346,13 @@ pub struct ExplorerPrefs {
     pub compact: bool,
     /// Sidebar folders expand on a double click instead of a single one.
     pub tree_double_click: bool,
+    /// Click a selected item again (not a double click) to rename it.
+    pub rename_click: bool,
+    /// How long that second click waits before the name opens for
+    /// editing, in milliseconds (a double click in that time opens instead).
+    pub rename_delay: u16,
+    /// A strip of drive buttons above each folder pane.
+    pub drive_strip: bool,
     /// Column widths: Name (0 fills the space left), Date modified, Type, Size.
     pub col_w: [u16; 4],
     /// Width of the Date created column.
@@ -399,6 +406,9 @@ impl Default for ExplorerPrefs {
             show_hidden: false,
             compact: false,
             tree_double_click: false,
+            rename_click: true,
+            rename_delay: 500,
+            drive_strip: true,
             col_w: ExplorerPrefs::COL_W,
             created_w: ExplorerPrefs::CREATED_W,
             extra_w: ExplorerPrefs::EXTRA_W,

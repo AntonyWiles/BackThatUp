@@ -1461,6 +1461,20 @@ pub(super) struct Row {
     pub dropped: Option<Vec<String>>,
     /// Where the status mark goes, when [`Deco::mark`].
     pub mark: Rect,
+    /// Where the name is drawn (to the row's right edge).
+    pub text: Rect,
+    /// The click landed on the name itself.
+    pub on_name: bool,
+}
+
+/// A sidebar tree folder being renamed: `at` is when its name box opens
+/// (a slow second click); `None` once it is open.
+pub(super) struct TreeRename {
+    root: String,
+    path: String,
+    text: String,
+    at: Option<std::time::Instant>,
+    started: bool,
 }
 
 /// One sidebar row, indented `depth` levels. `open` gives it a chevron;
@@ -1541,8 +1555,10 @@ pub(super) fn side_row(ui: &mut egui::Ui, app: &mut App, depth: usize, open: Opt
     if deco.dim {
         clip.hline(at.x..=at.x + gal.size().x.min(tr.width()), rect.center().y, Stroke::new(1.0, col));
     }
+    let name_w = gal.size().x.min(tr.width());
+    let on_name = r.clicked() && r.interact_pointer_pos().is_some_and(|p| p.x >= tr.left() - 2.0 && p.x <= tr.left() + name_w + 4.0);
     clip.galley(at, gal, col);
-    Row { r, toggled, dropped, mark }
+    Row { r, toggled, dropped, mark, text: tr, on_name }
 }
 
 /// `pin`: offer Unpin (`Some(true)`, it is pinned) or Pin to sidebar
@@ -1610,6 +1626,10 @@ pub(super) trait Folders {
     fn drop(&self) -> bool {
         false
     }
+    /// Its folders below the roots are renamed by a slow second click.
+    fn renames(&self) -> bool {
+        false
+    }
     /// After it is drawn (and opened or closed): open the folder, menus,
     /// marks.
     fn row(&mut self, app: &mut App, ui: &mut egui::Ui, depth: usize, path: &str, sel: bool, row: Row);
@@ -1656,10 +1676,13 @@ pub(super) fn folder_tree(ui: &mut egui::Ui, app: &mut App, ctx: &egui::Context,
     if sel && f.tree(app).take_scroll() && !ui.clip_rect().contains_rect(row.r.rect) {
         row.r.scroll_to_me(Some(egui::Align::Center));
     }
+    // A click on the name of the folder already picked renames it (after
+    // a pause) instead of opening or closing it.
+    let renaming = f.renames() && depth > 0 && sel && row.on_name && app.settings.explorer.rename_click;
     let expand = if app.settings.explorer.tree_double_click {
         row.r.double_clicked()
     } else {
-        row.r.clicked() && (sel || !open)
+        row.r.clicked() && (sel || !open) && !renaming
     };
     if row.toggled || (expand && arrow.is_some()) {
         f.tree(app).toggle(&root, path, ctx);
@@ -1754,6 +1777,10 @@ impl Folders for Places<'_> {
         true
     }
 
+    fn renames(&self) -> bool {
+        true
+    }
+
     /// A pin shows its drive letter on its icon.
     fn glyph<'p>(&self, depth: usize, path: &'p str) -> Glyph<'p> {
         if depth == 0 && self.pinned { Glyph::Pin(path) } else { Glyph::Shell(path) }
@@ -1761,6 +1788,9 @@ impl Folders for Places<'_> {
 
     fn row(&mut self, app: &mut App, ui: &mut egui::Ui, depth: usize, path: &str, sel: bool, row: Row) {
         let root = depth == 0;
+        if !root {
+            self.rename(app, ui, path, sel, &row);
+        }
         if root && self.pinned {
             self.dragging = row.r.dragged();
             self.dropped = row.r.drag_stopped();
@@ -1806,6 +1836,64 @@ impl Folders for Places<'_> {
                 app.tree_pick = Some(self.root.clone());
             }
             self.acts.push(a);
+        }
+    }
+}
+
+impl Places<'_> {
+    /// Renaming a folder in the tree: a slow second click on the name of
+    /// the folder shown starts it; its box opens over the name.
+    fn rename(&mut self, app: &mut App, ui: &mut egui::Ui, path: &str, sel: bool, row: &Row) {
+        let mine = |t: &TreeRename| t.path == path && t.root == self.root;
+        let m = ui.input(|i| i.modifiers);
+        if row.r.clicked() {
+            let again = sel && row.on_name && m.is_none() && app.settings.explorer.rename_click && !row.r.double_clicked() && !row.r.triple_clicked();
+            if again {
+                let delay = std::time::Duration::from_millis(app.settings.explorer.rename_delay.into());
+                let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                app.tree_rename = Some(TreeRename { root: self.root.clone(), path: path.to_string(), text: name, at: Some(std::time::Instant::now() + delay), started: false });
+            } else if app.tree_rename.as_ref().is_some_and(|t| t.at.is_some()) {
+                app.tree_rename = None;
+            }
+        }
+        if (row.r.double_clicked() || row.r.secondary_clicked() || row.r.drag_started()) && app.tree_rename.as_ref().is_some_and(|t| mine(t) && t.at.is_some()) {
+            app.tree_rename = None;
+        }
+        let Some(t) = app.tree_rename.as_mut().filter(|t| mine(t)) else { return };
+        if let Some(at) = t.at {
+            let now = std::time::Instant::now();
+            if !sel {
+                app.tree_rename = None;
+            } else if now < at {
+                ui.ctx().request_repaint_after(at - now);
+            } else {
+                t.at = None;
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        let id = egui::Id::unique(("tree_rename", &self.root, path));
+        let at = Rect::from_min_max(row.text.left_top() - vec2(4.0, 0.0), row.text.right_bottom()).shrink2(vec2(0.0, 2.0));
+        let resp = ui.put(at, egui::TextEdit::singleline(&mut t.text).id(id).margin(vec2(4.0, 1.0)));
+        if !t.started {
+            t.started = true;
+            resp.request_focus();
+            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+                let n = t.text.chars().count();
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+                st.store(ui.ctx(), id);
+            }
+        } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+            app.tree_rename = None;
+        } else if resp.lost_focus() {
+            let text = t.text.trim().to_string();
+            let old = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            app.tree_rename = None;
+            // The Enter that ended it mustn't also open what the list has selected.
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+            if !text.is_empty() && text != old {
+                self.acts.push(explorer::Act::Rename(path.to_string(), text));
+            }
         }
     }
 }

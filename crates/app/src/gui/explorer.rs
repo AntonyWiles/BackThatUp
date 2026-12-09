@@ -324,6 +324,9 @@ pub struct View {
     /// The folder sizes the order was sorted with.
     shown_sizes: u64,
     rename: Option<Rename>,
+    /// A selected item clicked again: rename it at this time, unless a
+    /// double click, another click or a drag comes first.
+    rename_at: Option<(String, Instant)>,
     scroll_to_focus: bool,
     /// The list's scroll position last frame.
     scroll_y: f32,
@@ -440,6 +443,7 @@ impl Default for View {
             shown_filter: String::new(),
             shown_sizes: 0,
             rename: None,
+            rename_at: None,
             scroll_to_focus: false,
             scroll_y: 0.0,
             list_rect: Rect::NOTHING,
@@ -488,6 +492,7 @@ impl View {
         self.focus = None;
         self.anchor = None;
         self.rename = None;
+        self.rename_at = None;
         self.filter.clear();
         self.found = None;
         self.find_key.clear();
@@ -897,6 +902,7 @@ impl View {
         self.sel = base.clone();
         self.marquee = Some(Marquee { start, base });
         self.rename = None;
+        self.rename_at = None;
     }
 
     /// The rectangle now spans rows-space y from its start to `y`: select
@@ -966,6 +972,22 @@ impl View {
         let start = self.focus_index().map_or(0, |i| if want.chars().count() == 1 { i + 1 } else { i });
         if let Some(i) = (0..n).map(|k| (start + k) % n).find(|&i| self.row(i).lname.starts_with(&want)) {
             self.set_focus(i, false, false);
+        }
+    }
+
+    /// The slow second click's rename, once its time has come (and the
+    /// item is still the only one selected).
+    fn slow_rename(&mut self, ctx: &egui::Context) {
+        let Some((key, at)) = &self.rename_at else { return };
+        let now = Instant::now();
+        if now < *at {
+            ctx.request_repaint_after(*at - now);
+            return;
+        }
+        let still = self.sel.len() == 1 && self.sel.contains(key) && self.focus.as_ref() == Some(key);
+        self.rename_at = None;
+        if still && self.rename.is_none() && self.marquee.is_none() {
+            self.start_rename();
         }
     }
 
@@ -1208,6 +1230,20 @@ pub fn poll_ops(app: &mut App) {
         }
         match d.result {
             Ok(Outcome::Done) => {
+                // A folder renamed while open (from the sidebar tree): its
+                // panes go on showing it under its new name.
+                for e in d.hist.iter().filter(|e| e.dir && e.kind == HistKind::Renamed) {
+                    let Some(to) = &e.to else { continue };
+                    let from = e.path.trim_end_matches('\\').to_lowercase();
+                    for p in app.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
+                        let dir = p.ex.dir.trim_end_matches('\\').to_lowercase();
+                        if dir == from || dir.starts_with(&format!("{from}\\")) {
+                            let rest = p.ex.dir.trim_end_matches('\\').get(e.path.trim_end_matches('\\').len()..).unwrap_or("");
+                            let new = format!("{}{rest}", to.trim_end_matches('\\'));
+                            p.ex.navigate(&new);
+                        }
+                    }
+                }
                 tags::follow(&d.hist);
                 for e in d.hist {
                     app.record(e);
@@ -1483,6 +1519,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
     // The Enter or Esc that ends a rename mustn't also act on the list.
     let was_renaming = v.rename.is_some();
+    v.slow_rename(ctx);
     let mut acts = Vec::new();
     let mut new_prefs = prefs;
     // Files dropped from other programs land in the pane with the keyboard.
@@ -1491,6 +1528,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
     let nav = app.pane().can_nav();
     let own = app.settings.folders.contains_key(&crate::settings::folder_key(&v.dir));
+    if app.settings.explorer.drive_strip {
+        drive_strip(&v, app, ui, &mut acts, salt);
+    }
     command_bar(&v, ui, &mut new_prefs, &mut acts, salt, nav, own);
     let bar = status_bar(&v, ui, salt);
     // Messages go at the right end of the right-most bar.
@@ -1533,8 +1573,12 @@ fn keys(v: &mut View, app: &mut App, ctx: &egui::Context, acts: &mut Vec<Act>) {
     let across = v.cols.max(1) as isize;
     let n = v.order.len();
     let fi = v.focus_index();
+    // Ctrl+Shift+C copies the selected items' paths (the folder's when
+    // nothing is selected). egui may send it as Copy, as a key, or both.
+    let mut copy_path = false;
     for e in events {
         match e {
+            egui::Event::Copy if m.shift && m.command => copy_path = true,
             egui::Event::Copy => acts.push(Act::Clip(v.selected(), false)),
             // egui turns Shift+Del into Cut (and sends no Delete key): delete
             // for good instead, as Explorer does.
@@ -1572,6 +1616,7 @@ fn keys(v: &mut View, app: &mut App, ctx: &egui::Context, acts: &mut Vec<Act>) {
                     Key::F5 => acts.push(Act::Refresh),
                     Key::Delete => acts.push(delete_act(v, app, !m.shift)),
                     Key::A if m.command => v.select_all(),
+                    Key::C if m.command && m.shift => copy_path = true,
                     Key::N if m.command && m.shift => acts.push(Act::NewFolder(v.dir.clone())),
                     Key::V if m.command => {} // handled via `paste_key` / Event::Paste
                     _ => {}
@@ -1586,6 +1631,10 @@ fn keys(v: &mut View, app: &mut App, ctx: &egui::Context, acts: &mut Vec<Act>) {
             _ => {}
         }
     }
+    if copy_path {
+        let s = v.selected();
+        acts.push(Act::CopyPath(if s.is_empty() { vec![v.dir.clone()] } else { s }));
+    }
     // Ctrl+V with only files on the clipboard gives egui no event.
     if paste_key && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) && btu_shell::clipboard::has_files() {
         acts.push(Act::Paste(v.dir.clone()));
@@ -1599,6 +1648,70 @@ fn delete_act(v: &View, app: &App, recycle: bool) -> Act {
         Some(t) if t.trim_end_matches('\\').eq_ignore_ascii_case(v.dir.trim_end_matches('\\')) => Act::Delete(vec![t.clone()], recycle),
         _ => Act::Delete(v.selected(), recycle),
     }
+}
+
+/// A row of drive buttons (icon and letter) above the pane: click to open
+/// the drive here, middle-click for a new tab.
+fn drive_strip(v: &View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, salt: (usize, usize)) {
+    let here = drive_letter(&v.dir);
+    let drives: Vec<(char, String, String)> = app
+        .drives
+        .iter()
+        .filter(|d| d.total.is_some())
+        .filter_map(|d| {
+            let l = drive_letter(&d.root)?;
+            let tip = match (d.free, d.total) {
+                (Some(f), Some(t)) => format!("{}\n{} free of {}", folder_title(&d.root), human_bytes(f), human_bytes(t)),
+                _ => folder_title(&d.root),
+            };
+            Some((l, d.root.clone(), tip))
+        })
+        .collect();
+    if drives.is_empty() {
+        return;
+    }
+    egui::Panel::top(("ex_drives", salt))
+        .frame(egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 10, top: 4, bottom: 0 }))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (l, root, tip) in drives {
+                    let on = here == Some(l);
+                    let (rect, r) = ui.allocate_exact_size(vec2(40.0, 24.0), Sense::click());
+                    let p = ui.painter();
+                    if on {
+                        p.rect_filled(rect, 5, ACCENT_BG());
+                    } else if r.hovered() {
+                        p.rect_filled(rect, 5, HOVER());
+                    }
+                    let ir = Rect::from_center_size(rect.left_center() + vec2(13.0, 0.0), vec2(16.0, 16.0));
+                    app.icons.paint(ui.painter(), ir, &root, true, true);
+                    ui.painter().text(
+                        rect.left_center() + vec2(25.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        l.to_string(),
+                        egui::FontId::new(12.5, style::semibold()),
+                        if on { style::ON_TINT() } else { TEXT() },
+                    );
+                    let r = r.on_hover_text(tip);
+                    if r.clicked() {
+                        acts.push(Act::Open(vec![root.clone()]));
+                    }
+                    if r.middle_clicked() {
+                        acts.push(Act::NewTab(root.clone()));
+                    }
+                    let mut menu = Vec::new();
+                    r.context_menu(|ui| {
+                        menu_item(ui, &mut menu, icon::ADD, "Open in new tab", Act::NewTab(root.clone()));
+                        menu_item(ui, &mut menu, icon::NEW_WINDOW, "Open in new window", Act::NewWindow(root.clone()));
+                        menu_item(ui, &mut menu, icon::SPLIT, "Open in other pane", Act::OtherPane(root.clone()));
+                        ui.separator();
+                        menu_item(ui, &mut menu, icon::INFO, "Properties", Act::Properties(root.clone()));
+                    });
+                    acts.extend(menu);
+                }
+            });
+        });
 }
 
 fn bar_button(ui: &mut egui::Ui, enabled: bool, ic: &str, text: &str, hover: &str) -> egui::Response {
@@ -1950,7 +2063,17 @@ fn rename_box(v: &mut View, ui: &mut egui::Ui, at: Rect, e: &Entry, acts: &mut V
 fn item_events(v: &mut View, app: &App, ui: &egui::Ui, r: &egui::Response, rect: Rect, i: usize, e: &Entry, acts: &mut Vec<Act>) {
     let selected = v.sel.contains(&e.key);
     if r.clicked() {
-        v.click(i, ui.input(|inp| inp.modifiers));
+        let m = ui.input(|inp| inp.modifiers);
+        // Clicked again while it was the only item selected: rename it
+        // after a pause, as Explorer does (a double click opens instead).
+        let again = selected && v.sel.len() == 1 && v.focus.as_deref() == Some(e.key.as_str()) && m.is_none();
+        v.click(i, m);
+        let prefs = app.settings.explorer;
+        v.rename_at = (again && prefs.rename_click && v.rename.is_none())
+            .then(|| (e.key.clone(), Instant::now() + Duration::from_millis(prefs.rename_delay.into())));
+    }
+    if r.double_clicked() || r.triple_clicked() || r.drag_started() || r.secondary_clicked() {
+        v.rename_at = None;
     }
     if r.drag_started() && !selected && v.marquee.is_none() {
         v.set_focus(i, false, false);
@@ -2641,6 +2764,36 @@ mod tests {
         v.marquee_start(egui::pos2(500.0, 90.0), egui::Modifiers::COMMAND);
         v.marquee_to(85.0, 20.0);
         assert_eq!(v.selected().len(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_slow_second_click_renames_only_what_is_still_selected() {
+        let dir = std::env::temp_dir().join(format!("btu-ex-slow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["a.txt", "b.txt"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut v = View::at(&dir.to_string_lossy());
+        v.entries = read(&v.dir).unwrap();
+        v.sort(Prefs::default());
+        v.set_focus(0, false, false);
+        let key = v.row(0).key.clone();
+        // Not yet due: nothing happens.
+        v.rename_at = Some((key.clone(), Instant::now() + Duration::from_secs(60)));
+        v.slow_rename(&ctx);
+        assert!(v.rename.is_none() && v.rename_at.is_some());
+        // Due, but another item was picked since: dropped.
+        v.rename_at = Some((key.clone(), Instant::now()));
+        v.set_focus(1, false, false);
+        v.slow_rename(&ctx);
+        assert!(v.rename.is_none() && v.rename_at.is_none());
+        // Due and still the only one selected: its name opens for editing.
+        v.set_focus(0, false, false);
+        v.rename_at = Some((key, Instant::now()));
+        v.slow_rename(&ctx);
+        assert_eq!(v.rename.as_ref().map(|r| r.text.as_str()), Some("a.txt"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

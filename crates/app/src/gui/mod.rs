@@ -389,6 +389,9 @@ pub struct App {
     /// then delete while it is the folder shown. Cleared by a click outside
     /// the sidebar; `None` for a pinned folder or drive itself.
     tree_del: Option<String>,
+    /// A sidebar tree folder being renamed, or about to be (a slow second
+    /// click on it).
+    tree_rename: Option<chrome::TreeRename>,
     /// When the open tabs were last saved (at most once a second).
     session_saved: Instant,
     /// `btu open` requests from other copies of the program (None: Home).
@@ -505,6 +508,7 @@ impl App {
             tree_at: String::new(),
             tree_pick: None,
             tree_del: None,
+            tree_rename: None,
             session_saved: Instant::now(),
             opens: None,
             extra,

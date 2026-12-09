@@ -313,6 +313,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut share_act: Option<(ShareRow, bool)> = None;
     let mut compact = app.settings.explorer.compact;
     let mut double = app.settings.explorer.tree_double_click;
+    let mut rename_click = app.settings.explorer.rename_click;
+    let mut rename_delay = app.settings.explorer.rename_delay;
+    let mut drive_strip = app.settings.explorer.drive_strip;
     let mut light = app.settings.light;
     let mut tab_drive = app.settings.tab_drive;
     let mut colors = app.settings.drive_colors.clone();
@@ -363,6 +366,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         ui.label(RichText::new("Compact spaces files and the sidebar like File Explorer").color(MUTED()));
                     });
                     style::switch_row(ui, &mut tab_drive, icon::DRIVE, "Show the drive in tab names");
+                    style::switch_row(ui, &mut drive_strip, icon::DRIVE, "Show drive buttons above each folder pane");
+                    style::switch_row(ui, &mut rename_click, icon::RENAME, "Click a selected item again to rename it");
+                    ui.add_enabled_ui(rename_click, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Rename delay");
+                            ui.add(egui::Slider::new(&mut rename_delay, 200..=2000).step_by(50.0).suffix(" ms"));
+                            ui.label(RichText::new("How long after the second click the name opens for editing").color(MUTED()));
+                        });
+                    });
                     ui.horizontal(|ui| {
                         ui.label("Expand folders");
                         egui::ComboBox::from_id_salt("view_expand")
@@ -702,9 +714,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         app.settings.drive_colors = colors;
         app.save_settings();
     }
-    if compact != app.settings.explorer.compact || double != app.settings.explorer.tree_double_click {
+    let ex = app.settings.explorer;
+    if compact != ex.compact || double != ex.tree_double_click || rename_click != ex.rename_click || rename_delay != ex.rename_delay || drive_strip != ex.drive_strip {
         app.settings.explorer.compact = compact;
         app.settings.explorer.tree_double_click = double;
+        app.settings.explorer.rename_click = rename_click;
+        app.settings.explorer.rename_delay = rename_delay;
+        app.settings.explorer.drive_strip = drive_strip;
         app.save_settings();
     }
     match view_act {
