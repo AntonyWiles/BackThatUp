@@ -607,6 +607,7 @@ impl View {
     /// and look up the sizes of files still being written.
     pub fn refresh(&mut self) {
         self.watch_tried = false;
+        super::sizes::ask_everything_again(&self.dir);
         self.reload();
     }
 
@@ -845,8 +846,14 @@ impl View {
         use crate::settings::Live;
         use btu_shell::watch::{self, Change};
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        // Folder sizes from Everything, when it keeps them: then BTU needn't
+        // follow changes under the folder itself.
+        let size_shown = (prefs.cols & cols::SIZE != 0 && prefs.mode == ViewMode::Details) || prefs.sort == Col::Size;
+        if size_shown && !self.is_tag() && self.found.is_none() && !self.dir.is_empty() && everything_on() {
+            super::sizes::want_everything(&self.dir, prefs.live_folder_sizes.now(focused));
+        }
         // What to watch.
-        let sizes = prefs.live_folder_sizes != Live::Off && super::sizes::covers(&self.dir);
+        let sizes = prefs.live_folder_sizes != Live::Off && super::sizes::covers(&self.dir) && !super::sizes::everything_serves(&self.dir);
         let mut filter = 0;
         if prefs.live_list != Live::Off || sizes {
             filter |= watch::NAMES;
@@ -1003,12 +1010,12 @@ impl View {
                 .map(|x| x.to_string_lossy().to_lowercase())
                 .unwrap_or_default()
         };
-        // A folder's size once it has been scanned.
+        // A folder's size, from Everything or once it has been scanned.
         let sized: std::collections::HashMap<usize, u64> = if prefs.sort == Col::Size {
             order
                 .iter()
                 .filter(|&&i| e[i].dir)
-                .filter_map(|&i| super::sizes::get(&e[i].path).map(|s| (i, s.bytes)))
+                .filter_map(|&i| super::sizes::bytes(&e[i].path).map(|b| (i, b)))
                 .collect()
         } else {
             Default::default()
@@ -2546,10 +2553,11 @@ fn details(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, 
                     Column::Created => cell(x, short_date(e.created), false, w, MUTED()),
                     Column::Type => cell(x, type_name.clone(), false, w, MUTED()),
                     Column::Size if !e.dir => cell(x, explorer_size(e.size), true, w, MUTED()),
-                    // A scanned folder: its total, coloured by how big it is.
+                    // A folder's total (from Everything, or scanned), coloured
+                    // by how big it is.
                     Column::Size => {
-                        if let Some(s) = super::sizes::get(&e.path) {
-                            cell(x, explorer_size(s.bytes), true, w, super::sizes::color(s.bytes));
+                        if let Some(b) = super::sizes::bytes(&e.path) {
+                            cell(x, explorer_size(b), true, w, super::sizes::color(b));
                         }
                     }
                     Column::Tags => tags::paint_pills(p, Rect::from_min_size(egui::pos2(x, rect.top()), vec2(w, row_h)), &item_tags),

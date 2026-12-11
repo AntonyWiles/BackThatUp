@@ -274,9 +274,9 @@ impl Default for Details {
     }
 }
 
-/// A file's size, a folder's once it has been scanned.
+/// A file's size, a folder's from Everything or once it has been scanned.
 fn shown_size(e: &Entry) -> Option<u64> {
-    if e.dir { super::sizes::get(&e.full).map(|s| s.bytes) } else { Some(e.size) }
+    if e.dir { super::sizes::bytes(&e.full) } else { Some(e.size) }
 }
 
 /// Folders first, then by the chosen column.
@@ -754,6 +754,8 @@ fn properties(ui: &mut egui::Ui, e: &Entry, s: Status) {
                 row("Size", format!("{} ({} bytes)", human_bytes(e.size), group(e.size)));
             } else if let Some(s) = super::sizes::get(&e.full) {
                 row("Size", super::sizes::describe(&s));
+            } else if let Some(b) = super::sizes::bytes(&e.full) {
+                row("Size", format!("{} ({} bytes)", human_bytes(b), group(b)));
             }
             row("Created", btu_core::time::date(e.created));
             row("Modified", btu_core::time::date(e.modified));

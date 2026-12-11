@@ -34,6 +34,9 @@ const REQUEST_ATTRIBUTES: u32 = 0x100;
 /// the properties, for what we would ask for.
 const IS_FILE_INFO_INDEXED: usize = 411;
 const INDEXED: [(isize, u32); 4] = [(1, REQUEST_SIZE), (3, REQUEST_DATE_CREATED), (4, REQUEST_DATE_MODIFIED), (6, REQUEST_ATTRIBUTES)];
+/// `IS_FILE_INFO_INDEXED`'s number for folder sizes (Options, Indexes,
+/// Index folder size).
+const FOLDER_SIZE: isize = 2;
 /// No limit on the number of results.
 pub const ALL: u32 = u32::MAX;
 const SORT_NAME_ASCENDING: u32 = 1;
@@ -82,6 +85,22 @@ fn ask(w: HWND, what: usize, arg: isize) -> bool {
 pub fn available() -> bool {
     let w = everything_window();
     !w.is_null() && ask(w, IS_DB_LOADED, 0)
+}
+
+/// Everything is running, its index loaded, and it keeps folder sizes.
+pub fn folder_sizes_indexed() -> bool {
+    let w = everything_window();
+    !w.is_null() && ask(w, IS_DB_LOADED, 0) && ask(w, IS_FILE_INFO_INDEXED, FOLDER_SIZE)
+}
+
+/// The folders directly in `dir` and their sizes, from Everything's index
+/// (`None` if it didn't answer). Only meaningful when
+/// [`folder_sizes_indexed`]; a folder on a drive it doesn't index has no
+/// results.
+pub fn folder_sizes(dir: &str, timeout: Duration) -> Option<Vec<(String, u64)>> {
+    let search = format!("folder: parent:\"{}\"", dir.trim_end_matches('\\'));
+    let f = query_for(&search, ALL, timeout, REQUEST_FULL_PATH_AND_NAME | REQUEST_SIZE)?;
+    Some(f.hits.into_iter().filter(|h| h.folder).filter_map(|h| Some((h.path, h.size?))).collect())
 }
 
 /// What to ask for with each result: the full path, and those of size,
@@ -199,6 +218,15 @@ pub fn query(search: &str, max: u32, timeout: Duration) -> Option<Found> {
     if target.is_null() {
         return None;
     }
+    query_for(search, max, timeout, request(target))
+}
+
+/// `query`, asking for `req` with each result.
+fn query_for(search: &str, max: u32, timeout: Duration, req_flags: u32) -> Option<Found> {
+    let target = everything_window();
+    if target.is_null() {
+        return None;
+    }
     let class = reply_class();
     // SAFETY: a message-only window of our registered class, no title.
     let me = unsafe {
@@ -215,7 +243,7 @@ pub fn query(search: &str, max: u32, timeout: Duration) -> Option<Found> {
 
     // EVERYTHING_IPC_QUERY2: seven DWORDs, then the search, null-terminated.
     let mut req: Vec<u8> = Vec::new();
-    for v in [me as usize as u32, REPLY_TAG, 0, 0, max, request(target), SORT_NAME_ASCENDING] {
+    for v in [me as usize as u32, REPLY_TAG, 0, 0, max, req_flags, SORT_NAME_ASCENDING] {
         req.extend_from_slice(&v.to_le_bytes());
     }
     for c in wide(search) {
@@ -331,6 +359,29 @@ mod tests {
         assert!(!n.folder);
         assert_eq!(n.size, Some(std::fs::metadata(&n.path).unwrap().len()));
         assert!(f.hits.iter().all(|h| h.path.to_lowercase().starts_with("c:\\windows\\system32\\")));
+    }
+
+    /// Needs Everything running (sizes are checked only if it indexes
+    /// folder sizes): `cargo test -p btu-shell -- --ignored live_folder`.
+    #[test]
+    #[ignore]
+    fn live_folder_sizes() {
+        let indexed = folder_sizes_indexed();
+        for dir in ["C:\\Windows", "C:\\"] {
+            let t = Instant::now();
+            let search = format!("folder: parent:\"{}\"", dir.trim_end_matches('\\'));
+            let f = query_for(&search, ALL, Duration::from_secs(5), REQUEST_FULL_PATH_AND_NAME).unwrap();
+            println!("{dir}: {} folders in {:?}", f.hits.len(), t.elapsed());
+            let want = dir.trim_end_matches('\\').to_lowercase();
+            assert!(f.hits.iter().any(|h| h.path.eq_ignore_ascii_case("C:\\Windows\\System32") || h.path.eq_ignore_ascii_case("C:\\Windows")));
+            assert!(f.hits.iter().all(|h| h.folder && std::path::Path::new(&h.path).parent().is_some_and(|x| x.to_string_lossy().trim_end_matches('\\').to_lowercase() == want)));
+            if indexed {
+                let sized = folder_sizes(dir, Duration::from_secs(5)).unwrap();
+                assert_eq!(sized.len(), f.hits.len());
+                println!("  e.g. {:?}", sized.first());
+            }
+        }
+        println!("folder sizes indexed: {indexed}");
     }
 
     /// How long a big search takes; prints what Everything knows of a few.

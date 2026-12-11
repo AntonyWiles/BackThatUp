@@ -680,7 +680,11 @@ several folders at once, don't follow junctions or links, and don't count
 files that live only in the cloud. Sizes are kept in `sizes\` next to the
 job file, so they are there the next time the window opens, and each says
 when it was scanned. Big folders stand out: amber from 10 GiB, white from
-1 GiB.
+1 GiB. When [Everything](https://www.voidtools.com/) is running and keeps
+folder sizes (its Options, Indexes, *Index folder size*), the file
+explorer's Size column (and the files pane) take each folder's size from it
+instead, with no scan, on the drives it indexes; BTU's own scans are used
+for folders it has no size for.
 
 **Keeping up to date.** The open folders follow what other programs do:
 items added, deleted or renamed show at once, files being written (a
@@ -692,7 +696,10 @@ this costs nothing while nothing does; files on screen are also looked at
 every second and a half, since Windows says nothing while a file still open
 for writing grows. Each of the three can follow changes also in the
 background, only while BTU is in front (what changed meanwhile shows when it
-comes back), or only on F5 (Settings, View, *Keeping up to date*). F5 and
+comes back), or only on F5 (Settings, View, *Keeping up to date*). Where
+Everything gives the folder sizes, it is asked again every two seconds (the
+window redraws only when a size has changed) and BTU doesn't follow changes
+under the folder itself. F5 and
 the Refresh button work wherever the keyboard is (the search box too): they
 read the folders shown in the tab again, the sidebar's folders and the
 drives, and say so.

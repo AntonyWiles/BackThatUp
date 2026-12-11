@@ -455,6 +455,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ui.label(
                         RichText::new("While BTU is in front: what changed while it was behind other windows shows as soon as it comes back.").color(MUTED()),
                     );
+                    ui.add_space(4.0);
+                    let ev = if super::sizes::everything_indexed() {
+                        "Everything keeps folder sizes: the Size column shows its sizes on the drives it indexes (no scan needed, current within a couple of seconds), and BTU's own scans elsewhere."
+                    } else if super::explorer::everything_on() {
+                        "Everything is running but doesn't keep folder sizes. Turn on Index folder size in its Options, Indexes and the Size column shows every folder's size from it, with no scan."
+                    } else {
+                        "With Everything running and keeping folder sizes (its Options, Indexes, Index folder size), the Size column shows them from it, with no scan."
+                    };
+                    ui.label(RichText::new(ev).color(MUTED()));
                 });
                 ui.add_space(10.0);
                 style::card(ui, |ui| {

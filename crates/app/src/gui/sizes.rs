@@ -71,6 +71,26 @@ struct Store {
     /// Drives whose saved sizes are behind, and when they were last saved.
     unsaved: std::collections::HashSet<String>,
     saved_at: Option<Instant>,
+    /// Folder sizes from Everything's index, by key, for the folders in
+    /// the folders shown (see `want_everything`).
+    ev: HashMap<String, u64>,
+    /// The folders shown whose subfolders' sizes are asked of Everything.
+    ev_dirs: HashMap<String, EvDir>,
+    ev_worker: bool,
+}
+
+/// A folder whose subfolders' sizes are asked of Everything.
+struct EvDir {
+    path: String,
+    /// Last shown (it is dropped a few seconds after it isn't).
+    wanted: Instant,
+    /// Ask again every couple of seconds (else once, and on F5).
+    live: bool,
+    asked: Option<Instant>,
+    /// Ask now (F5).
+    force: bool,
+    /// Everything gave sizes for it last time.
+    served: bool,
 }
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| {
@@ -215,6 +235,116 @@ fn add_root(roots: &mut Vec<String>, r: &str) {
     roots.retain(|x| !inside(&key(x), &k));
     roots.push(norm(r));
     roots.sort_by_key(|x| key(x));
+}
+
+/// The size of the folder at `path` in bytes: Everything's, when it keeps
+/// folder sizes and the folder is in one shown, else as scanned.
+pub fn bytes(path: &str) -> Option<u64> {
+    let k = key(path);
+    let s = store();
+    s.ev.get(&k).copied().or_else(|| s.sizes.get(&k).map(|z| z.bytes))
+}
+
+/// Whether Everything is running and keeps folder sizes (asked every few
+/// seconds).
+pub fn everything_indexed() -> bool {
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match *last {
+        Some((at, on)) if at.elapsed() < Duration::from_secs(5) => on,
+        _ => {
+            let on = btu_shell::everything::folder_sizes_indexed();
+            *last = Some((Instant::now(), on));
+            on
+        }
+    }
+}
+
+/// `dir` is shown with its folders' sizes: have Everything asked for them
+/// (if it keeps folder sizes), again every couple of seconds while `live`.
+/// Call it every frame the folder is shown.
+pub fn want_everything(dir: &str, live: bool) {
+    let k = key(dir);
+    let mut s = store();
+    let d = s.ev_dirs.entry(k).or_insert_with(|| EvDir {
+        path: dir.to_string(),
+        wanted: Instant::now(),
+        live,
+        asked: None,
+        force: false,
+        served: false,
+    });
+    d.wanted = Instant::now();
+    d.live = live;
+    if !s.ev_worker {
+        s.ev_worker = true;
+        if std::thread::Builder::new().name("sizes-everything".into()).spawn(ev_work).is_err() {
+            s.ev_worker = false;
+        }
+    }
+}
+
+/// F5: ask Everything about `dir` again now.
+pub fn ask_everything_again(dir: &str) {
+    if let Some(d) = store().ev_dirs.get_mut(&key(dir)) {
+        d.force = true;
+    }
+}
+
+/// Whether Everything gives the sizes of the folders in `dir`, so BTU
+/// needn't follow changes there itself.
+pub fn everything_serves(dir: &str) -> bool {
+    store().ev_dirs.get(&key(dir)).is_some_and(|d| d.served)
+}
+
+/// Ask Everything for the sizes of the folders in those shown: at once,
+/// then every 2 s while live. The window is woken only when a size changed.
+fn ev_work() {
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        let due: Vec<(String, String)> = {
+            let mut s = store();
+            s.ev_dirs.retain(|_, d| d.wanted.elapsed() < Duration::from_secs(5));
+            if s.ev_dirs.is_empty() {
+                s.ev_worker = false;
+                return;
+            }
+            s.ev_dirs
+                .iter()
+                .filter(|(_, d)| d.force || d.asked.is_none_or(|t| d.live && t.elapsed() >= Duration::from_secs(2)))
+                .map(|(k, d)| (k.clone(), d.path.clone()))
+                .collect()
+        };
+        if due.is_empty() {
+            continue;
+        }
+        let indexed = everything_indexed();
+        for (k, path) in due {
+            let found = if indexed { btu_shell::everything::folder_sizes(&path, Duration::from_secs(5)) } else { None };
+            ev_take(&mut store(), &k, found);
+        }
+    }
+}
+
+/// Everything's answer for the folder `k` (`None`: no answer, or it doesn't
+/// keep folder sizes).
+fn ev_take(s: &mut Store, k: &str, found: Option<Vec<(String, u64)>>) {
+    let Some(d) = s.ev_dirs.get_mut(k) else { return };
+    d.asked = Some(Instant::now());
+    d.force = false;
+    d.served = found.as_ref().is_some_and(|f| !f.is_empty());
+    let fresh: HashMap<String, u64> = found.unwrap_or_default().into_iter().map(|(p, b)| (key(&p), b)).collect();
+    let before = s.ev.len();
+    // What was known in it and isn't any more (deleted, or Everything
+    // stopped keeping folder sizes).
+    s.ev.retain(|x, _| parent_key(x).as_deref() != Some(k) || fresh.contains_key(x));
+    let mut changed = s.ev.len() != before;
+    for (x, b) in fresh {
+        changed |= s.ev.insert(x, b) != Some(b);
+    }
+    if changed {
+        bump(s);
+    }
 }
 
 /// The size of the folder at `path`, if it has been scanned.
@@ -947,6 +1077,33 @@ mod tests {
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1000), "1,000");
         assert_eq!(thousands(1272763), "1,272,763");
+    }
+
+    #[test]
+    fn everythings_sizes_replace_those_it_had_for_the_folder() {
+        let mut s = Store::default();
+        let k = key("X:\\Data");
+        let dir = |s: &mut Store| {
+            s.ev_dirs.insert(k.clone(), EvDir { path: "X:\\Data".into(), wanted: Instant::now(), live: true, asked: None, force: true, served: false });
+        };
+        dir(&mut s);
+        s.ev.insert(key("X:\\Other\\keep"), 5);
+        ev_take(&mut s, &k, Some(vec![("X:\\Data\\a".into(), 10), ("X:\\Data\\b".into(), 20)]));
+        assert!(s.ev_dirs[&k].served && !s.ev_dirs[&k].force);
+        assert_eq!(s.ev.get(&key("X:\\Data\\a")), Some(&10));
+        let g = s.generation;
+        // The same again: nothing to redraw.
+        ev_take(&mut s, &k, Some(vec![("X:\\Data\\a".into(), 10), ("X:\\Data\\b".into(), 20)]));
+        assert_eq!(s.generation, g);
+        // b deleted, a grew.
+        ev_take(&mut s, &k, Some(vec![("X:\\Data\\a".into(), 11)]));
+        assert_eq!((s.ev.get(&key("X:\\Data\\a")), s.ev.get(&key("X:\\Data\\b"))), (Some(&11), None));
+        assert!(s.generation > g);
+        // Everything closed or stopped keeping folder sizes: back to scans.
+        ev_take(&mut s, &k, None);
+        assert!(!s.ev_dirs[&k].served);
+        assert_eq!(s.ev.get(&key("X:\\Data\\a")), None);
+        assert_eq!(s.ev.get(&key("X:\\Other\\keep")), Some(&5));
     }
 
     /// Wait until `f` holds, failing after 10 s.
