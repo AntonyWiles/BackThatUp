@@ -1320,6 +1320,12 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
         }
         Act::Paste(dir) => {
             let Some((paths, cut)) = btu_shell::clipboard::get_files() else {
+                // Files copied out of a remote desktop or Hyper-V session
+                // have no paths; Windows' own paste writes them out.
+                if btu_shell::clipboard::has_virtual_files() && !tags::is_view(&dir) {
+                    btu_shell::menu::paste_into(&dir)?;
+                    return Ok(None);
+                }
                 return Err("there are no files on the clipboard".into());
             };
             // Pasted into a tag's list: tagged, not copied.
@@ -1623,7 +1629,7 @@ fn keys(v: &mut View, app: &mut App, ctx: &egui::Context, acts: &mut Vec<Act>) {
                 }
             }
             egui::Event::Paste(_) => {
-                if btu_shell::clipboard::has_files() {
+                if btu_shell::clipboard::can_paste() {
                     acts.push(Act::Paste(v.dir.clone()));
                 }
             }
@@ -1636,7 +1642,7 @@ fn keys(v: &mut View, app: &mut App, ctx: &egui::Context, acts: &mut Vec<Act>) {
         acts.push(Act::CopyPath(if s.is_empty() { vec![v.dir.clone()] } else { s }));
     }
     // Ctrl+V with only files on the clipboard gives egui no event.
-    if paste_key && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) && btu_shell::clipboard::has_files() {
+    if paste_key && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) && btu_shell::clipboard::can_paste() {
         acts.push(Act::Paste(v.dir.clone()));
     }
 }

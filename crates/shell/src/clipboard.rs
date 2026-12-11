@@ -129,6 +129,20 @@ pub fn has_files() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) != 0 }
 }
 
+/// Are there files on the clipboard that only exist as contents, with no
+/// path: copied out of a remote desktop or Hyper-V session, a zip, a mail.
+/// Only Windows' own paste can write these out.
+pub fn has_virtual_files() -> bool {
+    let name = wide("FileGroupDescriptorW");
+    // SAFETY: a null-terminated name, then a plain query.
+    unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(name.as_ptr())) != 0 }
+}
+
+/// Is there anything on the clipboard a paste can turn into files?
+pub fn can_paste() -> bool {
+    has_files() || has_virtual_files()
+}
+
 /// The files on the clipboard, and whether they were cut.
 pub fn get_files() -> Option<(Vec<String>, bool)> {
     if !has_files() {

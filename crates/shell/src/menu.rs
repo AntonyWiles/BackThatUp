@@ -132,6 +132,37 @@ pub fn show_for_background(dir: &str) -> Result<(), String> {
     run(background_menu(dir)?)
 }
 
+/// Windows' own Paste into folder `dir`, as Explorer does it: it can write
+/// out files that are on the clipboard only as contents (copied from a
+/// remote desktop or Hyper-V session), with its own progress window.
+pub fn paste_into(dir: &str) -> Result<(), String> {
+    let cm = background_menu(dir)?;
+    // SAFETY: the menu is filled once (some handlers need that before a
+    // verb is invoked) and destroyed before returning; `cm` outlives it.
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return Err("can't make the menu".into());
+        }
+        (cm.vtbl::<ContextMenuVtbl>().query_context_menu)(cm.0, menu, 0, FIRST, LAST, CMF_NORMAL);
+        let verb = b"paste\0";
+        let verb_w = crate::wide("paste");
+        let mut info: CMINVOKECOMMANDINFOEX = std::mem::zeroed();
+        info.cbSize = size_of::<CMINVOKECOMMANDINFOEX>() as u32;
+        info.fMask = CMIC_MASK_UNICODE;
+        info.hwnd = crate::owner();
+        info.lpVerb = verb.as_ptr();
+        info.lpVerbW = verb_w.as_ptr();
+        info.nShow = 1; // SW_SHOWNORMAL
+        let hr = (cm.vtbl::<ContextMenuVtbl>().invoke_command)(cm.0, &info);
+        DestroyMenu(menu);
+        if hr < 0 && hr != 0x800704C7u32 as i32 {
+            return Err(format!("Windows couldn't paste here (0x{hr:08X})"));
+        }
+    }
+    Ok(())
+}
+
 fn items_menu(paths: &[String]) -> Result<Com, String> {
     let parent = |p: &str| std::path::Path::new(p).parent().map(|x| x.to_string_lossy().to_lowercase());
     if !paths.iter().all(|p| parent(p) == parent(&paths[0])) {
