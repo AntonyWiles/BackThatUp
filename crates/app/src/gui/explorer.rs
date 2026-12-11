@@ -918,13 +918,18 @@ impl View {
             self.poller = None;
             return;
         }
+        // The list was read again (or changed) and not sorted since: `order`
+        // still points into the old entries. Wait for the next sort.
+        if self.shown.is_none() {
+            return;
+        }
         let poller = self.poller.get_or_insert_with(|| Poller::new(ctx));
         let files: Vec<PollFile> = self
             .order
             .get(self.seen.clone())
             .unwrap_or_default()
             .iter()
-            .map(|&i| &self.entries[i])
+            .filter_map(|&i| self.entries.get(i))
             .filter(|e| !e.dir)
             .take(200)
             .map(|e| (e.key.clone(), e.path.clone(), e.size, e.modified))
@@ -3077,6 +3082,32 @@ mod tests {
         v.rename_at = Some((key, Instant::now()));
         v.slow_rename(&ctx);
         assert_eq!(v.rename.as_ref().map(|r| r.text.as_str()), Some("a.txt"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_deleted_while_shown_does_not_crash_the_poller() {
+        let dir = std::env::temp_dir().join(format!("btu-ex-poll-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut v = View::at(&dir.to_string_lossy());
+        v.entries = read(&v.dir).unwrap();
+        v.sort(Prefs::default());
+        v.seen = 0..3;
+        v.poll_shown(&ctx, true, true);
+        // Deleted elsewhere: the folder is read again, one entry shorter,
+        // and not sorted yet when the poller next looks.
+        std::fs::remove_file(dir.join("c.txt")).unwrap();
+        v.entries = read(&v.dir).unwrap();
+        v.shown = None;
+        v.poll_shown(&ctx, true, true);
+        v.sort(Prefs::default());
+        v.poll_shown(&ctx, true, true);
+        assert_eq!(v.order.len(), 2);
+        v.poller = None;
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
