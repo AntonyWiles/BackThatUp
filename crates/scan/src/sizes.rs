@@ -114,6 +114,14 @@ pub fn scan(root: &Path, threads: usize, p: &Progress) -> Option<HashMap<PathBuf
     Some(roll_up(reads.into_inner().expect("size reads")))
 }
 
+/// One folder's own files (bytes and count) and its subfolders, as a scan
+/// counts them; `None` if it can't be read.
+pub fn own(dir: &Path) -> Option<(u64, u64, Vec<PathBuf>)> {
+    let p = Progress::default();
+    let (r, found) = read_one(dir.to_path_buf(), &p);
+    (p.errors.load(Ordering::Relaxed) == 0).then_some((r.bytes, r.files, found))
+}
+
 /// Read one folder: count its files, list its folders.
 fn read_one(dir: PathBuf, p: &Progress) -> (Read, Vec<PathBuf>) {
     let mut r = Read {

@@ -293,6 +293,76 @@ struct Rename {
 
 type Loaded = (u64, String, Result<Vec<Entry>, String>);
 
+/// A file looked up again: its key, and its size and date (none if gone).
+type Stat = (String, Option<(u64, u64)>);
+
+/// A file on screen to look at: key, path, and the size and date shown.
+type PollFile = (String, String, u64, u64);
+
+/// A file's size and date, by the file itself: the folder's listing lags
+/// behind a file still open for writing.
+fn stat(path: &str) -> Option<(u64, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    let m = std::fs::metadata(btu_shell::disk_path(path)).ok()?;
+    Some((m.file_size(), unix(m.last_write_time())))
+}
+
+/// A thread that looks at the files on screen every 1.5 s and wakes the
+/// window only when one has changed, so nothing is drawn while nothing
+/// changes. Stops when dropped.
+struct Poller {
+    /// Whether to look now, and the files on screen.
+    want: std::sync::Arc<std::sync::Mutex<(bool, Vec<PollFile>)>>,
+    found: std::sync::Arc<std::sync::Mutex<Vec<Stat>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Poller {
+    fn new(ctx: &egui::Context) -> Poller {
+        use std::sync::atomic::Ordering::Relaxed;
+        let p = Poller { want: Default::default(), found: Default::default(), stop: Default::default() };
+        let (want, found, stop, ctx) = (p.want.clone(), p.found.clone(), p.stop.clone(), ctx.clone());
+        let _ = std::thread::Builder::new().name("poll-files".into()).spawn(move || {
+            loop {
+                for _ in 0..15 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if stop.load(Relaxed) {
+                        return;
+                    }
+                }
+                let (on, files) = want.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if !on {
+                    continue;
+                }
+                let changed: Vec<Stat> = files
+                    .into_iter()
+                    .filter_map(|(k, path, size, modified)| {
+                        let now = stat(&path)?;
+                        (now != (size, modified)).then_some((k, Some(now)))
+                    })
+                    .collect();
+                if !changed.is_empty() && !stop.load(Relaxed) {
+                    found.lock().unwrap_or_else(|e| e.into_inner()).extend(changed);
+                    ctx.request_repaint();
+                }
+            }
+        });
+        p
+    }
+
+    /// Say what to look at; take what was found changed.
+    fn set(&self, on: bool, files: Vec<PollFile>) -> Vec<Stat> {
+        *self.want.lock().unwrap_or_else(|e| e.into_inner()) = (on, files);
+        std::mem::take(&mut *self.found.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl Drop for Poller {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// A selection rectangle being dragged out over the list.
 struct Marquee {
     /// Where it started: screen x, and y measured from the top of the rows.
@@ -311,8 +381,23 @@ pub struct View {
     loading: Option<Receiver<Loaded>>,
     generation: u64,
     watch: Option<btu_shell::watch::Watch>,
+    /// What `watch` watches: under every subfolder too (for folder
+    /// sizes), and which changes.
+    watch_mode: (bool, u32),
+    /// Watching was tried for this folder (and failed, if `watch` is none).
+    watch_tried: bool,
     /// When a watched change was last applied (changes are batched).
     reread_at: Option<Instant>,
+    /// Items were added, removed or renamed while the list wasn't to follow
+    /// them (the window was behind others): read it when it may.
+    owed_read: bool,
+    /// Files written to, to look up again (by lower-case path).
+    owed_stat: HashSet<String>,
+    stat_rx: Option<Receiver<Vec<Stat>>>,
+    /// Looks at the files on screen now and then (see [`Poller`]).
+    poller: Option<Poller>,
+    /// The rows drawn last frame (indices into `order`).
+    seen: std::ops::Range<usize>,
     sel: HashSet<String>,
     focus: Option<String>,
     anchor: Option<String>,
@@ -434,7 +519,14 @@ impl Default for View {
             loading: None,
             generation: 0,
             watch: None,
+            watch_mode: (false, 0),
+            watch_tried: false,
             reread_at: None,
+            owed_read: false,
+            owed_stat: HashSet::new(),
+            stat_rx: None,
+            poller: None,
+            seen: 0..0,
             sel: HashSet::new(),
             focus: None,
             anchor: None,
@@ -499,14 +591,28 @@ impl View {
         self.find_at = None;
         self.finding = None;
         self.watch = None;
+        self.watch_tried = false;
         self.reread_at = None;
+        self.owed_read = false;
+        self.owed_stat.clear();
+        self.stat_rx = None;
+        self.poller = None;
+        self.seen = 0..0;
         self.read_once = false;
         self.select_after = child.map(|c| (c, false));
         self.reload();
     }
 
+    /// F5: read the folder again, watch it again if that failed before,
+    /// and look up the sizes of files still being written.
+    pub fn refresh(&mut self) {
+        self.watch_tried = false;
+        self.reload();
+    }
+
     /// Read the folder again (keeping the selection).
     pub fn reload(&mut self) {
+        self.owed_read = false;
         self.generation += 1;
         self.error = None;
         let (tx, rx) = mpsc::channel();
@@ -679,6 +785,7 @@ impl View {
                             // Never watch (and so re-read) a folder that
                             // can't be read: that loops, flashing the error.
                             self.watch = None;
+                            self.watch_tried = true;
                             self.reread_at = None;
                             if self.read_once && !self.is_tag() && !Path::new(&self.dir).exists() {
                                 // It was deleted or moved while open: go to
@@ -697,22 +804,13 @@ impl View {
                         }
                     }
                     self.shown = None;
-                    if self.watch.is_none() && self.error.is_none() && !self.is_tag() {
-                        let c = ctx.clone();
-                        self.watch = btu_shell::watch::Watch::new(&self.dir, move || {
-                            c.request_repaint_after(Duration::from_millis(200))
-                        });
-                    }
                 }
                 Ok(_) => {}
                 Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(50)),
                 Err(mpsc::TryRecvError::Disconnected) => self.loading = None,
             }
         }
-        // Batch bursts of changes (a big copy) into one read every 300 ms.
-        if self.watch.as_ref().is_some_and(|w| w.take_changed()) && self.reread_at.is_none() {
-            self.reread_at = Some(Instant::now() + Duration::from_millis(300));
-        }
+        self.follow(ctx, prefs);
         if let Some(at) = self.reread_at {
             if Instant::now() >= at && self.loading.is_none() {
                 self.reread_at = None;
@@ -736,6 +834,159 @@ impl View {
         if self.shown != Some(prefs) || self.shown_filter != self.filter || sized {
             self.sort(prefs);
         }
+    }
+
+    /// Watch the folder as the settings say, and take what changed: items
+    /// added, removed or renamed read the folder again; files written to
+    /// have just their size and date looked up again; changes further down
+    /// go to the folder sizes. Behind other windows, changes the settings
+    /// only follow in front wait until the window comes back.
+    fn follow(&mut self, ctx: &egui::Context, prefs: Prefs) {
+        use crate::settings::Live;
+        use btu_shell::watch::{self, Change};
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        // What to watch.
+        let sizes = prefs.live_folder_sizes != Live::Off && super::sizes::covers(&self.dir);
+        let mut filter = 0;
+        if prefs.live_list != Live::Off || sizes {
+            filter |= watch::NAMES;
+        }
+        if prefs.live_file_sizes != Live::Off || sizes {
+            filter |= watch::WRITES;
+        }
+        let mode = (sizes, filter);
+        if self.is_tag() || filter == 0 || self.error.is_some() || !self.read_once {
+            self.watch = None;
+        } else if self.watch.is_none() && !self.watch_tried || self.watch.is_some() && self.watch_mode != mode {
+            self.watch_tried = true;
+            self.watch_mode = mode;
+            let c = ctx.clone();
+            self.watch = watch::Watch::new(&self.dir, sizes, filter, move || c.request_repaint_after(Duration::from_millis(200)));
+        }
+        if let Some(w) = &self.watch {
+            let b = w.take();
+            if b.gone {
+                self.watch = None;
+                self.owed_read = true;
+            }
+            let here = self.dir.trim_end_matches('\\').to_lowercase();
+            let in_here = |p: &str| Path::new(p).parent().is_some_and(|d| d.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(&here));
+            self.owed_read |= b.overflow;
+            for c in &b.changes {
+                match c {
+                    Change::Modified(p) if in_here(p) => {
+                        if prefs.live_file_sizes != Live::Off {
+                            self.owed_stat.insert(p.to_lowercase());
+                        }
+                    }
+                    Change::Modified(_) => {}
+                    Change::Added(p) | Change::Removed(p) => self.owed_read |= in_here(p),
+                    Change::Renamed(a, b) => self.owed_read |= in_here(a) || in_here(b),
+                }
+            }
+            if sizes && !b.changes.is_empty() || b.overflow {
+                super::sizes::changed(&self.dir, b);
+            }
+        }
+        if prefs.live_folder_sizes != Live::Off {
+            super::sizes::set_live(prefs.live_folder_sizes.now(focused));
+        }
+        // Batch bursts of changes (a big copy) into one read every 300 ms.
+        if self.owed_read && prefs.live_list.now(focused) {
+            self.owed_read = false;
+            if self.reread_at.is_none() {
+                self.reread_at = Some(Instant::now() + Duration::from_millis(300));
+            }
+        }
+        let on = prefs.live_file_sizes.now(focused);
+        self.restat(ctx, on);
+        self.poll_shown(ctx, prefs.live_file_sizes != Live::Off && !self.is_tag(), on);
+    }
+
+    /// Windows says nothing while a file still open for writing grows, and
+    /// the folder's listing keeps its old size: have the files on screen
+    /// looked at every so often, by themselves.
+    fn poll_shown(&mut self, ctx: &egui::Context, wanted: bool, on: bool) {
+        if !wanted || self.found.is_some() {
+            self.poller = None;
+            return;
+        }
+        let poller = self.poller.get_or_insert_with(|| Poller::new(ctx));
+        let files: Vec<PollFile> = self
+            .order
+            .get(self.seen.clone())
+            .unwrap_or_default()
+            .iter()
+            .map(|&i| &self.entries[i])
+            .filter(|e| !e.dir)
+            .take(200)
+            .map(|e| (e.key.clone(), e.path.clone(), e.size, e.modified))
+            .collect();
+        let found = poller.set(on, files);
+        if found.is_empty() {
+            return;
+        }
+        for (k, got) in found {
+            if let (Some((size, modified)), Some(e)) = (got, self.entries.iter_mut().find(|e| e.key == k)) {
+                e.size = size;
+                e.modified = modified;
+            }
+        }
+        self.shown = None;
+    }
+
+    /// Look up the files written to again, and those still growing every
+    /// second, on another thread; put what comes back in the list.
+    fn restat(&mut self, ctx: &egui::Context, on: bool) {
+        if let Some(rx) = &self.stat_rx {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.stat_rx = None;
+                    let mut moved = false;
+                    for (k, got) in found {
+                        let Some((size, modified)) = got else { continue };
+                        if let Some(e) = self.entries.iter_mut().find(|e| e.key == k)
+                            && (e.size != size || e.modified != modified)
+                        {
+                            e.size = size;
+                            e.modified = modified;
+                            moved = true;
+                        }
+                    }
+                    if moved {
+                        // Sorted by size or date: sort again.
+                        self.shown = None;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(50)),
+                Err(mpsc::TryRecvError::Disconnected) => self.stat_rx = None,
+            }
+        }
+        if !on || self.stat_rx.is_some() || self.owed_stat.is_empty() {
+            return;
+        }
+        // Only what is listed (the folder's own files), at most a few hundred.
+        let paths: Vec<(String, String)> = self
+            .entries
+            .iter()
+            .filter(|e| !e.dir && self.owed_stat.contains(&e.key))
+            .take(500)
+            .map(|e| (e.key.clone(), e.path.clone()))
+            .collect();
+        self.owed_stat.clear();
+        if paths.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            // By the file itself, not the folder's listing, which lags
+            // behind a file still open for writing.
+            let found = paths.into_iter().map(|(k, p)| (k, stat(&p))).collect();
+            let _ = tx.send(found);
+            c.request_repaint();
+        });
+        self.stat_rx = Some(rx);
     }
 
     fn sort(&mut self, prefs: Prefs) {
@@ -1439,7 +1690,7 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
             Ok(None)
         }
         Act::Refresh => {
-            app.pane_mut().ex.reload();
+            refresh_all(app);
             Ok(None)
         }
         Act::Back => {
@@ -1502,6 +1753,23 @@ pub fn apply(app: &mut App, ctx: &egui::Context, a: Act) -> Result<Option<String
             Ok(None)
         }
     }
+}
+
+/// F5 or the Refresh button: read every folder shown in this tab again,
+/// the sidebar's folders and the drives too, and say so (a folder that
+/// hasn't changed looks just the same afterwards).
+pub fn refresh_all(app: &mut App) {
+    let cur = app.cur;
+    let mut n = 0;
+    for p in app.tabs[cur].panes.iter_mut() {
+        if !p.ex.dir.is_empty() {
+            p.ex.refresh();
+            n += 1;
+        }
+    }
+    app.tree.refresh_all();
+    app.drives = super::drives::list();
+    app.toast(if n > 1 { "Read both folders again" } else { "Read the folder again" }, true);
 }
 
 /// The folder view for the current tab.
@@ -1619,7 +1887,6 @@ fn keys(v: &mut View, app: &mut App, ctx: &egui::Context, acts: &mut Vec<Act>) {
                         }
                     }
                     Key::F2 => v.start_rename(),
-                    Key::F5 => acts.push(Act::Refresh),
                     Key::Delete => acts.push(delete_act(v, app, !m.shift)),
                     Key::A if m.command => v.select_all(),
                     Key::C if m.command && m.shift => copy_path = true,
@@ -2223,6 +2490,7 @@ fn details(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, 
     // show_rows spaces rows by the height plus item spacing: no spacing.
     ui.spacing_mut().item_spacing.y = 0.0;
     let out = area.show_rows(ui, row_h, n, |ui, range| {
+        v.seen = range.clone();
         for i in range {
             let e = v.row(i).clone();
             let item_tags = tags::read(|t| t.of(&e.path).into_iter().cloned().collect::<Vec<_>>());
@@ -2404,6 +2672,7 @@ fn grid(v: &mut View, app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>, sal
         let bg = ui.interact(seen, egui::Id::unique(("ex_background", salt)), Sense::click_and_drag());
         let first = (vp.min.y / cell.y).floor().max(0.0) as usize;
         let last = ((vp.max.y / cell.y).ceil() as usize).min(rows);
+        v.seen = (first * cols).min(n)..(last * cols).min(n);
         for row in first..last {
             for c in 0..cols {
                 let i = row * cols + c;
@@ -2841,5 +3110,37 @@ mod tests {
         settle(&mut w, &ctx);
         assert!(w.error.is_some() && w.watch.is_none() && w.reread_at.is_none());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_file_being_written_shows_its_size_as_it_grows() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("btu-ex-grow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("grows.bin");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&[0u8; 10]).unwrap();
+        f.flush().unwrap();
+        let ctx = egui::Context::default();
+        let mut v = View::at(&dir.to_string_lossy());
+        settle(&mut v, &ctx);
+        // The watch starts on the frame after the first read; the row is
+        // on screen.
+        v.seen = 0..1;
+        v.poll(&ctx, Prefs::default());
+        assert!(v.watch.is_some());
+        // Still open: the folder's own listing may not know yet.
+        f.write_all(&[0u8; 5000]).unwrap();
+        f.flush().unwrap();
+        let t = Instant::now();
+        while v.entries.iter().find(|e| e.name == "grows.bin").map(|e| e.size) != Some(5010) {
+            assert!(t.elapsed().as_secs() < 10, "size never updated");
+            v.poll(&ctx, Prefs::default());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(f);
+        drop(v);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

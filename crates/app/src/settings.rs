@@ -335,6 +335,30 @@ pub enum SortCol {
     Path,
 }
 
+/// When something shown is kept up to date with changes on disk.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Live {
+    /// Only when asked (F5).
+    Off,
+    /// While the window is in front; what changed meanwhile shows when it
+    /// comes back to the front.
+    Front,
+    /// In the background too.
+    #[default]
+    Always,
+}
+
+impl Live {
+    /// Whether changes are taken now, with the window `focused` or not.
+    pub fn now(self, focused: bool) -> bool {
+        match self {
+            Live::Off => false,
+            Live::Front => focused,
+            Live::Always => true,
+        }
+    }
+}
+
 /// How every folder view is shown.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -353,6 +377,13 @@ pub struct ExplorerPrefs {
     pub rename_delay: u16,
     /// A strip of drive buttons above each folder pane.
     pub drive_strip: bool,
+    /// Folder lists and the sidebar follow items added, removed and
+    /// renamed by other programs.
+    pub live_list: Live,
+    /// The size and date of files being written are kept current.
+    pub live_file_sizes: Live,
+    /// Scanned folder sizes are corrected as things change inside them.
+    pub live_folder_sizes: Live,
     /// Column widths: Name (0 fills the space left), Date modified, Type, Size.
     pub col_w: [u16; 4],
     /// Width of the Date created column.
@@ -409,6 +440,9 @@ impl Default for ExplorerPrefs {
             rename_click: true,
             rename_delay: 500,
             drive_strip: true,
+            live_list: Live::Always,
+            live_file_sizes: Live::Always,
+            live_folder_sizes: Live::Always,
             col_w: ExplorerPrefs::COL_W,
             created_w: ExplorerPrefs::CREATED_W,
             extra_w: ExplorerPrefs::EXTRA_W,

@@ -682,11 +682,26 @@ job file, so they are there the next time the window opens, and each says
 when it was scanned. Big folders stand out: amber from 10 GiB, white from
 1 GiB.
 
+**Keeping up to date.** The open folders follow what other programs do:
+items added, deleted or renamed show at once, files being written (a
+download, a copy) show their size and date as they grow, and scanned folder
+sizes are corrected as files change inside them (just the folder that
+changed is counted again, and the totals above it adjusted; a new folder is
+scanned, a deleted one taken off). Windows says when something changes, so
+this costs nothing while nothing does; files on screen are also looked at
+every second and a half, since Windows says nothing while a file still open
+for writing grows. Each of the three can follow changes also in the
+background, only while BTU is in front (what changed meanwhile shows when it
+comes back), or only on F5 (Settings, View, *Keeping up to date*). F5 and
+the Refresh button work wherever the keyboard is (the search box too): they
+read the folders shown in the tab again, the sidebar's folders and the
+drives, and say so.
+
 The keyboard works as in Explorer: arrow keys, Page Up/Down, Home and End
 move the selection (with Shift to extend it), Enter opens a folder or file,
 Backspace or Alt+Up goes up a folder (selecting the one you came out of),
 Alt+Left goes back, Ctrl+A selects all, Escape clears the selection, and F5
-reads everything again.
+reads everything shown again.
 
 **Search** (the box at the top right, Ctrl+F) uses
 [Everything](https://www.voidtools.com/) when it is running: it finds

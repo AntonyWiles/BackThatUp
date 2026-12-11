@@ -316,6 +316,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut rename_click = app.settings.explorer.rename_click;
     let mut rename_delay = app.settings.explorer.rename_delay;
     let mut drive_strip = app.settings.explorer.drive_strip;
+    let mut live = [app.settings.explorer.live_list, app.settings.explorer.live_file_sizes, app.settings.explorer.live_folder_sizes];
     let mut light = app.settings.light;
     let mut tab_drive = app.settings.tab_drive;
     let mut colors = app.settings.drive_colors.clone();
@@ -421,6 +422,39 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         };
                         ui.label(RichText::new(text).color(MUTED()));
                     });
+                });
+                ui.add_space(10.0);
+                style::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    style::title(ui, icon::REFRESH, "Keeping up to date");
+                    ui.label(
+                        RichText::new(
+                            "BTU hears from Windows when something changes in a folder it shows, so keeping up costs nothing while nothing changes. F5 or the Refresh button reads the folders again whatever is chosen here.",
+                        )
+                        .color(MUTED()),
+                    );
+                    ui.add_space(4.0);
+                    let rows = [
+                        ("Folder lists", "Items added, deleted or renamed by other programs show in the open folders and the sidebar"),
+                        ("File sizes", "Files being written (a download, a copy) show their size and date as they grow"),
+                        ("Folder sizes", "Scanned folder sizes are corrected as files change inside them: just the folder that changed is counted again"),
+                    ];
+                    use crate::settings::Live;
+                    egui::Grid::new("live_grid").num_columns(3).spacing([12.0, 8.0]).show(ui, |ui| {
+                        for (i, (name, what)) in rows.into_iter().enumerate() {
+                            ui.label(name);
+                            style::segmented(
+                                ui,
+                                &mut live[i],
+                                &[(Live::Off, icon::BLOCK, "Only on F5"), (Live::Front, icon::FOLDER, "While BTU is in front"), (Live::Always, icon::REFRESH, "Also in the background")],
+                            );
+                            ui.label(RichText::new(what).color(MUTED()));
+                            ui.end_row();
+                        }
+                    });
+                    ui.label(
+                        RichText::new("While BTU is in front: what changed while it was behind other windows shows as soon as it comes back.").color(MUTED()),
+                    );
                 });
                 ui.add_space(10.0);
                 style::card(ui, |ui| {
@@ -715,7 +749,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         app.save_settings();
     }
     let ex = app.settings.explorer;
-    if compact != ex.compact || double != ex.tree_double_click || rename_click != ex.rename_click || rename_delay != ex.rename_delay || drive_strip != ex.drive_strip {
+    if compact != ex.compact
+        || double != ex.tree_double_click
+        || rename_click != ex.rename_click
+        || rename_delay != ex.rename_delay
+        || drive_strip != ex.drive_strip
+        || live != [ex.live_list, ex.live_file_sizes, ex.live_folder_sizes]
+    {
+        app.settings.explorer.live_list = live[0];
+        app.settings.explorer.live_file_sizes = live[1];
+        app.settings.explorer.live_folder_sizes = live[2];
         app.settings.explorer.compact = compact;
         app.settings.explorer.tree_double_click = double;
         app.settings.explorer.rename_click = rename_click;

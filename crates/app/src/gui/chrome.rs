@@ -1095,8 +1095,11 @@ pub fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if nav_button(ui, app.tab == Tab::Files, icon::REFRESH, "Refresh (F5)").clicked() {
-                    app.pane_mut().ex.reload();
+                // F5 works wherever the keyboard is (the search box too);
+                // the Backup commander takes its own.
+                let f5 = app.tab == Tab::Files && ui.input(|i| i.key_pressed(Key::F5));
+                if nav_button(ui, app.tab == Tab::Files, icon::REFRESH, "Read the folders shown again (F5)").clicked() || f5 {
+                    explorer::refresh_all(app);
                 }
                 ui.add_space(6.0);
                 let search_w = if app.tab == Tab::Files { 260.0 } else { 0.0 };

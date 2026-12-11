@@ -374,6 +374,8 @@ pub struct App {
     tree: tree::Tree,
     /// The pane being drawn is the one the keyboard works in.
     pane_focus: bool,
+    /// The window was in front last frame.
+    was_focused: bool,
     /// Files dragged out of the window, for the shell's drag loop to take
     /// once this frame is shown.
     drag_out: Option<Vec<String>>,
@@ -503,6 +505,7 @@ impl App {
             last_folder: String::new(),
             tree: tree::Tree::new(),
             pane_focus: true,
+            was_focused: true,
             drag_out: None,
             shell_menu: None,
             tree_at: String::new(),
@@ -1148,6 +1151,13 @@ impl App {
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.status_rect = None;
+        // Back in front: the sidebar reads its folders again as it shows
+        // them (the open folders follow their own changes).
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        if focused && !self.was_focused && self.settings.explorer.live_list != crate::settings::Live::Off {
+            self.tree.refresh_all();
+        }
+        self.was_focused = focused;
         self.poll_task();
         api::poll(self, &ctx);
         self.take_opens();

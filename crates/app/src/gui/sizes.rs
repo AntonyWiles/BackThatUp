@@ -61,6 +61,16 @@ struct Store {
     /// Bumped whenever sizes change, so sorted lists sort again.
     generation: u64,
     drives: Option<(Vec<btu_scan::drives::Drive>, Instant)>,
+    /// Folders shown whose own files changed, to count again.
+    dirty: std::collections::HashSet<String>,
+    /// Changes may be applied now (see `set_live`).
+    live: bool,
+    live_worker: bool,
+    /// Changes seen while they may not be applied, and where.
+    held: Vec<(String, btu_shell::watch::Batch)>,
+    /// Drives whose saved sizes are behind, and when they were last saved.
+    unsaved: std::collections::HashSet<String>,
+    saved_at: Option<Instant>,
 }
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| {
@@ -382,18 +392,274 @@ fn merge(s: &mut Store, root: &str, fresh: HashMap<String, Size>) {
     let new = fresh.get(&rk).copied();
     s.sizes.retain(|k, _| !inside(k, &rk));
     s.sizes.extend(fresh);
-    if let (Some(new), Some(old)) = (new, old) {
-        let mut p = Path::new(&rk).parent();
-        while let Some(parent) = p {
-            if let Some(up) = s.sizes.get_mut(&key(&parent.to_string_lossy())) {
-                up.bytes = (up.bytes + new.bytes).saturating_sub(old.bytes);
-                up.files = (up.files + new.files).saturating_sub(old.files);
-                up.dirs = (up.dirs + new.dirs).saturating_sub(old.dirs);
-            }
-            p = parent.parent();
-        }
+    // A folder not known before under one that is was made since that
+    // was scanned: all of it is new to the folders above.
+    match (new, old) {
+        (Some(new), Some(old)) => adjust_above(s, &rk, new, old),
+        (Some(new), None) => adjust_above(s, &rk, whole(new), ZERO),
+        _ => {}
     }
     add_root(&mut s.roots, root);
+}
+
+/// Correct the folders above `k` (known ones) for it going from `old` to `new`.
+fn adjust_above(s: &mut Store, k: &str, new: Size, old: Size) {
+    let mut p = Path::new(k).parent();
+    while let Some(parent) = p {
+        if let Some(up) = s.sizes.get_mut(&key(&parent.to_string_lossy())) {
+            up.bytes = (up.bytes + new.bytes).saturating_sub(old.bytes);
+            up.files = (up.files + new.files).saturating_sub(old.files);
+            up.dirs = (up.dirs + new.dirs).saturating_sub(old.dirs);
+        }
+        p = parent.parent();
+    }
+}
+
+const ZERO: Size = Size { bytes: 0, files: 0, dirs: 0, at: 0 };
+
+/// A folder's size as the folders above count it: itself too.
+fn whole(z: Size) -> Size {
+    Size { dirs: z.dirs + 1, ..z }
+}
+
+/// Whether `dir` has a size, or anything above or below it has: changes
+/// under it may then alter sizes shown.
+pub fn covers(dir: &str) -> bool {
+    let k = key(dir);
+    let s = store();
+    s.roots.iter().any(|r| {
+        let r = key(r);
+        inside(&k, &r) || inside(&r, &k)
+    })
+}
+
+/// Whether changes are applied now (the window is in front, or that isn't
+/// needed). Changes seen meanwhile wait.
+pub fn set_live(on: bool) {
+    let held = {
+        let mut s = store();
+        if s.live == on {
+            return;
+        }
+        s.live = on;
+        if on && !s.dirty.is_empty() {
+            start_live(&mut s);
+        }
+        std::mem::take(&mut s.held)
+    };
+    for (w, b) in held {
+        changed(&w, b);
+    }
+}
+
+fn start_live(s: &mut Store) {
+    if !s.live_worker {
+        s.live_worker = true;
+        if std::thread::Builder::new().name("sizes-live".into()).spawn(live_work).is_err() {
+            s.live_worker = false;
+        }
+    }
+}
+
+fn parent_key(k: &str) -> Option<String> {
+    Path::new(k).parent().map(|p| key(&p.to_string_lossy())).filter(|p| p != k)
+}
+
+/// Changes seen under `watched` (a folder shown): correct the sizes they
+/// touch. Folders deleted, renamed or moved are dealt with at once; the
+/// folders whose own files changed are counted again shortly (just those
+/// folders, not what is under them), and new folders are scanned.
+pub fn changed(watched: &str, batch: btu_shell::watch::Batch) {
+    use btu_shell::watch::Change;
+    let mut scans = Vec::new();
+    {
+        let mut s = store();
+        if s.loading {
+            return;
+        }
+        if !s.live {
+            // Kept for when the window is in front; too many and the folder
+            // is scanned again then instead.
+            let waiting: usize = s.held.iter().map(|(_, b)| b.changes.len()).sum();
+            match s.held.iter_mut().find(|(w, _)| w == watched) {
+                Some((_, b)) if waiting + batch.changes.len() > 50_000 => {
+                    b.changes.clear();
+                    b.overflow = true;
+                }
+                Some((_, b)) => {
+                    b.overflow |= batch.overflow;
+                    b.changes.extend(batch.changes);
+                }
+                None => s.held.push((watched.to_string(), batch)),
+            }
+            return;
+        }
+        if batch.overflow {
+            // Too much changed to follow: scan it again if that is quick.
+            if get_locked(&s, watched).is_some_and(|z| z.files < 200_000) {
+                scans.push(watched.to_string());
+            }
+        }
+        let mut touched = false;
+        for c in batch.changes {
+            match c {
+                Change::Added(p) => {
+                    let k = key(&p);
+                    if let Some(pk) = parent_key(&k).filter(|pk| s.sizes.contains_key(pk)) {
+                        if !s.sizes.contains_key(&k) && btu_shell::disk_path(&p).is_dir() {
+                            scans.push(p);
+                        }
+                        s.dirty.insert(pk);
+                    }
+                }
+                Change::Removed(p) => {
+                    let k = key(&p);
+                    touched |= forget(&mut s, &k);
+                    if let Some(pk) = parent_key(&k) {
+                        s.dirty.insert(pk);
+                    }
+                }
+                Change::Modified(p) => {
+                    let k = key(&p);
+                    // A folder's own changes come one by one.
+                    if !s.sizes.contains_key(&k)
+                        && let Some(pk) = parent_key(&k)
+                    {
+                        s.dirty.insert(pk);
+                    }
+                }
+                Change::Renamed(a, b) => {
+                    let (ka, kb) = (key(&a), key(&b));
+                    if s.sizes.contains_key(&ka) {
+                        rekey(&mut s, &ka, &kb);
+                        touched = true;
+                    } else if parent_key(&kb).is_some_and(|pk| s.sizes.contains_key(&pk)) && btu_shell::disk_path(&b).is_dir() {
+                        scans.push(b);
+                    }
+                    s.dirty.extend(parent_key(&ka));
+                    s.dirty.extend(parent_key(&kb));
+                }
+            }
+        }
+        // Only folders with a size are counted again.
+        let Store { dirty, sizes, .. } = &mut *s;
+        dirty.retain(|d| sizes.contains_key(d));
+        if touched {
+            bump(&mut s);
+        }
+        if !s.dirty.is_empty() && s.live {
+            start_live(&mut s);
+        }
+    }
+    for p in scans {
+        let _ = scan(&p);
+    }
+}
+
+/// Sizes changed: lists sort again, the window draws them.
+fn bump(s: &mut Store) {
+    s.generation += 1;
+    if let Some(c) = &s.ctx {
+        c.request_repaint();
+    }
+}
+
+/// A folder (`k`) deleted or moved out: take it and what was under it off
+/// the folders above. True if it had a size.
+fn forget(s: &mut Store, k: &str) -> bool {
+    let Some(old) = s.sizes.get(k).copied() else { return false };
+    adjust_above(s, k, ZERO, whole(old));
+    s.sizes.retain(|x, _| !inside(x, k));
+    s.roots.retain(|r| !inside(&key(r), k));
+    s.unsaved.extend(drive_file(k));
+    true
+}
+
+/// A folder renamed or moved from `a` to `b`: its sizes go with it.
+fn rekey(s: &mut Store, a: &str, b: &str) {
+    let Some(size) = s.sizes.get(a).copied().map(whole) else { return };
+    adjust_above(s, a, ZERO, size);
+    let moved: Vec<(String, Size)> = s
+        .sizes
+        .iter()
+        .filter(|(x, _)| inside(x, a))
+        .map(|(x, v)| (format!("{b}{}", &x[a.len()..]), *v))
+        .collect();
+    s.sizes.retain(|x, _| !inside(x, a));
+    s.sizes.extend(moved);
+    adjust_above(s, b, size, ZERO);
+    let roots: Vec<String> = s.roots.iter().map(|r| if inside(&key(r), a) { format!("{b}{}", &key(r)[a.len()..]) } else { r.clone() }).collect();
+    s.roots = roots;
+    s.unsaved.extend(drive_file(a));
+    s.unsaved.extend(drive_file(b));
+}
+
+/// Count the folders whose own files changed again, while allowed, a
+/// little after the changes (they come in bursts).
+fn live_work() {
+    loop {
+        std::thread::sleep(Duration::from_millis(700));
+        let todo: Vec<String> = {
+            let mut s = store();
+            if !s.live || s.dirty.is_empty() {
+                s.live_worker = false;
+                save_soon(&mut s, true);
+                return;
+            }
+            // Those inside a scan waiting or running are left until it is done.
+            let busy: Vec<String> = s.running.iter().map(|r| key(&r.root)).chain(s.queue.iter().map(|q| key(q))).collect();
+            let todo: Vec<String> = s.dirty.iter().filter(|d| !busy.iter().any(|b| inside(d, b))).cloned().collect();
+            for d in &todo {
+                s.dirty.remove(d);
+            }
+            todo
+        };
+        let mut counted = Vec::new();
+        for d in todo {
+            if let Some(c) = sizes::own(&btu_shell::verbatim(&d)) {
+                counted.push((d, c));
+            }
+        }
+        let mut s = store();
+        if counted.is_empty() {
+            continue;
+        }
+        let at = now();
+        for (d, (bytes, files, subdirs)) in counted {
+            let Some(cur) = s.sizes.get(&d).copied() else { continue };
+            // What the folder held in its subfolders, as known.
+            let (mut sb, mut sf) = (0u64, 0u64);
+            for sub in &subdirs {
+                if let Some(z) = s.sizes.get(&key(&plain(&sub.to_string_lossy()))) {
+                    sb += z.bytes;
+                    sf += z.files;
+                }
+            }
+            let new = Size { bytes: sb + bytes, files: sf + files, dirs: cur.dirs, at };
+            if new.bytes != cur.bytes || new.files != cur.files {
+                s.sizes.insert(d.clone(), new);
+                adjust_above(&mut s, &d, new, cur);
+                s.unsaved.extend(drive_file(&d));
+            }
+        }
+        bump(&mut s);
+        save_soon(&mut s, false);
+    }
+}
+
+/// Write the drives changed since they were last saved: once a minute at
+/// most, or now when `now`.
+fn save_soon(s: &mut Store, now: bool) {
+    if s.unsaved.is_empty() || (!now && s.saved_at.is_some_and(|t| t.elapsed() < Duration::from_secs(60))) {
+        return;
+    }
+    s.saved_at = Some(Instant::now());
+    let drives: Vec<String> = s.unsaved.drain().collect();
+    std::thread::spawn(move || {
+        for d in drives {
+            save(&d);
+        }
+    });
 }
 
 /// What is going on, for the status line and the control API.
@@ -681,5 +947,57 @@ mod tests {
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1000), "1,000");
         assert_eq!(thousands(1272763), "1,272,763");
+    }
+
+    /// Wait until `f` holds, failing after 10 s.
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed().as_secs() < 10, "never: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn changes_correct_the_sizes_without_scanning_everything_again() {
+        use btu_shell::watch::{Batch, Change};
+        let base = std::env::temp_dir().join(format!("btu-live-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("a")).unwrap();
+        std::fs::create_dir_all(base.join("b")).unwrap();
+        std::fs::write(base.join("a").join("f"), [0u8; 100]).unwrap();
+        std::fs::write(base.join("b").join("g"), [0u8; 50]).unwrap();
+        let p = |rel: &str| if rel.is_empty() { base.to_string_lossy().into_owned() } else { base.join(rel).to_string_lossy().into_owned() };
+        let bytes = |rel: &str| get(&p(rel)).map(|z| z.bytes);
+        let batch = |c: Change| Batch { changes: vec![c], ..Batch::default() };
+        scan(&p("")).unwrap();
+        until("scanned", || bytes("") == Some(150));
+        set_live(true);
+
+        // A file written: its folder and those above count it.
+        std::fs::write(base.join("a").join("h"), [0u8; 30]).unwrap();
+        changed(&p(""), batch(Change::Added(p("a\\h"))));
+        until("file added", || bytes("") == Some(180) && bytes("a") == Some(130));
+        assert_eq!(get(&p("")).map(|z| z.files), Some(3));
+
+        // A folder deleted: taken off at once.
+        std::fs::remove_dir_all(base.join("b")).unwrap();
+        changed(&p(""), batch(Change::Removed(p("b"))));
+        until("folder deleted", || bytes("") == Some(130) && bytes("b").is_none());
+
+        // A folder renamed: its size goes with it.
+        std::fs::rename(base.join("a"), base.join("c")).unwrap();
+        changed(&p(""), batch(Change::Renamed(p("a"), p("c"))));
+        until("folder renamed", || bytes("c") == Some(130) && bytes("a").is_none() && bytes("") == Some(130));
+
+        // A new folder: scanned, and added to the one above.
+        std::fs::create_dir_all(base.join("d")).unwrap();
+        std::fs::write(base.join("d").join("x"), [0u8; 7]).unwrap();
+        changed(&p(""), batch(Change::Added(p("d"))));
+        until("folder added", || bytes("d") == Some(7) && bytes("") == Some(137));
+        // Folders under it: c and d.
+        assert_eq!(get(&p("")).map(|z| z.dirs), Some(2));
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
