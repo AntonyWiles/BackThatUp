@@ -589,7 +589,7 @@ pub fn act_on(app: &mut App, ctx: &egui::Context, job: &Job, a: Act) -> Result<S
             let p = if job.kind == Kind::Partition {
                 job.backup_file().parent().map(|p| p.to_path_buf()).unwrap_or_default()
             } else {
-                std::path::PathBuf::from(&job.destination)
+                job.dest_path()
             };
             super::restore::explore(&p);
             Ok(p.display().to_string())

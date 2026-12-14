@@ -67,7 +67,7 @@ impl View {
     /// holding one of its sources.
     fn show_folders(&mut self, job: &btu_jobs::Job) {
         let mut v = btu_jobs::folders::restorable(
-            std::path::Path::new(&job.destination),
+            &job.dest_path(),
             &job.name,
             &job.sources,
         );
@@ -124,7 +124,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             } else if j.kind == Kind::Folders {
                 let j = j.clone();
                 app.restore.show_folders(&j);
-            } else if std::path::Path::new(&j.destination).join("config").is_file() {
+            } else if j.dest_path().join("config").is_file() {
                 app.restore.repo = j.destination.clone();
                 load(app, ctx);
             }
@@ -219,7 +219,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             v.folder_job.is_none()
                                 && v.loaded_repo
                                     .as_ref()
-                                    .is_some_and(|r| same_path(r, &j.destination))
+                                    .is_some_and(|r| same_path(r, &j.dest_path().to_string_lossy()))
                         };
                         let r = style::select_card(ui, selected, |ui| {
                             ui.horizontal(|ui| {
@@ -255,7 +255,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             } else if j.kind.uses_repo() {
                                 load_repo = Some(j.destination.clone());
                             } else {
-                                explore(&j.destination);
+                                explore(j.dest_path());
                             }
                         }
                     }
@@ -498,7 +498,7 @@ fn same_path(a: &std::path::Path, b: &str) -> bool {
 fn folder_versions(app: &mut App, ui: &mut egui::Ui, job: &str) {
     let now = now_secs();
     let found = app.cfg.jobs.iter().find(|j| j.name == job).cloned();
-    let dest = found.as_ref().map(|j| j.destination.clone()).unwrap_or_default();
+    let dest = found.as_ref().map(|j| j.dest_path().display().to_string()).unwrap_or_default();
     ui.horizontal(|ui| {
         style::title(ui, icon::FOLDER, job);
         style::badge(
@@ -898,7 +898,15 @@ pub fn start_test(app: &mut App, ctx: &egui::Context) -> Result<String, String> 
 }
 
 pub fn load(app: &mut App, ctx: &egui::Context) {
-    let repo = PathBuf::from(app.restore.repo.trim());
+    // A destination that names its drive (`%SERIAL=…%`, `%LABEL=…%`) is
+    // read from wherever that drive is now.
+    let repo = match btu_jobs::volume::resolve(app.restore.repo.trim()) {
+        Ok(p) => PathBuf::from(p),
+        Err(e) => {
+            app.toast(format!("{}: {e}", app.restore.repo.trim()), false);
+            return;
+        }
+    };
     app.spawn(ctx, "Reading snapshots", None, move |_, _| {
         let r = Repo::open(&repo)
             .and_then(|r| r.snapshots())

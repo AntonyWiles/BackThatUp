@@ -409,7 +409,7 @@ impl Job {
     /// Partition only: the one file its backups go in (see
     /// [`backup_file_for`]).
     pub fn backup_file(&self) -> PathBuf {
-        backup_file_for(&self.name, &self.destination)
+        backup_file_for(&self.name, &crate::volume::resolve_or_raw(&self.destination))
     }
 
     /// Partition only: open its backups to add one, in the layout it uses.

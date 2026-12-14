@@ -1745,6 +1745,8 @@ impl App {
 }
 
 fn read_log(repo: &std::path::Path) -> Result<String, String> {
+    // A destination may name its drive (`%SERIAL=…%`): read it where it is now.
+    let repo = PathBuf::from(btu_jobs::volume::resolve(&repo.to_string_lossy())?);
     let dir = repo.join("logs");
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?

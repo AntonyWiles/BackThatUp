@@ -318,7 +318,7 @@ fn job_action(
             Ok(format!("'{name}' {}", if on { "enabled" } else { "disabled" }))
         }
         JobAct::OpenDest => {
-            let dest = app.cfg.jobs[i].destination.clone();
+            let dest = app.cfg.jobs[i].dest_path().display().to_string();
             if !Path::new(&dest).exists() {
                 return Err(format!("{dest} is not there yet; run the job first"));
             }
