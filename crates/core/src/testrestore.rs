@@ -146,6 +146,81 @@ pub fn test_restore(
     Ok(r)
 }
 
+/// Check every file of `snap` against the source as it was read during the
+/// backup: each chunk is read back from the backup once, decompressed and
+/// re-hashed, and must match the hash taken from the source's bytes; each
+/// file's chunks must add up to its size. The source isn't read again, so
+/// this costs one read of the backup. Returns the report and the chunks that
+/// read back correctly (a full check in the same run needn't read them again).
+pub fn check_against_source(
+    repo: &Repo,
+    snap: &Snapshot,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(Report, std::collections::HashSet<crate::snapshot::ChunkId>)> {
+    use std::collections::{HashMap, HashSet};
+    if snap.image.is_some() {
+        let r = test_restore_image(repo, snap, None, &mut |_, _, _| {})?;
+        return Ok((r, HashSet::new()));
+    }
+    let files: Vec<&Entry> = snap.entries.iter().filter(|e| e.kind == Kind::File).collect();
+    let mut seen = HashSet::new();
+    let ids: Vec<_> = files
+        .iter()
+        .flat_map(|e| e.chunks.iter().copied())
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let total: u64 = files.iter().map(|e| e.size).sum();
+    // Chunk -> its length, or why it can't be read back.
+    let mut read: HashMap<_, std::result::Result<u64, String>> = HashMap::with_capacity(ids.len());
+    let mut done = 0u64;
+    repo.read_chunks(&ids, &mut |_, id, r| {
+        let r = r.map(|d| d.len() as u64).map_err(|e| e.to_string());
+        if let Ok(n) = r {
+            done += n;
+            progress(done.min(total), total);
+        }
+        read.insert(*id, r);
+    })?;
+    let mut r = Report::default();
+    for e in &files {
+        r.checked += 1;
+        r.bytes += e.size;
+        let mut len = 0u64;
+        let mut bad = None;
+        for id in &e.chunks {
+            match read.get(id) {
+                Some(Ok(n)) => len += n,
+                Some(Err(why)) => {
+                    bad = Some(why.clone());
+                    break;
+                }
+                None => {
+                    bad = Some(format!("chunk {id} was not read"));
+                    break;
+                }
+            }
+        }
+        match bad {
+            Some(why) => r.failures.push(format!("{}: can't be read back: {why}", e.path)),
+            None if len != e.size => r
+                .failures
+                .push(format!("{}: reads back as {len} bytes, expected {}", e.path, e.size)),
+            None => r.identical += 1,
+        }
+    }
+    let good = read.into_iter().filter(|(_, v)| v.is_ok()).map(|(k, _)| k).collect();
+    repo.log(&format!(
+        "compare with source of {} files ({} bytes) from {}: {} identical, {} FAILED{}",
+        r.checked,
+        r.bytes,
+        snap.source,
+        r.identical,
+        r.failures.len(),
+        r.failures.iter().map(|f| format!("\n  {f}")).collect::<String>()
+    ));
+    Ok((r, good))
+}
+
 /// Sample-verify blocks of a raw partition image snapshot by reading,
 /// decompressing and re-hashing each chosen block (checking exact length).
 fn test_restore_image(

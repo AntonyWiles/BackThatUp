@@ -248,15 +248,16 @@ pub fn prune(
     report.chunks_kept = repo.chunk_ids()?.len() - unused.len();
 
     let total = unused.len();
-    for (i, id) in unused.iter().enumerate() {
-        report.bytes_freed += if dry_run {
-            repo.chunk_disk_size(id).unwrap_or(0)
-        } else {
-            repo.delete_chunk(id)?
-        };
-        report.chunks_removed += 1;
-        progress(i + 1, total);
+    if dry_run {
+        for id in &unused {
+            report.bytes_freed += repo.chunk_disk_size(id).unwrap_or(0);
+        }
+    } else if total > 0 {
+        progress(0, total);
+        report.bytes_freed += repo.delete_chunks(&unused.iter().copied().collect())?;
     }
+    report.chunks_removed = total;
+    progress(total, total);
     if !dry_run {
         repo.log(&format!(
             "prune: removed {} unused chunks and {} image files ({} bytes), kept {} chunks, cleaned {} temporary files",

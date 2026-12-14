@@ -53,6 +53,17 @@ pub fn verify(
     full: bool,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Report> {
+    verify_except(repo, full, &HashSet::new(), progress)
+}
+
+/// [`verify`], but a full check doesn't read again the chunks in `checked`
+/// (already read back and re-hashed in this run).
+pub fn verify_except(
+    repo: &mut Repo,
+    full: bool,
+    checked: &HashSet<ChunkId>,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<Report> {
     let mut report = Report {
         full,
         ..Default::default()
@@ -74,7 +85,7 @@ pub fn verify(
         Err(e) => report.bad_snapshots.push(e.to_string()),
     }
 
-    let stored: HashSet<ChunkId> = repo.chunk_ids()?.clone();
+    let stored: HashSet<ChunkId> = repo.chunk_ids()?;
     report.referenced = referenced.len();
     report.stored = stored.len();
     report.unreferenced = stored.difference(&referenced).count();
@@ -101,17 +112,17 @@ pub fn verify(
     }
 
     if full {
-        let mut ids: Vec<_> = stored.into_iter().collect();
-        ids.sort();
+        let ids: Vec<_> = stored.into_iter().filter(|id| !checked.contains(id)).collect();
         let total = ids.len() + readers.iter().map(|(_, r)| r.index.len()).sum::<usize>();
         let mut done = 0;
-        for id in &ids {
-            if let Err(e) = repo.get_chunk(id) {
+        repo.read_chunks(&ids, &mut |n, id, r| {
+            if let Err(e) = r {
                 report.damaged.push((*id, e.to_string()));
             }
-            done += 1;
+            done = n;
             progress(done, total);
-        }
+        })?;
+        report.damaged.sort_by_key(|d| d.0);
         for (name, r) in &mut readers {
             let mut bad = 0usize;
             let mut first = None;
@@ -139,8 +150,8 @@ pub fn remove_damaged(repo: &mut Repo, report: &Report) -> Result<usize> {
     let _lock = repo.lock("repair")?;
     let mut n = 0;
     let mut log = String::from("repair: removed damaged chunks");
+    repo.delete_chunks(&report.damaged.iter().map(|d| d.0).collect())?;
     for (id, why) in &report.damaged {
-        repo.delete_chunk(id)?;
         n += 1;
         log.push_str(&format!(
             "

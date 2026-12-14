@@ -452,14 +452,14 @@ fn verify_finds_a_damaged_repository() {
 
     // Flip a byte in every stored chunk: a full check must go red.
     let mut damaged = 0;
-    let mut stack = vec![repo.join("chunks")];
+    let mut stack = vec![repo.join("chunks"), repo.join("packs")];
     while let Some(d) = stack.pop() {
         for e in fs::read_dir(&d).unwrap().flatten() {
             let p = e.path();
             let name = p.file_name().unwrap().to_string_lossy().to_lowercase();
             if p.is_dir() {
                 stack.push(p);
-            } else if !name.ends_with(".tmp") {
+            } else if !name.ends_with(".tmp") && !name.ends_with(".idx") {
                 let mut b = fs::read(&p).unwrap();
                 if b.len() > 16 {
                     let mid = b.len() / 2;

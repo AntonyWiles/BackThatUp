@@ -241,11 +241,9 @@ fn test_restore_and_repair() {
         .find(|e| e.path == "d/f5.txt")
         .unwrap()
         .chunks[0];
-    let hex = victim.to_hex();
-    let cf = repo_dir.join("chunks").join(&hex[..2]).join(&hex);
+    let (cf, offset, len) = repo.chunk_location(&victim).unwrap();
     let mut b = fs::read(&cf).unwrap();
-    let last = b.len() - 1;
-    b[last] ^= 0xff;
+    b[(offset + len - 1) as usize] ^= 0xff;
     fs::write(&cf, b).unwrap();
     let r = testrestore::test_restore(&repo, &snap, None, None, false, &mut |_, _, _| {}).unwrap();
     assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
@@ -273,25 +271,24 @@ fn a_failed_chunk_write_fails_the_backup() {
     let t = TempDir::new("writefail");
     let src = t.0.join("src");
     fs::create_dir_all(&src).unwrap();
-    // Many small files (one chunk each); the last one's chunk can't be
-    // written. Written in the background, the error may surface while a
-    // later file is stored, or only at the end: either way the backup must
-    // fail rather than save a snapshot naming a chunk that isn't there.
+    // Many small files (one chunk each), and the chunks can't be written.
+    // Written in the background, the error may surface while a later file
+    // is stored, or only at the end: either way the backup must fail rather
+    // than save a snapshot naming a chunk that isn't there.
     for i in 0..40 {
         fs::write(src.join(format!("f{i:02}.txt")), format!("file {i}")).unwrap();
     }
-    let doomed = ChunkId::of(b"file 39").to_hex();
     let repo_dir = t.0.join("repo");
     let mut repo = Repo::init(&repo_dir, Compression::Max).unwrap();
-    // A file where the chunk's folder should be.
-    fs::write(repo_dir.join("chunks").join(&doomed[..2]), b"in the way").unwrap();
+    // A file where the packs folder should be.
+    fs::write(repo_dir.join("packs"), b"in the way").unwrap();
 
     let r = backup::backup(&mut repo, &src, &Ignore::new(), &mut none);
     assert!(r.is_err(), "backup should fail");
     assert!(repo.snapshots().unwrap().is_empty(), "no snapshot saved");
 
     // With the obstacle gone, the same repo object backs up fine.
-    fs::remove_file(repo_dir.join("chunks").join(&doomed[..2])).unwrap();
+    fs::remove_file(repo_dir.join("packs")).unwrap();
     let (_, snap, s) = backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
     assert_eq!(snap.files, 40);
     assert!(s.bytes_stored > 0);

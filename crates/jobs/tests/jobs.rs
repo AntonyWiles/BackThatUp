@@ -559,18 +559,42 @@ fn the_shared_skip_list_applies_to_jobs_that_use_it() {
     assert!(!rec.ok, "an unreadable config fails the run");
 }
 
-/// Every chunk file in a repository.
-fn chunk_files(repo: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for d in fs::read_dir(repo.join("chunks")).unwrap() {
-        let d = d.unwrap().path();
-        if d.is_dir() {
-            for f in fs::read_dir(&d).unwrap() {
-                out.push(f.unwrap().path());
-            }
-        }
+/// A stored chunk: its id and where its bytes are (packs hold many).
+#[derive(Debug, Clone, PartialEq)]
+struct StoredChunk {
+    id: String,
+    file: PathBuf,
+    offset: u64,
+    len: u64,
+}
+
+impl StoredChunk {
+    /// Flip the byte in the middle of the stored chunk.
+    fn damage(&self) {
+        let mut b = fs::read(&self.file).unwrap();
+        b[(self.offset + self.len / 2) as usize] ^= 0xFF;
+        fs::write(&self.file, b).unwrap();
     }
-    out.sort();
+
+    fn remove(&self, repo: &Path) {
+        let mut r = btu_core::Repo::open(repo).unwrap();
+        r.delete_chunk(&btu_core::snapshot::ChunkId::from_hex(&self.id).unwrap()).unwrap();
+    }
+}
+
+/// Every chunk stored in a repository, by id.
+fn chunk_files(repo: &Path) -> Vec<StoredChunk> {
+    let mut r = btu_core::Repo::open(repo).unwrap();
+    let mut out: Vec<StoredChunk> = r
+        .chunk_ids()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            let (file, offset, len) = r.chunk_location(id).unwrap();
+            StoredChunk { id: id.to_hex(), file, offset, len }
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
@@ -638,7 +662,7 @@ fn quick_verify_after_each_run_finds_missing_data() {
     // files it still has again, but the first snapshot's copy of f0 is gone
     // for good, and only the verify notices.
     for c in chunk_files(Path::new(&job.destination)) {
-        fs::remove_file(c).unwrap();
+        c.remove(Path::new(&job.destination));
     }
     fs::remove_file(t.0.join("src/f0.txt")).unwrap();
     let rec = runner::run_job(&store, &job, &mut |_| {});
@@ -673,7 +697,7 @@ fn a_job_warns_when_the_destination_lost_data() {
 
     // Lose one chunk while every source file is still there and unchanged.
     let chunks = chunk_files(Path::new(&job.destination));
-    fs::remove_file(&chunks[0]).unwrap();
+    chunks[0].remove(Path::new(&job.destination));
     let rec = runner::run_job(&store, &job, &mut |_| {});
     // Stored again, so the backup is complete and the verify passes, but
     // the run says the destination lost data, first thing.
@@ -708,7 +732,7 @@ fn full_verify_runs_when_due_and_finds_damage() {
     // Damage a chunk. Not due again yet, and a quick check (off here
     // anyway) can't see damage, so the run passes.
     let chunks = chunk_files(Path::new(&job.destination));
-    fs::write(&chunks[0], b"not what was stored").unwrap();
+    chunks[0].damage();
     let rec = runner::run_job(&store, &job, &mut |_| {});
     assert!(rec.ok, "{}", rec.summary);
     assert!(!rec.summary.contains("full check"), "not due: {}", rec.summary);
@@ -729,7 +753,7 @@ fn full_verify_runs_when_due_and_finds_damage() {
 
     // Repaired (the damaged chunk removed) and the file changed so the
     // backup stores it again: the full check passes and is recorded.
-    fs::remove_file(&chunks[0]).unwrap();
+    chunks[0].remove(Path::new(&job.destination));
     for i in 0..5 {
         write(&t.0.join("src").join(format!("f{i}.txt")), &format!("new {i} ").repeat(1000));
     }

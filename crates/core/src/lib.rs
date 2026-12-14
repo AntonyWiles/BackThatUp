@@ -27,6 +27,7 @@ pub mod ntfsimg;
 pub mod ntfsresize;
 pub mod ignore;
 pub mod object;
+pub mod pack;
 pub mod partition;
 pub mod pipeline;
 pub mod protect;

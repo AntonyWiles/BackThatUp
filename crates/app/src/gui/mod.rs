@@ -337,9 +337,6 @@ pub struct App {
     disks: disks::View,
     /// Restart (true) or shut down (false) waiting to be confirmed.
     rec_confirm: Option<bool>,
-    /// Jobs asked to run while not administrator, waiting for the user to
-    /// restart elevated or run them anyway (without shadow copies).
-    unelevated_run: Option<Vec<Job>>,
     /// Open tabs; `tab` is always `tabs[cur]`'s page.
     tabs: Vec<chrome::BTab>,
     cur: usize,
@@ -487,7 +484,6 @@ impl App {
             rec: recovery::View::default(),
             disks: disks::View::default(),
             rec_confirm: None,
-            unelevated_run: None,
             tabs: vec![chrome::BTab::new(chrome::Place::Page(Tab::Home))],
             cur: 0,
             icons: icons::Icons::new(ctx),
@@ -794,54 +790,6 @@ impl App {
         if jobs.is_empty() {
             return;
         }
-        // Without administrator rights there is no shadow copy: say so
-        // before starting, not in the summary at the end.
-        if !self.recovery
-            && jobs.iter().any(|j| j.vss != btu_jobs::config::Vss::Off)
-            && !crate::elevate::is_elevated()
-        {
-            self.unelevated_run = Some(jobs);
-            return;
-        }
-        self.start_jobs(ctx, jobs);
-    }
-
-    /// Asks what to do with jobs started while not administrator.
-    fn unelevated_window(&mut self, ctx: &egui::Context) {
-        let Some(jobs) = self.unelevated_run.clone() else { return };
-        let what = if jobs.len() == 1 { format!("'{}'", jobs[0].name) } else { format!("{} jobs", jobs.len()) };
-        let mut close = false;
-        egui::Window::new("Not running as administrator")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(format!(
-                    "BTU isn't running as administrator, so {what} can't use a shadow copy.\n\
-                     Files that are open or locked (a running WSL or virtual machine disk, for one) \
-                     are read live: they may be skipped or saved half-changed."
-                ));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if style::primary(ui, true, icon::SHIELD, "Restart as administrator").clicked() {
-                        close = true;
-                        prefs::restart_as_admin(self, ctx);
-                    }
-                    if ui.button("Run anyway").clicked() {
-                        close = true;
-                        self.start_jobs(ctx, jobs.clone());
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
-                });
-            });
-        if close {
-            self.unelevated_run = None;
-        }
-    }
-
-    fn start_jobs(&mut self, ctx: &egui::Context, jobs: Vec<Job>) {
         let store = self.store.clone();
         let title = if jobs.len() == 1 {
             format!("Running '{}'", jobs[0].name)
@@ -1279,7 +1227,6 @@ impl App {
             self.drag_out = Some(paths);
         }
         self.running_window(&ctx);
-        self.unelevated_window(&ctx);
         self.toast_area(&ctx);
         // Drops only count on the tab they were made on.
         self.drops.clear();

@@ -397,6 +397,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
             let mut warnings = 0u64;
             let mut counts = Counts::default();
             let mut unreadable: Vec<String> = Vec::new();
+            let mut compared: HashSet<btu_core::snapshot::ChunkId> = HashSet::new();
             let mut failed = Vec::new();
             // Destination lost data: shown first, even when the run fails.
             let mut lost: Vec<String> = Vec::new();
@@ -479,20 +480,41 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                             lost.push(restored_warning(src, &snap.restored));
                         }
                         if job.test_restore > 0 || job.compare_source {
-                            let what = if job.compare_source {
-                                "reading every file back and comparing it with the source"
+                            let label = checks.first_label();
+                            let r = if job.compare_source {
+                                // One read of the backup, checked against the
+                                // hashes taken from the source while it was read.
+                                progress(&format!("{label}: reading the backup back  {src}"));
+                                let mut last = std::time::Instant::now();
+                                testrestore::check_against_source(&repo, &snap, &mut |done, total| {
+                                    if last.elapsed().as_millis() >= 500 || done == total {
+                                        last = std::time::Instant::now();
+                                        let pct = if total > 0 { done as f64 * 100.0 / total as f64 } else { 100.0 };
+                                        progress(&format!(
+                                            "{label}: {} of {} read back ({pct:.0}%)  {src}",
+                                            btu_core_human(done),
+                                            btu_core_human(total)
+                                        ));
+                                    }
+                                })
+                                .map(|(t, good)| {
+                                    compared.extend(good);
+                                    t
+                                })
                             } else {
-                                "restoring a sample of files and comparing them with the source"
+                                progress(&format!(
+                                    "{label}: restoring a sample of files and comparing them with the source  {src}"
+                                ));
+                                testrestore::test_restore(
+                                    &repo,
+                                    &snap,
+                                    Some(job.test_restore as usize),
+                                    None,
+                                    false,
+                                    &mut |_, _, _| {},
+                                )
                             };
-                            progress(&format!("{}: {what}  {src}", checks.first_label()));
-                            match testrestore::test_restore(
-                                &repo,
-                                &snap,
-                                (!job.compare_source).then_some(job.test_restore as usize),
-                                None,
-                                false,
-                                &mut |_, _, _| {},
-                            ) {
+                            match r {
                                 Ok(t) if t.ok() => {
                                     if job.compare_source {
                                         let m = format!("{src}: verified against the source ({} files)", t.checked);
@@ -540,7 +562,7 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                     ));
                 }
             }
-            match verify_after_run(store, job, &checks, &mut repo, &mut *progress) {
+            match verify_after_run(store, job, &checks, &mut repo, &compared, &mut *progress) {
                 Ok(Some(p)) => parts.push(p),
                 Ok(None) => {}
                 Err(e) => failed.push(e),
@@ -1391,6 +1413,7 @@ fn verify_after_run(
     job: &Job,
     checks: &Checks,
     repo: &mut Repo,
+    compared: &std::collections::HashSet<btu_core::snapshot::ChunkId>,
     progress: Progress,
 ) -> Result<Option<String>, String> {
     if checks.file.is_none() {
@@ -1403,7 +1426,7 @@ fn verify_after_run(
     } else {
         progress(&format!("{label}: checking that every snapshot's data is there"));
     }
-    let r = verify::verify(repo, full, &mut |done, total| {
+    let r = verify::verify_except(repo, full, compared, &mut |done, total| {
         if done % 256 == 0 || done == total {
             progress(&format!("{label}: re-reading, {}", blocks_done(done as u64, total as u64)));
         }

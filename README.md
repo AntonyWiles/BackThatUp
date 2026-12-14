@@ -164,10 +164,17 @@ crates/
 ### Repository format
 A backup destination is a folder (local disk, USB, network share) holding:
 - `config`: JSON with format version, repository id, compression, chunk sizes
-- `chunks/ab/abcdâ€¦`: file contents split into chunks of 256 KiBâ€“4 MiB
-  (about 1 MiB on average) at content-defined boundaries (FastCDC). Each chunk
-  is named by the BLAKE3 hash of its contents, so identical data is stored
-  once, even across files and snapshots.
+- `packs/<name>.pack` and `<name>.idx`: file contents split into chunks of
+  256 KiB–4 MiB (about 1 MiB on average) at content-defined boundaries
+  (FastCDC), stored back to back in packs of up to 512 MiB, so a 175 GB file
+  is a few hundred files on the destination rather than hundreds of
+  thousands. Each `.idx` lists the chunks in its pack. A chunk is identified
+  by the BLAKE3 hash of its contents, so identical data is stored once, even
+  across files and snapshots. Pruning rewrites a pack without its unused
+  chunks.
+- `chunks/ab/abcd…`: one file per chunk, from destinations made before packs
+  (format 1); still read, never written. A destination gets format 2 when new
+  chunks are first added, and older versions of BTU then refuse it.
 - `snapshots/<id>`: one per backup run: the file tree (paths, sizes, times,
   attributes) and the chunk list for each file.
 

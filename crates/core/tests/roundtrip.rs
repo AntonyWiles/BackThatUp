@@ -191,11 +191,9 @@ fn backup_change_restore_verify() {
         .find(|e| e.path == "big.bin")
         .unwrap()
         .chunks[0];
-    let hex = victim.to_hex();
-    let chunk_file = repo_dir.join("chunks").join(&hex[..2]).join(&hex);
+    let (chunk_file, offset, len) = repo.chunk_location(&victim).unwrap();
     let mut bytes = fs::read(&chunk_file).unwrap();
-    let mid = bytes.len() / 2;
-    bytes[mid] ^= 0x01;
+    bytes[(offset + len / 2) as usize] ^= 0x01;
     fs::write(&chunk_file, bytes).unwrap();
 
     let mut repo = Repo::open(&repo_dir).unwrap();
@@ -215,7 +213,8 @@ fn backup_change_restore_verify() {
     assert_eq!(st.errors.len(), 1);
 
     // Delete a chunk: quick verify catches that.
-    fs::remove_file(&chunk_file).unwrap();
+    let mut repo = Repo::open(&repo_dir).unwrap();
+    repo.delete_chunk(&victim).unwrap();
     let mut repo = Repo::open(&repo_dir).unwrap();
     let r = verify::verify(&mut repo, false, &mut |_, _| {}).unwrap();
     assert_eq!(r.missing, vec![victim]);

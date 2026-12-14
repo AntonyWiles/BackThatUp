@@ -353,18 +353,47 @@ fn number_before(out: &str, label: &str) -> u64 {
     panic!("{label:?} not in:\n{out}");
 }
 
-/// Chunk files in a repository.
-fn chunk_files(repo: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for sub in fs::read_dir(repo.join("chunks")).unwrap() {
-        let sub = sub.unwrap().path();
-        if sub.is_dir() {
-            for f in fs::read_dir(&sub).unwrap() {
-                out.push(f.unwrap().path());
-            }
-        }
+/// A stored chunk: its id and where its bytes are (packs hold many).
+#[derive(Debug, Clone, PartialEq)]
+struct StoredChunk {
+    id: String,
+    file: PathBuf,
+    offset: u64,
+    len: u64,
+}
+
+impl StoredChunk {
+    fn raw(&self) -> Vec<u8> {
+        let b = fs::read(&self.file).unwrap();
+        b[self.offset as usize..(self.offset + self.len) as usize].to_vec()
     }
-    out.sort();
+
+    /// Flip the byte in the middle of the stored chunk.
+    fn damage(&self) {
+        let mut b = fs::read(&self.file).unwrap();
+        b[(self.offset + self.len / 2) as usize] ^= 0xFF;
+        fs::write(&self.file, b).unwrap();
+    }
+
+    fn remove(&self, repo: &Path) {
+        let mut r = btu_core::Repo::open(repo).unwrap();
+        r.delete_chunk(&btu_core::snapshot::ChunkId::from_hex(&self.id).unwrap()).unwrap();
+    }
+}
+
+/// Every chunk stored in a repository, by id.
+fn chunk_files(repo: &Path) -> Vec<StoredChunk> {
+    let mut r = btu_core::Repo::open(repo).unwrap();
+    let mut out: Vec<StoredChunk> = r
+        .chunk_ids()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            let (file, offset, len) = r.chunk_location(id).unwrap();
+            StoredChunk { id: id.to_hex(), file, offset, len }
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
@@ -682,7 +711,7 @@ fn init_each_compression_level() {
         t.backup(&repo, &src, &[]);
         let chunks = chunk_files(&repo);
         assert_eq!(chunks.len(), 1);
-        let obj = fs::read(&chunks[0]).unwrap();
+        let obj = chunks[0].raw();
         assert_eq!(&obj[..4], b"BTUO");
         assert_eq!(obj[5] & 1, flag, "{level}: compressed flag");
         if flag == 0 {
@@ -912,7 +941,7 @@ fn backup_compression_option_applies_to_this_run_only() {
     t.backup(&repo, &src, &["--compression", "none"]);
     let chunks = chunk_files(&repo);
     assert_eq!(chunks.len(), 1);
-    assert_eq!(fs::read(&chunks[0]).unwrap()[5] & 1, 0, "stored uncompressed");
+    assert_eq!(chunks[0].raw()[5] & 1, 0, "stored uncompressed");
     let cfg: serde_json::Value =
         serde_json::from_slice(&fs::read(repo.join("config")).unwrap()).unwrap();
     assert_eq!(cfg["compression"], "balanced", "repository setting unchanged");
@@ -1055,8 +1084,8 @@ fn verify_quick_and_full() {
 
     // A chunk that has gone missing is found by the quick check.
     let victim = chunk_files(&repo)[0].clone();
-    fs::remove_file(&victim).unwrap();
-    let name = victim.file_name().unwrap().to_string_lossy().into_owned();
+    victim.remove(&repo);
+    let name = victim.id.clone();
     t.run(&["verify", s(&repo)])
         .fails("FAILED - 1 missing")
         .says(&format!("missing chunk: {name}"));
@@ -1075,13 +1104,10 @@ fn corrupt_chunk_is_found_repaired_and_healed() {
     // Damage the largest chunk (part of big.bin, stored uncompressed).
     let victim = chunk_files(&repo)
         .into_iter()
-        .max_by_key(|p| fs::metadata(p).unwrap().len())
+        .max_by_key(|c| c.len)
         .unwrap();
-    let mut data = fs::read(&victim).unwrap();
-    let mid = data.len() / 2;
-    data[mid] ^= 0xFF;
-    fs::write(&victim, &data).unwrap();
-    let name = victim.file_name().unwrap().to_string_lossy().into_owned();
+    victim.damage();
+    let name = victim.id.clone();
 
     // The quick check only looks for presence, so it passes.
     t.run(&["verify", s(&repo)]).ok();
@@ -1093,7 +1119,7 @@ fn corrupt_chunk_is_found_repaired_and_healed() {
     t.run(&["test-restore", s(&repo), "--all"]).fails("files FAILED");
 
     t.run(&["verify", s(&repo), "--full", "--repair"]).fails("removed 1 damaged chunks");
-    assert!(!victim.exists(), "damaged chunk removed");
+    assert!(!chunk_files(&repo).iter().any(|c| c.id == victim.id), "damaged chunk removed");
     t.run(&["verify", s(&repo)])
         .fails("1 missing")
         .says(&format!("missing chunk: {name}"));
@@ -1101,7 +1127,7 @@ fn corrupt_chunk_is_found_repaired_and_healed() {
     // The next backup stores the chunk again from the unchanged original.
     let (_, r) = t.backup(&repo, &src, &[]);
     assert_eq!(number_before(&r.out, "new chunks"), 1, "{}", r.out);
-    assert!(victim.exists());
+    assert!(chunk_files(&repo).iter().any(|c| c.id == victim.id));
     t.run(&["verify", s(&repo), "--full"]).ok().says("OK");
     for (snap, dir) in [(id1.as_str(), "out1"), ("latest", "out2")] {
         let out = t.p(dir);
