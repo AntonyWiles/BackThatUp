@@ -234,7 +234,8 @@ pub fn run_job_isolated(store: &Store, job: &Job, progress: Progress) -> RunReco
         .args(["run", &job.name, "--progress"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        // Kept: a process that aborts (out of memory, say) says why only here.
+        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
     let mut child = match child {
@@ -242,6 +243,25 @@ pub fn run_job_isolated(store: &Store, job: &Job, progress: Progress) -> RunReco
         Err(e) => return fail(format!("could not start the job process: {e}")),
     };
     let out = child.stdout.take();
+    // Read on its own thread so a chatty stderr can never fill its pipe and
+    // stall the child. Only the last few lines are kept.
+    let err_tail = child.stderr.take().map(|err| {
+        std::thread::spawn(move || {
+            let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+            for line in std::io::BufReader::new(err).lines() {
+                let Ok(line) = line else { break };
+                let line = line.trim().to_string();
+                if line.is_empty() {
+                    continue;
+                }
+                if tail.len() == 3 {
+                    tail.pop_front();
+                }
+                tail.push_back(line.chars().take(300).collect());
+            }
+            Vec::from(tail).join("; ")
+        })
+    });
     let child = std::sync::Arc::new(std::sync::Mutex::new(child));
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     running_list().push(Running {
@@ -285,13 +305,28 @@ pub fn run_job_isolated(store: &Store, job: &Job, progress: Progress) -> RunReco
         Some(m) => format!("{summary}; {m}"),
         None => summary,
     };
+    let said = err_tail.and_then(|t| t.join().ok()).unwrap_or_default();
     match rec {
         Some(r) => r,
         None if stopped => fail(with_cleanup("Stopped".into())),
         None => fail(with_cleanup(format!(
-            "the job process ended without a result (exit code {})",
-            code.map_or("none".into(), |c| c.to_string())
+            "the job process ended without a result (exit code {}{}){}",
+            code.map_or("none".into(), |c| c.to_string()),
+            code.and_then(exit_meaning).map_or(String::new(), |m| format!(", {m}")),
+            if said.is_empty() { String::new() } else { format!(": {said}") }
         ))),
+    }
+}
+
+/// What a Windows exit code means, for the crashes a job process can have.
+fn exit_meaning(code: i32) -> Option<&'static str> {
+    match code as u32 {
+        0xC000_0409 => Some("the program aborted itself"),
+        0xC000_00FD => Some("stack overflow"),
+        0xC000_0005 => Some("access violation"),
+        0xC000_0017 | 0xC000_012D => Some("out of memory"),
+        0xC000_0374 => Some("heap corruption"),
+        _ => None,
     }
 }
 

@@ -481,6 +481,12 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
             };
             let n = jobs.len();
             app.run_jobs(ctx, jobs);
+            if app.unelevated_run.is_some() {
+                return Ok(json!(
+                    "not started: BTU isn't running as administrator (no shadow copies); \
+                     the window asks the user to restart as administrator or run anyway"
+                ));
+            }
             Ok(json!(format!("started {n} job(s)")))
         }
         "job_toggle" => {

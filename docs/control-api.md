@@ -242,6 +242,10 @@ btu.exe ctl wait
 | `wait [timeout_ms=]` | reply once nothing is running (default 10 minutes); the reply includes the last message |
 | `log_show repo=` | show a destination's log (then `wait`) |
 
+If the window isn't running as administrator and a job uses shadow copies,
+`run_job`/`run_all` start nothing: the reply says so and the window asks the
+user to restart as administrator or run anyway.
+
 Only one thing runs at a time: a run refused with "something is already
 running" needs a `wait` first. Long commands reply "(use wait)": send `wait`,
 then read `state`.
