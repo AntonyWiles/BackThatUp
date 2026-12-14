@@ -22,11 +22,14 @@ try {
     $built = Join-Path $root 'target\release\btu.exe'
     $dist = Join-Path $root 'dist\btu.exe'
     Get-Process btu -ErrorAction SilentlyContinue | ForEach-Object {
+        $p = $_.Id
         try {
-            Stop-Process -Id $_.Id -Force -ErrorAction Stop
-            Wait-Process -Id $_.Id -Timeout 10 -ErrorAction SilentlyContinue
+            Stop-Process -Id $p -Force -ErrorAction Stop
+            Wait-Process -Id $p -Timeout 10 -ErrorAction SilentlyContinue
         } catch {
-            throw "btu (pid $($_.Id)) is running as administrator; close it and run this again"
+            # Never leave a second btu.exe behind in target.
+            Remove-Item $built -Force -ErrorAction SilentlyContinue
+            throw "btu (pid $p) is running as administrator; close it and run this again"
         }
     }
     New-Item -ItemType Directory -Force (Split-Path $dist) | Out-Null

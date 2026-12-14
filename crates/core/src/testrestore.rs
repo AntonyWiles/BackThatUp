@@ -82,10 +82,19 @@ pub fn test_restore(
         r.checked += 1;
         r.bytes += e.size;
         let original = source.join(e.path.replace('/', "\\"));
-        let restored = match scratch {
+        // Restored data is checked a piece at a time: files can be far
+        // bigger than memory.
+        let outcome = match scratch {
             Some(dir) => {
                 let dest = dir.join(format!("{i:06}"));
-                let r = restore_file(repo, e, &dest).and_then(|()| fs::read(&dest).ctx(&dest));
+                let out = restore_file(repo, e, &dest).and_then(|()| {
+                    let mut f = File::open(&dest).ctx(&dest)?;
+                    let mut buf = vec![0u8; PIECE];
+                    check_against_original(&original, e, &mut || {
+                        let n = f.read(&mut buf).ctx(&dest)?;
+                        Ok((n > 0).then(|| buf[..n].to_vec()))
+                    })
+                });
                 // Read-only copies would block cleaning up the scratch folder.
                 if let Ok(md) = fs::metadata(&dest) {
                     let mut perm = md.permissions();
@@ -93,28 +102,21 @@ pub fn test_restore(
                     perm.set_readonly(false);
                     let _ = fs::set_permissions(&dest, perm);
                 }
-                r
+                out
             }
-            None => read_from_repo(repo, e),
-        };
-        let data = match restored {
-            Ok(d) => d,
-            Err(err) => {
-                r.failures
-                    .push(format!("{}: restore failed: {err}", e.path));
-                continue;
+            None => {
+                let mut ids = e.chunks.iter();
+                check_against_original(&original, e, &mut || {
+                    ids.next().map(|id| repo.get_chunk(id)).transpose()
+                })
             }
         };
-        if data.len() as u64 != e.size {
-            r.failures.push(format!(
-                "{}: restored {} bytes, expected {}",
-                e.path,
-                data.len(),
-                e.size
-            ));
-            continue;
-        }
-        match same_as_original(&original, e, &data) {
+        match outcome {
+            Err(err) => r.failures.push(format!("{}: restore failed: {err}", e.path)),
+            Ok(Compare::WrongLength(n)) => r.failures.push(format!(
+                "{}: restored {n} bytes, expected {}",
+                e.path, e.size
+            )),
             Ok(Compare::Identical) => r.identical += 1,
             Ok(Compare::Changed) => r.changed_since += 1,
             Ok(Compare::Gone) => r.original_gone += 1,
@@ -122,8 +124,6 @@ pub fn test_restore(
                 "{}: restored copy differs from the unchanged original at byte {at}",
                 e.path
             )),
-            // Can't read the original (locked...): not a backup problem.
-            Err(_) => r.changed_since += 1,
         }
     }
 
@@ -188,51 +188,92 @@ fn test_restore_image(
     Ok(r)
 }
 
-fn read_from_repo(repo: &Repo, e: &Entry) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(e.size as usize);
-    for id in &e.chunks {
-        out.extend_from_slice(&repo.get_chunk(id)?);
-    }
-    Ok(out)
-}
+/// How much of a scratch copy is read at a time.
+const PIECE: usize = 1 << 20;
 
 enum Compare {
     Identical,
+    /// The original changed after the backup (or can't be read).
     Changed,
     Gone,
     Differs(u64),
+    /// The restored data has this many bytes instead of the entry's size.
+    WrongLength(u64),
 }
 
-fn same_as_original(path: &Path, e: &Entry, data: &[u8]) -> std::io::Result<Compare> {
-    let md = match fs::metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Compare::Gone),
-        Err(err) => return Err(err),
+/// Read all of the restored data from `next` (each call gives the next
+/// piece, `None` at the end) and compare it with the original at `path`,
+/// never holding more than one piece of either in memory. The restored data
+/// is always read to the end, so every chunk is checked even when the
+/// original can't be compared.
+fn check_against_original(
+    path: &Path,
+    e: &Entry,
+    next: &mut dyn FnMut() -> Result<Option<Vec<u8>>>,
+) -> Result<Compare> {
+    let mut orig = match fs::metadata(path) {
+        Ok(md) if md.len() == e.size && crate::backup::mtime_ns(&md) == e.mtime_ns => {
+            match File::open(path) {
+                Ok(f) => Ok(f),
+                // Can't read the original (locked...): not a backup problem.
+                Err(_) => Err(Compare::Changed),
+            }
+        }
+        Ok(_) => Err(Compare::Changed),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(Compare::Gone),
+        Err(_) => Err(Compare::Changed),
     };
-    if md.len() != e.size || crate::backup::mtime_ns(&md) != e.mtime_ns {
-        return Ok(Compare::Changed);
-    }
-    let mut f = File::open(path)?;
-    let mut buf = vec![0u8; 1 << 20];
-    let mut pos = 0usize;
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let mut total = 0u64;
+    let mut differs: Option<u64> = None;
+    let mut theirs = Vec::new();
+    while let Some(piece) = next()? {
+        if let (Ok(f), None) = (&mut orig, differs) {
+            theirs.resize(piece.len(), 0);
+            match read_full(f, &mut theirs) {
+                Ok(n) => {
+                    let same = n.min(piece.len());
+                    if let Some(i) = (0..same).find(|&i| piece[i] != theirs[i]) {
+                        differs = Some(total + i as u64);
+                    } else if n < piece.len() {
+                        differs = Some(total + n as u64);
+                    }
+                }
+                Err(_) => orig = Err(Compare::Changed),
+            }
         }
-        let end = (pos + n).min(data.len());
-        if let Some(i) = (0..end - pos).find(|&i| buf[i] != data[pos + i]) {
-            return Ok(Compare::Differs((pos + i) as u64));
-        }
-        if pos + n > data.len() {
-            return Ok(Compare::Differs(data.len() as u64));
-        }
-        pos += n;
+        total += piece.len() as u64;
     }
-    if pos != data.len() {
-        return Ok(Compare::Differs(pos as u64));
+    if total != e.size {
+        return Ok(Compare::WrongLength(total));
     }
-    Ok(Compare::Identical)
+    let mut f = match orig {
+        Ok(f) => f,
+        Err(c) => return Ok(c),
+    };
+    if let Some(at) = differs {
+        return Ok(Compare::Differs(at));
+    }
+    // The original is longer than what was restored.
+    let mut one = [0u8; 1];
+    match f.read(&mut one) {
+        Ok(0) => Ok(Compare::Identical),
+        Ok(_) => Ok(Compare::Differs(total)),
+        Err(_) => Ok(Compare::Changed),
+    }
+}
+
+/// Fill `buf` from `f` as far as it goes; fewer bytes only at the end.
+fn read_full(f: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(n)
 }
 
 /// Fisher-Yates with xorshift: good enough to pick a sample.
@@ -243,5 +284,59 @@ fn shuffle<T>(v: &mut [T], seed: u64) {
         x ^= x >> 7;
         x ^= x << 17;
         v.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::Kind;
+
+    /// Feed `data` to the comparison in pieces of `piece` bytes.
+    fn check(path: &Path, e: &Entry, data: &[u8], piece: usize) -> Compare {
+        let mut parts = data.chunks(piece).map(<[u8]>::to_vec);
+        check_against_original(path, e, &mut || Ok(parts.next())).unwrap()
+    }
+
+    #[test]
+    fn compares_restored_data_piece_by_piece() {
+        let dir = std::env::temp_dir().join(format!("btu-testrestore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.bin");
+        let orig: Vec<u8> = (0..10_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        fs::write(&path, &orig).unwrap();
+        let md = fs::metadata(&path).unwrap();
+        let e = Entry {
+            path: "f.bin".into(),
+            kind: Kind::File,
+            size: orig.len() as u64,
+            mtime_ns: crate::backup::mtime_ns(&md),
+            attrs: 0,
+            chunks: Vec::new(),
+        };
+
+        for piece in [1, 333, 4096, 10_000, 20_000] {
+            assert!(matches!(check(&path, &e, &orig, piece), Compare::Identical));
+        }
+        let mut bad = orig.clone();
+        bad[5_000] ^= 1;
+        assert!(matches!(check(&path, &e, &bad, 777), Compare::Differs(5_000)));
+        assert!(matches!(check(&path, &e, &orig[..9_000], 777), Compare::WrongLength(9_000)));
+        let mut longer = orig.clone();
+        longer.push(0);
+        assert!(matches!(check(&path, &e, &longer, 777), Compare::WrongLength(10_001)));
+
+        // An original whose size changed can't be compared, but the
+        // restored data is still read to the end and its length checked.
+        let mut grown = orig.clone();
+        grown.push(1);
+        fs::write(&path, &grown).unwrap();
+        assert!(matches!(check(&path, &e, &orig, 777), Compare::Changed));
+        assert!(matches!(check(&path, &e, &orig[..10], 777), Compare::WrongLength(10)));
+
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(check(&path, &e, &orig, 777), Compare::Gone));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
