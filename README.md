@@ -89,8 +89,10 @@ The explorer plan is in `docs\plans\explorer\PLAN.md`.
   read the sources again from the same shadow copies and compare every block
   with what was stored, and read every block the new backup needs back off
   the backup disk, bypassing the Windows file cache. For a versioned job,
-  every file of the new snapshot is restored in memory and compared with the
-  original. A difference fails the run. The checks after a run go in this
+  only the data the run added is read back and checked against the hashes
+  taken from the source as it was read; unchanged files (same size and
+  modified time) are neither read from the source nor read back, so an
+  incremental run costs about what changed. A difference fails the run. The checks after a run go in this
   order (compare with source or test restore, then the quick or full check),
   and the status line names each one, as "check 2 of 2: full check".
 - **Destinations** page: every job's destination, whether it can be

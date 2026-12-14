@@ -157,19 +157,42 @@ pub fn check_against_source(
     snap: &Snapshot,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(Report, std::collections::HashSet<crate::snapshot::ChunkId>)> {
+    check_new_against_source(repo, snap, None, progress)
+}
+
+/// [`check_against_source`], limited to the chunks in `only` when given:
+/// the data a backup run wrote (each chunk with its length). Everything else in the snapshot was already
+/// in the backup before this run (and checked when it was written), so an
+/// incremental run reads back only what it added. Files with none of those
+/// chunks aren't checked; a file with some is checked on those chunks only.
+pub fn check_new_against_source(
+    repo: &Repo,
+    snap: &Snapshot,
+    only: Option<&std::collections::HashMap<crate::snapshot::ChunkId, u64>>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(Report, std::collections::HashSet<crate::snapshot::ChunkId>)> {
     use std::collections::{HashMap, HashSet};
     if snap.image.is_some() {
         let r = test_restore_image(repo, snap, None, &mut |_, _, _| {})?;
         return Ok((r, HashSet::new()));
     }
-    let files: Vec<&Entry> = snap.entries.iter().filter(|e| e.kind == Kind::File).collect();
+    let wanted = |id: &crate::snapshot::ChunkId| only.is_none_or(|o| o.contains_key(id));
+    let files: Vec<&Entry> = snap
+        .entries
+        .iter()
+        .filter(|e| e.kind == Kind::File && (only.is_none() || e.chunks.iter().any(wanted)))
+        .collect();
     let mut seen = HashSet::new();
     let ids: Vec<_> = files
         .iter()
         .flat_map(|e| e.chunks.iter().copied())
-        .filter(|id| seen.insert(*id))
+        .filter(|id| wanted(id) && seen.insert(*id))
         .collect();
-    let total: u64 = files.iter().map(|e| e.size).sum();
+    // Progress counts the bytes read back, so the total is what will be read.
+    let total: u64 = match only {
+        Some(o) => ids.iter().filter_map(|id| o.get(id)).sum(),
+        None => files.iter().map(|e| e.size).sum(),
+    };
     // Chunk -> its length, or why it can't be read back.
     let mut read: HashMap<_, std::result::Result<u64, String>> = HashMap::with_capacity(ids.len());
     let mut done = 0u64;
@@ -187,7 +210,10 @@ pub fn check_against_source(
         r.bytes += e.size;
         let mut len = 0u64;
         let mut bad = None;
-        for id in &e.chunks {
+        // A file that also holds older chunks can't be summed up to its
+        // size without reading them; its new chunks are still checked.
+        let whole = e.chunks.iter().all(wanted);
+        for id in e.chunks.iter().filter(|id| wanted(id)) {
             match read.get(id) {
                 Some(Ok(n)) => len += n,
                 Some(Err(why)) => {
@@ -202,7 +228,7 @@ pub fn check_against_source(
         }
         match bad {
             Some(why) => r.failures.push(format!("{}: can't be read back: {why}", e.path)),
-            None if len != e.size => r
+            None if whole && len != e.size => r
                 .failures
                 .push(format!("{}: reads back as {len} bytes, expected {}", e.path, e.size)),
             None => r.identical += 1,

@@ -36,6 +36,9 @@ pub struct Stats {
     /// so their chunks were reused without reading them.
     pub unchanged_files: u64,
     pub new_chunks: u64,
+    /// The chunks this run added to the repository, with their lengths:
+    /// all a compare with the source needs to read back.
+    pub new_ids: HashMap<ChunkId, u64>,
     /// Bytes written to the repository (after dedup and compression).
     pub bytes_stored: u64,
     pub skipped_links: u64,
@@ -331,7 +334,7 @@ fn run(
                     stats.unchanged_files += 1;
                     c
                 }
-                None => match store_file(repo, &path, &shown(&path), size, params, stats) {
+                None => match store_file(repo, &path, &shown(&path), size, params, stats, progress) {
                     Ok((c, read)) => {
                         // What was read is what was stored. A folder's
                         // listing can be behind the file itself (NTFS
@@ -407,6 +410,7 @@ fn store_file(
     size: u64,
     params: crate::repo::ChunkerParams,
     stats: &mut Stats,
+    progress: &mut dyn FnMut(&Progress),
 ) -> std::result::Result<(Vec<ChunkId>, u64), StoreError> {
     let mut file = File::open(path).map_err(|e| Error::io(shown, e))?;
     let mut chunks = Vec::new();
@@ -418,8 +422,10 @@ fn store_file(
                stats: &mut Stats|
      -> std::result::Result<ChunkId, StoreError> {
         let id = ChunkId::of(&data);
+        let len = data.len() as u64;
         if repo.queue_chunk(id, data).map_err(StoreError::Repo)? {
             stats.new_chunks += 1;
+            stats.new_ids.insert(id, len);
         }
         Ok(id)
     };
@@ -429,6 +435,7 @@ fn store_file(
         let mut buf = Vec::with_capacity(size as usize);
         file.read_to_end(&mut buf).map_err(|e| Error::io(shown, e))?;
         read += buf.len() as u64;
+        stats.bytes_read += buf.len() as u64;
         chunks.push(put(repo, buf, stats)?);
     } else {
         let cdc = StreamCDC::new(
@@ -437,14 +444,21 @@ fn store_file(
             params.avg as usize,
             params.max as usize,
         );
+        // A big file takes a while: report as it is read, not only after.
+        const EVERY: u64 = 64 << 20;
+        let mut next = EVERY;
         for chunk in cdc {
             let chunk =
                 chunk.map_err(|e| Error::io(shown, std::io::Error::other(format!("{e:?}"))))?;
             read += chunk.length as u64;
+            stats.bytes_read += chunk.length as u64;
             chunks.push(put(repo, chunk.data, stats)?);
+            if read >= next {
+                next = read + EVERY;
+                progress(&Progress { stats, current: shown });
+            }
         }
     }
-    stats.bytes_read += read;
     Ok((chunks, read))
 }
 

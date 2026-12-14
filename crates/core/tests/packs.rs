@@ -177,3 +177,36 @@ fn prune_rewrites_packs_keeping_what_is_still_used() {
         }
     }
 }
+
+#[test]
+fn an_incremental_compare_reads_back_only_what_the_run_added() {
+    let t = TempDir::new("incr");
+    let src = t.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("same.bin"), noise(4 << 20, 1)).unwrap();
+    let mut big = noise(8 << 20, 2);
+    fs::write(src.join("grows.bin"), &big).unwrap();
+    let repo_dir = t.0.join("repo");
+    let mut repo = Repo::init(&repo_dir, Compression::Fast).unwrap();
+    backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+
+    // Next run: one file is untouched, the other gets data appended.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    big.extend(noise(1 << 20, 3));
+    fs::write(src.join("grows.bin"), &big).unwrap();
+    let (_, snap, s) = backup::backup(&mut repo, &src, &Ignore::new(), &mut none).unwrap();
+    assert!(!s.new_ids.is_empty());
+    let added: u64 = s.new_ids.values().sum();
+    assert!(added < 4 << 20, "{added} bytes added");
+
+    let mut seen_total = 0;
+    let (r, good) = testrestore::check_new_against_source(&repo, &snap, Some(&s.new_ids), &mut |_, t| {
+        seen_total = t
+    })
+    .unwrap();
+    assert!(r.ok(), "{:?}", r.failures);
+    // Only the changed file, and only its new chunks, were read back.
+    assert_eq!((r.checked, r.identical), (1, 1));
+    assert_eq!(good.len(), s.new_ids.len());
+    assert_eq!(seen_total, added);
+}

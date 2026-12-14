@@ -482,11 +482,13 @@ fn run_inner(store: &Store, job: &Job, progress: Progress) -> Result<Outcome, St
                         if job.test_restore > 0 || job.compare_source {
                             let label = checks.first_label();
                             let r = if job.compare_source {
-                                // One read of the backup, checked against the
-                                // hashes taken from the source while it was read.
-                                progress(&format!("{label}: reading the backup back  {src}"));
+                                // One read of what this run wrote, checked
+                                // against the hashes taken from the source
+                                // while it was read. Data already in the
+                                // backup was checked when it was written.
+                                progress(&format!("{label}: reading the new data back  {src}"));
                                 let mut last = std::time::Instant::now();
-                                testrestore::check_against_source(&repo, &snap, &mut |done, total| {
+                                testrestore::check_new_against_source(&repo, &snap, Some(&s.new_ids), &mut |done, total| {
                                     if last.elapsed().as_millis() >= 500 || done == total {
                                         last = std::time::Instant::now();
                                         let pct = if total > 0 { done as f64 * 100.0 / total as f64 } else { 100.0 };

@@ -2140,8 +2140,8 @@ fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
                 "Reads the disks again and compares them with what was just stored, and reads the new blocks back \
                  from the backup file. Takes about as long as the backup."
             } else {
-                "Reads every file back from the backup and compares it with the source. Takes about as long as the \
-                 backup."
+                "Reads the data this run added back from the backup and checks it against the source. Files that \
+                 didn't change aren't read again."
             },
         );
         if !partition {
@@ -2159,7 +2159,7 @@ fn options(ed: &mut Editor, elevated: bool, ui: &mut egui::Ui) {
                 ui,
                 if ed.compare_source {
                     "Restores files picked at random and compares them with the source. Skipped while Compare with \
-                     source is on: that checks every file."
+                     source is on."
                 } else {
                     "Restores files picked at random and compares them with the source."
                 },
