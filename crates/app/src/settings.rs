@@ -54,6 +54,47 @@ pub struct Settings {
     /// The sidebar's sections, in order, and whether each is shown (see
     /// [`Settings::sidebar_items`]).
     pub sidebar: Vec<SideItem>,
+    /// The toolbar's buttons, in order, and whether each is shown (see
+    /// [`Settings::toolbar_items`]).
+    pub toolbar: Vec<ToolItem>,
+}
+
+/// A button on the toolbar, right of the snapshot button.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolButton {
+    Home,
+    Backups,
+    Jobs,
+    Commander,
+    Map,
+    Cleanup,
+    CollapseAll,
+}
+
+impl ToolButton {
+    /// Every button, in the order they start in.
+    pub const ALL: [ToolButton; 7] =
+        [ToolButton::Home, ToolButton::Backups, ToolButton::Jobs, ToolButton::Commander, ToolButton::Map, ToolButton::Cleanup, ToolButton::CollapseAll];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            ToolButton::Home => "Home",
+            ToolButton::Backups => "Backups",
+            ToolButton::Jobs => "Jobs",
+            ToolButton::Commander => "Backup commander",
+            ToolButton::Map => "PC map",
+            ToolButton::Cleanup => "Cleanup",
+            ToolButton::CollapseAll => "Collapse all",
+        }
+    }
+}
+
+/// A toolbar button and whether it is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ToolItem {
+    pub button: ToolButton,
+    pub shown: bool,
 }
 
 /// A section of the sidebar.
@@ -151,6 +192,29 @@ impl Settings {
                 .find_map(|prev| out.iter().position(|o| o.section == *prev))
                 .map_or(0, |p| p + 1);
             out.insert(at, SideItem { section: *s, shown: true });
+        }
+        out
+    }
+
+    /// The toolbar's buttons in order: as saved, with any button not saved
+    /// yet (new in this version) shown, after the one it starts after.
+    pub fn toolbar_items(&self) -> Vec<ToolItem> {
+        let mut out: Vec<ToolItem> = Vec::new();
+        for i in &self.toolbar {
+            if !out.iter().any(|o| o.button == i.button) {
+                out.push(*i);
+            }
+        }
+        for (k, b) in ToolButton::ALL.iter().enumerate() {
+            if out.iter().any(|o| o.button == *b) {
+                continue;
+            }
+            let at = ToolButton::ALL[..k]
+                .iter()
+                .rev()
+                .find_map(|prev| out.iter().position(|o| o.button == *prev))
+                .map_or(0, |p| p + 1);
+            out.insert(at, ToolItem { button: *b, shown: true });
         }
         out
     }
@@ -507,6 +571,7 @@ impl Default for Settings {
             tab_drive: false,
             snapshots: Vec::new(),
             sidebar: Vec::new(),
+            toolbar: Vec::new(),
         }
     }
 }
@@ -716,6 +781,26 @@ mod tests {
         assert_eq!(s.layout, Layout::default());
         assert_eq!(folder_key("C:"), folder_key(r"c:\"));
         assert_eq!(folder_key(r"C:\X\"), "c:\\x");
+    }
+
+    #[test]
+    fn toolbar_buttons_keep_their_order_and_survive_a_reload() {
+        let s = Settings::default();
+        let all: Vec<ToolButton> = s.toolbar_items().iter().map(|i| i.button).collect();
+        assert_eq!(all, ToolButton::ALL);
+        assert!(s.toolbar_items().iter().all(|i| i.shown));
+        // Saved reordered, one hidden, one repeated and some missing.
+        let saved = r#"{"toolbar":[{"button":"cleanup","shown":true},{"button":"home","shown":false},{"button":"cleanup","shown":false}]}"#;
+        let s: Settings = serde_json::from_str(saved).unwrap();
+        let items = s.toolbar_items();
+        let order: Vec<ToolButton> = items.iter().map(|i| i.button).collect();
+        use ToolButton::*;
+        assert_eq!(order, [Cleanup, CollapseAll, Home, Backups, Jobs, Commander, Map]);
+        assert!(items[0].shown && !items[2].shown && items[1].shown);
+        let mut t = s.clone();
+        t.toolbar = items.clone();
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(back.toolbar_items(), items);
     }
 
     #[test]

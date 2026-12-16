@@ -349,6 +349,43 @@ fn handle(app: &mut App, ctx: &egui::Context, cmd: &str, body: &Value) -> Result
         }
         "state" => Ok(state(app)),
         "tags" => tags_cmd(app, ctx, body),
+        "toolbar" => {
+            use crate::settings::{Settings, ToolButton, ToolItem};
+            let parse = |v: &Value| -> Result<ToolButton, String> {
+                serde_json::from_value(v.clone()).map_err(|_| format!("unknown button {v}"))
+            };
+            let mut items = app.settings.toolbar_items();
+            let reset = body.get("reset").and_then(Value::as_bool).unwrap_or(false);
+            if reset {
+                items = Settings::default().toolbar_items();
+            }
+            if let Some(order) = body.get("order").and_then(Value::as_array) {
+                let mut sorted: Vec<ToolItem> = Vec::new();
+                for v in order {
+                    let b = parse(v)?;
+                    if let Some(k) = items.iter().position(|i| i.button == b) {
+                        sorted.push(items.remove(k));
+                    }
+                }
+                sorted.append(&mut items);
+                items = sorted;
+            }
+            if let Some(hidden) = body.get("hidden").and_then(Value::as_array) {
+                let hidden: Vec<ToolButton> = hidden.iter().map(parse).collect::<Result<_, _>>()?;
+                for i in &mut items {
+                    i.shown = !hidden.contains(&i.button);
+                }
+            }
+            if reset || body.get("order").is_some() || body.get("hidden").is_some() {
+                app.settings.toolbar = items;
+                app.save_settings();
+            }
+            if body.get("collapse_all").and_then(Value::as_bool).unwrap_or(false) {
+                super::chrome::collapse_all(app);
+                ctx.request_repaint();
+            }
+            Ok(json!(app.settings.toolbar_items()))
+        }
         "sidebar" => {
             use crate::settings::{SideItem, SideSection};
             let parse = |v: &Value| -> Result<SideSection, String> {

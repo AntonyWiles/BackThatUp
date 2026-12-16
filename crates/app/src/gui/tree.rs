@@ -285,6 +285,14 @@ impl Tree {
         self.open.remove(&open_key(root, path));
     }
 
+    /// Close every open folder, under every root.
+    pub fn close_all(&mut self) {
+        self.grow.clear();
+        self.grown.clear();
+        self.open.clear();
+        self.spans.clear();
+    }
+
     /// Forget the folders opened below `path` under `root`.
     fn close_below(&mut self, root: &str, path: &str) {
         let (r, under) = (key(root), format!("{}\\", key(path)));

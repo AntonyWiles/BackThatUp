@@ -47,6 +47,7 @@ pub enum Section {
     #[default]
     View,
     Sidebar,
+    Toolbar,
     Tags,
     History,
     Admin,
@@ -54,9 +55,10 @@ pub enum Section {
     About,
 }
 
-const SECTIONS: [(Section, &str, &str); 7] = [
+const SECTIONS: [(Section, &str, &str); 8] = [
     (Section::View, icon::LIST, "View"),
     (Section::Sidebar, icon::LAYERS, "Sidebar"),
+    (Section::Toolbar, icon::SLIDERS, "Toolbar"),
     (Section::Tags, icon::TAG, "Tags"),
     (Section::History, icon::HISTORY, "History"),
     (Section::Admin, icon::SHIELD, "Administrator and service"),
@@ -337,6 +339,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 
             if sec == Section::Sidebar {
                 sidebar_section(ui, app);
+            }
+            if sec == Section::Toolbar {
+                toolbar_section(ui, app);
             }
             if sec == Section::Tags {
                 super::tags::settings(ui, app);
@@ -885,6 +890,45 @@ fn sidebar_section(ui: &mut egui::Ui, app: &mut App) {
     });
     if changed {
         app.settings.sidebar = items;
+        app.save_settings();
+    }
+}
+
+/// The Toolbar section: which buttons sit right of the snapshot button,
+/// in what order.
+fn toolbar_section(ui: &mut egui::Ui, app: &mut App) {
+    let mut items = app.settings.toolbar_items();
+    let mut changed = false;
+    style::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        style::title(ui, icon::SLIDERS, "Toolbar buttons");
+        ui.label(
+            RichText::new("Tick the buttons to show right of the snapshot button and drag the handles to put them in order. Collapse all closes every folder in the sidebar and folds away Tools.")
+                .color(MUTED()),
+        );
+        ui.add_space(6.0);
+        let n = items.len();
+        let moved = style::reorder_rows(ui, "settings_toolbar", n, |ui, k| {
+            let it = &mut items[k];
+            if ui.checkbox(&mut it.shown, "").changed() {
+                changed = true;
+            }
+            ui.label(RichText::new(super::chrome::tool_glyph(it.button)).color(if it.shown { style::ACCENT() } else { MUTED() }));
+            ui.label(RichText::new(it.button.title()).color(if it.shown { style::TEXT() } else { MUTED() }));
+        });
+        if let Some((from, to)) = moved {
+            let it = items.remove(from);
+            items.insert(to, it);
+            changed = true;
+        }
+        ui.add_space(6.0);
+        if ui.button("Reset toolbar").on_hover_text("Every button shown, in the starting order").clicked() {
+            items = crate::settings::Settings::default().toolbar_items();
+            changed = true;
+        }
+    });
+    if changed {
+        app.settings.toolbar = items;
         app.save_settings();
     }
 }

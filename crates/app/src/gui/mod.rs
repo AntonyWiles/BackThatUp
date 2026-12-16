@@ -615,6 +615,7 @@ impl App {
         s.tab_drive = self.settings.tab_drive;
         s.snapshots = self.settings.snapshots.clone();
         s.sidebar = self.settings.sidebar.clone();
+        s.toolbar = self.settings.toolbar.clone();
         if let Err(e) = s.save(&self.store) {
             self.toast(e, false);
         }

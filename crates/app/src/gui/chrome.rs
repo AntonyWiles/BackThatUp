@@ -17,7 +17,7 @@ use egui::{self, Color32, Key, Rect, RichText, Sense, Stroke, vec2};
 use super::explorer::{self, folder_title};
 use super::style::{self, ACCENT, ACCENT_BG, BG, BORDER, FIELD, HOVER, MUTED, NAV, SURFACE, TEXT, icon};
 use super::{App, Tab, commander, job_health, now_secs, tags, tree};
-use crate::settings::{Layout, SavedTab, Session, SideSection};
+use crate::settings::{Layout, SavedTab, Session, SideSection, ToolButton};
 
 /// Where a tab is.
 #[derive(Clone, Debug)]
@@ -1103,7 +1103,10 @@ pub fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 }
                 ui.add_space(6.0);
                 let search_w = if app.tab == Tab::Files { 260.0 } else { 0.0 };
-                let addr_w = (ui.available_width() - search_w - 86.0).max(200.0);
+                let tools: Vec<ToolButton> =
+                    if app.recovery { Vec::new() } else { app.settings.toolbar_items().into_iter().filter(|i| i.shown).map(|i| i.button).collect() };
+                let tools_w = if tools.is_empty() { 0.0 } else { 6.0 + tools.len() as f32 * 34.0 };
+                let addr_w = (ui.available_width() - search_w - 86.0 - tools_w).max(200.0);
                 address_bar(app, ui, addr_w);
                 if app.tab == Tab::Files {
                     ui.add_space(8.0);
@@ -1114,6 +1117,10 @@ pub fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 egui::Popup::menu(&r)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| snapshots_menu(app, ui));
+                if !tools.is_empty() {
+                    tool_buttons(app, ui, &tools);
+                    ui.add_space(6.0);
+                }
                 let split = app.tabs[app.cur].panes.len() > 1;
                 let (ic, hover) = if split {
                     (icon::UNSPLIT, "Close this pane (Ctrl+Shift+W)")
@@ -1125,6 +1132,73 @@ pub fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
         });
+}
+
+/// The page a toolbar button opens; None for Collapse all.
+fn tool_page(b: ToolButton) -> Option<Tab> {
+    match b {
+        ToolButton::Home => Some(Tab::Home),
+        ToolButton::Backups => Some(Tab::Dashboard),
+        ToolButton::Jobs => Some(Tab::Jobs),
+        ToolButton::Commander => Some(Tab::Commander),
+        ToolButton::Map => Some(Tab::Map),
+        ToolButton::Cleanup => Some(Tab::Clean),
+        ToolButton::CollapseAll => None,
+    }
+}
+
+/// A toolbar button's glyph.
+pub(super) fn tool_glyph(b: ToolButton) -> &'static str {
+    match tool_page(b) {
+        Some(t) => page_info(t).0,
+        None => icon::UP_SMALL,
+    }
+}
+
+/// The toolbar's own buttons, as Settings has them: a click opens the
+/// page here, a middle click in a new tab.
+fn tool_buttons(app: &mut App, ui: &mut egui::Ui, tools: &[ToolButton]) {
+    ui.add_space(6.0);
+    for &b in tools {
+        let page = tool_page(b);
+        let on = page.is_some_and(|t| app.tab == t);
+        let hover = match page {
+            Some(_) => format!("{} (middle click: in a new tab)", b.title()),
+            None => "Collapse all: close every folder in the sidebar and fold away Tools".to_string(),
+        };
+        let (rect, r) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+        if on {
+            ui.painter().rect_filled(rect, 6, ACCENT_BG());
+        } else if r.hovered() {
+            ui.painter().rect_filled(rect, 6, SURFACE());
+        }
+        let col = if on { ACCENT() } else { TEXT() };
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tool_glyph(b), egui::FontId::proportional(14.0), col);
+        let r = r.on_hover_text(hover);
+        match page {
+            Some(t) => {
+                if r.clicked() {
+                    go(app, Place::Page(t));
+                } else if r.middle_clicked() {
+                    new(app, Place::Page(t), true);
+                }
+            }
+            None => {
+                if r.clicked() {
+                    collapse_all(app);
+                }
+            }
+        }
+    }
+}
+
+/// Close every folder in the sidebar's trees (the Backup commander's
+/// too), close the commander's tree and fold away the Tools section.
+pub fn collapse_all(app: &mut App) {
+    app.tree.close_all();
+    app.commander.tree.close_all();
+    app.commander.rail_open = false;
+    app.collapsed.insert(SideSection::Tools.key().to_string());
 }
 
 /// The snapshot button's menu: save the open tabs under a name, and open,

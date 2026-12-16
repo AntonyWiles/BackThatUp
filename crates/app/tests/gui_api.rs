@@ -1609,6 +1609,19 @@ fn files_and_folders_are_tagged_listed_by_tag_and_kept() {
     let settings: Value = serde_json::from_str(&fs::read_to_string(w.path("cfg").join("settings.json")).unwrap()).unwrap();
     assert_eq!(settings["sidebar"][0]["section"], json!("tags"));
     assert!(w.err("sidebar", json!({ "order": ["nope"] })).contains("unknown section"));
+
+    // The toolbar's buttons: reordered and hidden, saved, and reset.
+    let tb = w.ok("toolbar", json!({ "order": ["cleanup", "home"], "hidden": ["jobs"] }));
+    assert_eq!(tb[0]["button"], json!("cleanup"));
+    assert_eq!(tb[1]["button"], json!("home"));
+    assert!(tb.as_array().unwrap().iter().any(|i| i["button"] == json!("jobs") && i["shown"] == json!(false)));
+    let settings: Value = serde_json::from_str(&fs::read_to_string(w.path("cfg").join("settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["toolbar"][0]["button"], json!("cleanup"));
+    assert!(w.err("toolbar", json!({ "order": ["nope"] })).contains("unknown button"));
+    let tb = w.ok("toolbar", json!({ "reset": true, "collapse_all": true }));
+    assert_eq!(tb[0]["button"], json!("home"));
+    assert_eq!(tb[6]["button"], json!("collapse_all"));
+    assert!(tb.as_array().unwrap().iter().all(|i| i["shown"] == json!(true)));
 }
 
 #[test]
