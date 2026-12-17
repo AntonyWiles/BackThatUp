@@ -563,6 +563,14 @@ pub fn covers(dir: &str) -> bool {
     })
 }
 
+/// Whether sizes under `dir` are kept up to date on their own as things
+/// change: only on physical disks inside the PC, not on network shares or
+/// drives attached over USB and the like (scanning those is left to the
+/// user).
+pub fn follows(dir: &str) -> bool {
+    btu_scan::partitions::internal(dir)
+}
+
 /// Whether changes are applied now (the window is in front, or that isn't
 /// needed). Changes seen meanwhile wait.
 pub fn set_live(on: bool) {
@@ -601,6 +609,9 @@ fn parent_key(k: &str) -> Option<String> {
 /// folders, not what is under them), and new folders are scanned.
 pub fn changed(watched: &str, batch: btu_shell::watch::Batch) {
     use btu_shell::watch::Change;
+    if !follows(watched) {
+        return;
+    }
     let mut scans = Vec::new();
     {
         let mut s = store();

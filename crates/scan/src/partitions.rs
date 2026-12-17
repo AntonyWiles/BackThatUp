@@ -829,6 +829,93 @@ fn bus_label(bus: i32) -> &'static str {
     }
 }
 
+/// The bus of the disk under a device (`\\.\C:`), and whether its media is
+/// removable. `None` when it can't be asked (a share, a subst drive, a
+/// volume spread over several disks).
+fn bus_of(dev: &str) -> Option<(i32, bool)> {
+    let w = wide(dev);
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut buf = vec![0u8; 1024];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const STORAGE_PROPERTY_QUERY).cast::<c_void>(),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            buf.as_mut_ptr().cast::<c_void>(),
+            buf.len() as u32,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    unsafe {
+        CloseHandle(h);
+    }
+    (ok != 0 && returned as usize >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>()).then(|| {
+        let d = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()) };
+        (d.BusType, d.RemovableMedia)
+    })
+}
+
+/// A disk on this bus sits inside the PC: SCSI, ATA, RAID, SAS, SATA,
+/// Storage Spaces, NVMe, SCM, UFS. Not USB, FireWire, SD/MMC, iSCSI or
+/// Fibre Channel, nor a virtual disk (an attached VHD).
+fn internal_bus(bus: i32) -> bool {
+    matches!(bus, 1 | 3 | 8 | 10 | 11 | 16 | 17 | 18 | 19)
+}
+
+/// Whether `path` is on a physical disk inside this PC: a fixed drive
+/// letter on an internal bus, not a network share, nor a drive attached
+/// over USB, FireWire, an SD slot, iSCSI, nor a VHD, optical or RAM drive.
+/// Unknown counts as not. Each drive is asked once a minute at most.
+pub fn internal(path: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static SEEN: Mutex<Option<HashMap<char, (bool, Instant)>>> = Mutex::new(None);
+
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let b = path.as_bytes();
+    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+        return false;
+    }
+    let letter = (b[0] as char).to_ascii_uppercase();
+    {
+        let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((on, at)) = seen.as_ref().and_then(|m| m.get(&letter))
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            return *on;
+        }
+    }
+    let on = drives::kind(&format!("{letter}:\\")) == DriveKind::Fixed
+        && bus_of(&format!(r"\\.\{letter}:")).is_some_and(|(bus, removable)| internal_bus(bus) && !removable);
+    SEEN.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(letter, (on, Instant::now()));
+    on
+}
+
 fn query_volume_guid(root: &str) -> String {
     let w = wide(root);
     let mut buf = [0u16; 128];
@@ -875,6 +962,16 @@ fn wide(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_lettered_internal_disks_are_internal() {
+        assert!(!internal(r"\\server\share\folder"));
+        assert!(!internal(r"\\?\UNC\server\share"));
+        assert!(!internal(""));
+        assert!(!internal("relative\\path"));
+        assert!(internal_bus(17) && internal_bus(11));
+        assert!(!internal_bus(7) && !internal_bus(9) && !internal_bus(14) && !internal_bus(15) && !internal_bus(12));
+    }
 
     #[test]
     fn normalizes_partition_roots() {

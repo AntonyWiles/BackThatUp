@@ -69,20 +69,26 @@ pub fn list() -> Vec<Drive> {
     out
 }
 
-/// Type, label, filesystem and space for one root: `C:\` or a volume GUID
-/// path such as `\\?\Volume{...}\`.
-pub fn info(root: String) -> Drive {
-    let root_w = wide(&root);
-
+/// The type of drive at a root (`C:\`), without asking the drive itself.
+pub fn kind(root: &str) -> DriveKind {
+    let root_w = wide(root);
     // SAFETY: root_w is a valid NUL-terminated wide string.
-    let kind = match unsafe { GetDriveTypeW(root_w.as_ptr()) } {
+    match unsafe { GetDriveTypeW(root_w.as_ptr()) } {
         2 => DriveKind::Removable,
         3 => DriveKind::Fixed,
         4 => DriveKind::Network,
         5 => DriveKind::Optical,
         6 => DriveKind::RamDisk,
         _ => DriveKind::Unknown,
-    };
+    }
+}
+
+/// Type, label, filesystem and space for one root: `C:\` or a volume GUID
+/// path such as `\\?\Volume{...}\`.
+pub fn info(root: String) -> Drive {
+    let root_w = wide(&root);
+
+    let kind = kind(&root);
 
     let mut label = [0u16; 261];
     let mut fs = [0u16; 261];

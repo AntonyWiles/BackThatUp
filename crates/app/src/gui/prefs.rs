@@ -442,7 +442,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     let rows = [
                         ("Folder lists", "Items added, deleted or renamed by other programs show in the open folders and the sidebar"),
                         ("File sizes", "Files being written (a download, a copy) show their size and date as they grow"),
-                        ("Folder sizes", "Scanned folder sizes are corrected as files change inside them: just the folder that changed is counted again"),
+                        ("Folder sizes", "Scanned folder sizes are corrected as files change inside them: just the folder that changed is counted again. Only on the disks inside this PC, not on network shares or drives attached over USB"),
                     ];
                     use crate::settings::Live;
                     egui::Grid::new("live_grid").num_columns(3).spacing([12.0, 8.0]).show(ui, |ui| {

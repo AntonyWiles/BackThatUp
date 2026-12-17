@@ -853,7 +853,10 @@ impl View {
             super::sizes::want_everything(&self.dir, prefs.live_folder_sizes.now(focused));
         }
         // What to watch.
-        let sizes = prefs.live_folder_sizes != Live::Off && super::sizes::covers(&self.dir) && !super::sizes::everything_serves(&self.dir);
+        let sizes = prefs.live_folder_sizes != Live::Off
+            && super::sizes::covers(&self.dir)
+            && !super::sizes::everything_serves(&self.dir)
+            && super::sizes::follows(&self.dir);
         let mut filter = 0;
         if prefs.live_list != Live::Off || sizes {
             filter |= watch::NAMES;
